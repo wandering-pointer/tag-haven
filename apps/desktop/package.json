@@ -1,0 +1,23 @@
+{
+  "name": "@tag-haven/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "dev": "pnpm build && electron .",
+    "build": "tsc -p tsconfig.json",
+    "start": "electron .",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pack": "pnpm build && electron-builder --dir",
+    "dist": "pnpm build && electron-builder"
+  },
+  "dependencies": {
+    "@tag-haven/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "electron": "^34.3.1",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.8.3"
+  }
+}
