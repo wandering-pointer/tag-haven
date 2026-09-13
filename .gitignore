@@ -19,6 +19,9 @@ release/
 npm-debug.log*
 pnpm-debug.log*
 
+# Temporary files
+.temp/
+
 # Editor / OS
 .idea/
 .vscode/
