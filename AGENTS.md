@@ -1,51 +1,58 @@
-# TagHaven 开发代理指南
+# TagHaven 代理指南
 
-## 项目简介
+TagHaven 是高度定制化的文件标签管理工具（个人项目）。当前是**可运行的空程序骨架**：只有健康检查与占位接口，业务功能都还没有实现。
 
-TagHaven 是一个高度定制化的文件标签管理工具（个人项目）。  
-技术栈：pnpm workspace + Node.js/TypeScript + Fastify + Prisma(SQLite) + Vue 3 + Element Plus + Electron。
+## 技术栈
 
-## 顶层规则
+- pnpm workspace（根 `package.json` 的 `packageManager` 声明 `pnpm@11.7.0`）+ Node.js 22 及以上 + TypeScript 5.8；全仓库 ESM，仅 `apps/desktop` 用 CommonJS
+- 后端：Fastify 5 + Prisma 6 + SQLite（`apps/server`，端口 3000）
+- 前端：Vue 3 + Vite 6 + Element Plus（`apps/web`，开发端口 5173）
+- 桌面：Electron 34 + electron-builder（`apps/desktop`）
+- 共享包：`@tag-haven/shared`（`packages/shared`）
 
-- 当 AI 新建一个项目文件后，必须主动将其加入 Git 跟踪（`git add <path>`）。被 `.gitignore` 忽略的文件除外；不需要提交。
-- 如果发现文件被外部修改，以当前文件状态为准；用户手动修改的内容优先。出现疑问或冲突时，向用户汇报或提问，不擅自覆盖。
-- 所有临时文件（如临时测试脚本、临时文档、调试输出等）必须放在 `./.temp` 下。该目录随时可能被用户清理，不得在其中放置需要长期保留的内容。
+## 仓库结构
 
-## 文档规则
+| 路径 | 角色 |
+|---|---|
+| `apps/server/` | API 服务；Prisma 模型在 `prisma/`，环境变量在 `.env` |
+| `apps/web/` | 前端单页应用 |
+| `apps/desktop/` | Electron 主进程与 preload |
+| `packages/shared/` | 前后端共享的类型与常量，编译到 `dist` |
+| `docs/` | 全部文档 |
+| `scripts/check-docs.mjs` | 文档结构校验 |
+| `.dsh/skills/` | 规范索引，指向 `docs/规范/` 的正文 |
 
-- 所有项目文档统一放在 `./docs` 下。
-- 默认**不修改** `./docs` 下任何文件；只有用户明确要求“更新文档 / 修改规范 / 写文档”时才允许更新。
-- `./docs` 是项目规范的唯一事实来源（Source of Truth）。
-- 当用户要求修改开发规范时，必须同步更新：
-  1. `docs/` 下的规范正文；
-  2. `docs/README.md` 索引；
-  3. 对应 skill 的 `SKILL.md` 索引（如果路径或摘要发生变化）。
+## 常用命令
 
-## Skill 使用
+以下命令都在仓库根目录执行。
 
-- 本项目 skill 放在 `.dsh/skills`，由 DSH 自动发现和加载。
-- `development` skill 承载开发流程总览，并索引各开发阶段文件；各阶段的具体要求以 `docs/standards/development/*.md` 正文为准。
-- `documentation` skill 提供文档规范索引；AI 必须先读 skill，再按索引读取 `docs/` 下的具体细节。
-- 开发类任务先加载 `development` skill；文档类任务先加载 `documentation` skill。
-- 若 skill 与 docs 内容不一致，以 `docs/` 中的规范正文为准。
+| 命令 | 作用 |
+|---|---|
+| `pnpm install` | 安装全部 workspace 的依赖 |
+| `pnpm dev` | 同时启动共享包、后端、前端 |
+| `pnpm dev:server` / `pnpm dev:web` / `pnpm dev:desktop` | 单独启动后端、前端、桌面壳 |
+| `pnpm build` | 构建四个 workspace |
+| `pnpm typecheck` | 四个 workspace 的类型检查 |
+| `pnpm prisma:generate` | 生成 Prisma Client |
+| `pnpm --filter @tag-haven/server prisma:push` | 把表结构同步到 SQLite |
+| `pnpm --filter @tag-haven/server start` | 以生产模式启动后端 |
+| `pnpm docs:check` | 校验文档索引、链接、标题、长度与 Git 跟踪 |
 
-## 标准任务流程
+## 硬性约定
 
-1. 理解用户需求，判断任务类型：开发 / 文档 / 其他。
-2. 加载对应 skill。
-3. 根据 skill 的索引读取 `docs/` 中相关规范。
-4. 按规范实施代码或文档变更。
-5. 开发类任务完成后运行必要的验证（如 `pnpm typecheck`、`pnpm build`）。
-6. 除非用户明确要求，不更新 `docs/`。
+1. **代码完成必须同步文档**：代码实现、修复、重构或配置调整完成后，主动检查并更新 `docs/` 中受影响的文档。代码是事实来源，代码与文档不一致时以代码为准修正文档，不保留描述旧行为的段落；确实没有受影响文档时，在交付说明写明核对结论。`AGENTS.md` 与 `.dsh/skills/` 只在用户明确要求时修改。
+2. **文档可独立更新**：用户明确要求文档任务时，可以不伴随代码改动单独更新文档；这类任务只改文档，发现代码问题只报告。
+3. **先读规范再动手**：写代码前读 `docs/规范/` 下的代码约定、代码规范与数据库规范；动文档前读其中的文档规范。`.dsh/skills/` 只是这些规范的索引。
+4. **不设开发阶段流程**：任务直接推进；需要用户拍板的事项集中到回复末尾一次性提出。新增依赖、改表结构、删文件、改公开接口契约、改安全相关逻辑，先问用户。
+5. **新文件纳入 Git**：新建的项目文件主动执行 `git add <路径>`（被 `.gitignore` 忽略的除外）；不提交，除非用户要求。
+6. **临时文件放 `./.temp/`**：调试脚本、临时输出、过程笔记都放这里；该目录随时可能被清理，不放需要长期保留的内容，也不纳入 Git。
+7. **不入库的内容**：`apps/server/.env`、`apps/server/prisma/*.db`、各 `dist/`、`release/`、`.temp/`。文档与日志中不出现真实密码或密钥。
+8. **语言**：界面文案、错误提示与代码注释用中文；标识符、字段名、路径用英文。
+9. **如实报告**：没有实际运行过的命令，不得描述为已验证。开发与验证结束后停止本次启动的实例，释放端口。
+10. **文档校验**：新增、移动或重命名的文档必须 `git add`；每次文档编辑后执行 `pnpm docs:check`，不通过就修到通过。
 
-## 对话阶段协议
+## 文档
 
-- 每次对话开始时，先明确当前所处的开发阶段，并简短说明。
-- 每次对话结束时，在最后给出下一次对话的建议流转阶段，以及简短原因。
-- 若无法从上下文确定当前阶段，应询问用户；新需求默认从 S1 需求澄清开始。
+全部文档的唯一入口：[文档索引](docs/索引.md)。索引按模块与功能分层，找任何实现细节都从这里开始。
 
-## 当前规范状态
-
-- 已建立：开发流程、文档编写规范。
-- 后续可逐步补充：Git 规范、代码风格、测试规范、架构规范等。
-- 新规范未建立前，以用户明确指示和通用工程实践为准。
+接口协议（路径、请求体、响应字段与错误文案）不写进文档，以 `apps/server/src/` 的代码为准；文档只写结构、流程与行为规则。

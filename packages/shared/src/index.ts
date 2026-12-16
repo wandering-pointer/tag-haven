@@ -1,6 +1,6 @@
 /**
- * TagHaven 共享类型与常量（空程序占位）。
- * 后续在这里放置前后端共用的类型定义、枚举和工具函数。
+ * TagHaven 共享类型、常量与查询语言工具。
+ * 供前后端共用，不依赖运行环境、数据库或文件系统。
  */
 export const APP_NAME = 'TagHaven';
 
@@ -9,3 +9,5 @@ export interface HealthInfo {
   app: string;
   version: string;
 }
+
+export * from './query.js';

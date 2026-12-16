@@ -1,0 +1,23 @@
+# 依赖与构建产物
+node_modules/
+dist/
+release/
+out/
+*.tsbuildinfo
+
+# 本地与编辑器目录
+.temp/
+.idea/
+.vscode/
+
+# 锁文件由包管理器生成
+pnpm-lock.yaml
+
+# 文档由文档规范管理，不参与代码格式化
+docs/
+.dsh/
+AGENTS.md
+README.md
+
+# Prisma schema 由 Prisma 工具维护格式
+*.prisma

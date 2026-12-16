@@ -1,0 +1,7 @@
+-- CreateTable
+CREATE TABLE "AppMeta" (
+    "id" TEXT NOT NULL PRIMARY KEY DEFAULT 'default',
+    "schemaVersion" INTEGER NOT NULL DEFAULT 1,
+    "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updatedAt" DATETIME NOT NULL
+);

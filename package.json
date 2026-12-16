@@ -13,9 +13,11 @@
     "dev:all": "pnpm -r --parallel dev",
     "dev:server": "pnpm --filter @tag-haven/server dev",
     "dev:web": "pnpm --filter @tag-haven/web dev",
-    "dev:desktop": "pnpm --filter @tag-haven/desktop dev",
+    "dev:desktop": "pnpm --filter @tag-haven/shared build && pnpm --filter @tag-haven/server build && pnpm --filter @tag-haven/desktop dev",
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
+    "docs:check": "node scripts/check-docs.mjs",
+    "test": "pnpm --filter @tag-haven/shared build && pnpm --filter @tag-haven/server build && tsx --test --test-concurrency=1 packages/shared/test/*.test.ts apps/server/test/*.test.ts apps/web/test/*.test.ts apps/desktop/test/*.test.ts",
     "prisma:generate": "pnpm --filter @tag-haven/server prisma:generate"
   },
   "devDependencies": {

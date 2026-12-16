@@ -1,3 +1,4 @@
+/// TagHaven 的数据库模型：保留骨架占位模型，并定义 JSON 元数据投影出的七类关系表。
 generator client {
   provider = "prisma-client-js"
 }
@@ -7,10 +8,186 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-// 空程序阶段的最小占位模型，后续再扩展为 Project / Space / File / Tag 等真实业务模型。
+/// 空程序阶段的最小占位模型，保留以兼容现有健康检查与数据库。
 model AppMeta {
+  /// 主键，当前固定为 default。
   id            String   @id @default("default")
+  /// 骨架结构版本号。
   schemaVersion Int      @default(1)
+  /// 创建时间（UTC）。
   createdAt     DateTime @default(now())
+  /// 更新时间（UTC）。
   updatedAt     DateTime @updatedAt
+}
+
+/// 项目关系投影：每个项目一行，记录清单摘要与索引代次。
+model ProjectIndex {
+  /// 主键，复用清单中的项目标识（UUID 规范形式）。
+  id                 String   @id
+  /// 项目显示名。
+  name               String
+  /// 元数据格式代次。
+  formatVersion      Int      @map("format_version")
+  /// 最近一次投影的清单修订号。
+  manifestRevision   Int      @map("manifest_revision")
+  /// 索引代次，每次替换该项目的投影时递增，供翻页锚点绑定。
+  indexGeneration    Int      @default(1) @map("index_generation")
+  /// 清单中的业务更新时间（UTC）。
+  manifestUpdatedAt  DateTime @map("manifest_updated_at")
+  /// 索引行创建时间（UTC）。
+  createTime         DateTime @default(now()) @map("create_time")
+  /// 索引行更新时间（UTC）。
+  updateTime         DateTime @updatedAt @map("update_time")
+
+  @@map("project_index")
+}
+
+/// 空间关系投影：由项目内文件的相对目录推导，根目录也保留一行。
+model Space {
+  /// 主键，随机 UUID。
+  id            String   @id
+  /// 所属项目标识。
+  projectId     String   @map("project_id")
+  /// 目录比较键：相对目录路径经 NFKC 与小写转换后的结果，根目录为空串。
+  directoryKey  String   @map("directory_key")
+  /// 目录的原始相对路径（以 / 分隔），根目录为空串。
+  path          String
+  /// 父目录比较键；根目录没有父项，为 null。
+  parentKey     String?  @map("parent_key")
+  /// 空间显示名：目录最后一段；根目录使用项目显示名。
+  displayName   String   @map("display_name")
+  /// 索引行创建时间（UTC）。
+  createTime    DateTime @default(now()) @map("create_time")
+  /// 索引行更新时间（UTC）。
+  updateTime    DateTime @updatedAt @map("update_time")
+
+  @@unique([projectId, directoryKey], map: "space_project_directory_key")
+  @@index([projectId, parentKey], map: "space_project_parent_key")
+  @@map("space")
+}
+
+/// 文件关系投影：每份逐文件文档一行，保存检索与浏览所需字段。
+model FileIndex {
+  /// 复用逐文件文档的 fileId（UUID 规范形式）；与项目标识组成复合主键。
+  id                  String
+  /// 所属项目标识。
+  projectId           String    @map("project_id")
+  /// 原件相对路径的原始写法（含完整文件名）。
+  relativePath        String    @map("relative_path")
+  /// 路径比较键：relativePath 经 NFKC 与小写转换后的结果。
+  pathKey             String    @map("path_key")
+  /// 所在目录的比较键，根层文件为空串。
+  directoryKey        String    @map("directory_key")
+  /// 原件的文件名（相对路径最后一段）。
+  fileName            String    @map("file_name")
+  /// 逐文件文档的内容修订号。
+  revision            Int
+  /// 业务更新时间（UTC），来自逐文件文档的 updatedAt，不按重建时间生成。
+  businessUpdatedAt   DateTime  @map("business_updated_at")
+  /// 最近确认的原件大小（字节）；没有观察值时为 null。
+  sizeBytes           BigInt?   @map("size_bytes")
+  /// 最近确认的原件修改时间（UTC）；没有观察值时为 null。
+  modifiedAt          DateTime? @map("modified_at")
+  /// 原件当前是否在线；不在线（元数据完好但缺少原件）时为 false。
+  present             Boolean   @default(true)
+  /// 网页采集来源的页面标题；没有来源时为 null。
+  sourceTitle         String?   @map("source_title")
+  /// 网页采集的采集标识；没有来源时为 null，项目内唯一。
+  captureId           String?   @map("capture_id")
+  /// 索引行创建时间（UTC）。
+  createTime          DateTime  @default(now()) @map("create_time")
+  /// 索引行更新时间（UTC）。
+  updateTime          DateTime  @updatedAt @map("update_time")
+
+  @@id([projectId, id])
+  @@unique([projectId, pathKey], map: "file_project_path_key")
+  @@unique([projectId, captureId], map: "file_project_capture_key")
+  @@index([projectId, directoryKey, businessUpdatedAt, id], map: "file_project_directory_updated_id")
+  @@map("file_index")
+}
+
+/// 标签关系投影：只保存在用标签，停用标签在替换投影时移除。
+model TagIndex {
+  /// 复用清单中的标签标识（UUID 规范形式）；与项目标识组成复合主键。
+  id         String
+  /// 所属项目标识。
+  projectId  String   @map("project_id")
+  /// 标签显示名（已去首尾空白）。
+  name       String
+  /// 名称比较键：显示名经 NFKC 与小写转换后的结果。
+  nameKey    String   @map("name_key")
+  /// 索引行创建时间（UTC）。
+  createTime DateTime @default(now()) @map("create_time")
+  /// 索引行更新时间（UTC）。
+  updateTime DateTime @updatedAt @map("update_time")
+
+  @@id([projectId, id])
+  @@unique([projectId, nameKey], map: "tag_project_name_key")
+  @@map("tag_index")
+}
+
+/// 文件赋标关系投影：只保存文件对在用标签的有效赋标。
+model FileTag {
+  /// 主键，关联行的独立 UUID。
+  id         String   @id
+  /// 所属项目标识。
+  projectId  String   @map("project_id")
+  /// 文件标识。
+  fileId     String   @map("file_id")
+  /// 标签标识。
+  tagId      String   @map("tag_id")
+  /// 索引行创建时间（UTC）。
+  createTime DateTime @default(now()) @map("create_time")
+  /// 索引行更新时间（UTC）。
+  updateTime DateTime @updatedAt @map("update_time")
+
+  @@unique([projectId, fileId, tagId], map: "file_tag_project_file_tag")
+  @@index([projectId, tagId, fileId], map: "file_tag_project_tag_file")
+  @@map("file_tag")
+}
+
+/// 快捷组关系投影：保存组名与组序，数组顺序即展示顺序。
+model TagGroup {
+  /// 复用清单中的快捷组标识（UUID 规范形式）；与项目标识组成复合主键。
+  id         String
+  /// 所属项目标识。
+  projectId  String   @map("project_id")
+  /// 快捷组显示名（已去首尾空白）。
+  name       String
+  /// 名称比较键：显示名经 NFKC 与小写转换后的结果。
+  nameKey    String   @map("name_key")
+  /// 组序，对应清单中 groups 数组的下标。
+  groupOrder Int      @map("group_order")
+  /// 索引行创建时间（UTC）。
+  createTime DateTime @default(now()) @map("create_time")
+  /// 索引行更新时间（UTC）。
+  updateTime DateTime @updatedAt @map("update_time")
+
+  @@id([projectId, id])
+  @@unique([projectId, nameKey], map: "tag_group_project_name_key")
+  @@index([projectId, groupOrder], map: "tag_group_project_order")
+  @@map("tag_group")
+}
+
+/// 快捷组成员关系投影：保存组内标签及顺序。
+model GroupMember {
+  /// 主键，关联行的独立 UUID。
+  id         String   @id
+  /// 所属项目标识。
+  projectId  String   @map("project_id")
+  /// 快捷组标识。
+  groupId    String   @map("group_id")
+  /// 标签标识。
+  tagId      String   @map("tag_id")
+  /// 组内序位，对应清单中该组 tagIds 数组的下标。
+  position   Int
+  /// 索引行创建时间（UTC）。
+  createTime DateTime @default(now()) @map("create_time")
+  /// 索引行更新时间（UTC）。
+  updateTime DateTime @updatedAt @map("update_time")
+
+  @@unique([projectId, groupId, tagId], map: "group_member_project_group_tag")
+  @@unique([projectId, groupId, position], map: "group_member_project_group_position")
+  @@index([projectId, tagId], map: "group_member_project_tag")
+  @@map("group_member")
 }
