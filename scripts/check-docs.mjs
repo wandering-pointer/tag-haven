@@ -3,8 +3,8 @@
  * 文档结构校验。
  *
  * 校验项：
- * 1. docs/ 下每个目录都有 索引.md。
- * 2. 每篇正文都被其直接父目录的 索引.md 收录。
+ * 1. docs/ 只保留一个总索引 docs/索引.md。
+ * 2. 每篇正文都被总索引直接收录。
  * 3. 所有相对链接都指向真实存在的文件（围栏代码块里的示例链接除外）。
  * 4. 从 docs/索引.md 出发能到达全部文档，不存在孤儿文档。
  * 5. AGENTS.md 只通过 docs/索引.md 进入文档。
@@ -52,17 +52,6 @@ function walk(directory, result = []) {
       walk(absolute, result);
     } else if (entry.isFile() && entry.name.endsWith('.md')) {
       result.push(absolute);
-    }
-  }
-  return result;
-}
-
-function listDirectories(directory, result = []) {
-  for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    if (entry.isDirectory()) {
-      const absolute = join(directory, entry.name);
-      result.push(absolute);
-      listDirectories(absolute, result);
     }
   }
   return result;
@@ -148,13 +137,11 @@ if (!existsSync(DOCS)) {
 }
 
 const documents = walk(DOCS);
-const documentSet = new Set(documents);
 
-// 规则 1：每个目录都必须有 索引.md。
-for (const directory of [DOCS, ...listDirectories(DOCS)]) {
-  const indexPath = join(directory, INDEX_NAME);
-  if (!existsSync(indexPath)) {
-    fail(display(directory), `目录缺少 ${INDEX_NAME}`);
+const rootIndex = join(DOCS, INDEX_NAME);
+for (const absolute of documents) {
+  if (absolute !== rootIndex && absolute.split(sep).pop() === INDEX_NAME) {
+    fail(display(absolute), '单索引结构下只能保留 docs/索引.md');
   }
 }
 
@@ -179,22 +166,21 @@ for (const [absolute, links] of linksByFile) {
   }
 }
 
-// 规则 2：正文必须被直接父目录的 索引.md 收录。
+// 规则 2：正文必须被 docs/索引.md 直接收录。
 for (const absolute of documents) {
   const name = absolute.split(sep).pop();
   if (name === INDEX_NAME) {
     continue;
   }
 
-  const parentIndex = join(dirname(absolute), INDEX_NAME);
-  if (!existsSync(parentIndex)) {
-    fail(display(absolute), `上级目录缺少 ${INDEX_NAME}`);
+  if (!existsSync(rootIndex)) {
+    fail(display(absolute), '缺少总索引 docs/索引.md');
     continue;
   }
 
-  const linked = linksByFile.get(parentIndex).some((link) => link.absolute === absolute);
+  const linked = linksByFile.get(rootIndex).some((link) => link.absolute === absolute);
   if (!linked) {
-    fail(display(absolute), `未被上级索引收录：${display(parentIndex)}`);
+    fail(display(absolute), '未被总索引直接收录：docs/索引.md');
   }
 }
 
@@ -232,30 +218,9 @@ for (const absolute of documents) {
   }
 }
 
-// 规则 4：从 docs/索引.md 出发可达全部文档。
-const rootIndex = join(DOCS, INDEX_NAME);
+// 规则 4：总索引必须存在（正文直链检查已覆盖收录关系）。
 if (!existsSync(rootIndex)) {
   fail(display(DOCS), `缺少总索引 ${INDEX_NAME}`);
-} else {
-  const reached = new Set([rootIndex]);
-  const queue = [rootIndex];
-
-  while (queue.length > 0) {
-    const current = queue.shift();
-    for (const link of linksByFile.get(current) ?? []) {
-      if (!documentSet.has(link.absolute) || reached.has(link.absolute)) {
-        continue;
-      }
-      reached.add(link.absolute);
-      queue.push(link.absolute);
-    }
-  }
-
-  for (const absolute of documents) {
-    if (!reached.has(absolute)) {
-      fail(display(absolute), '无法从 docs/索引.md 到达（孤儿文档）');
-    }
-  }
 }
 
 // 规则 5、10：AGENTS.md 只能通过总索引入口进入文档，且不超过行数上限。
