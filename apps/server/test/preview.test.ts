@@ -82,7 +82,7 @@ function createMetadata(overrides: Partial<FileMetadata> = {}): FileMetadata {
     updatedAt: TIME_TEXT,
     fileId: FILE_A1,
     relativePath: 'docs/readme.md',
-    tagIds: [],
+    tags: [],
     ...overrides,
   });
 }
@@ -213,6 +213,7 @@ test('截断落在多字节字符中间时丢弃不完整尾字符，不判成�
 
 test('maxBytes 为最大允许值时仍可正常读取', async (t) => {
   const { projectRoot } = await createSandbox(t);
+  assert.equal(MAX_PREVIEW_MAX_BYTES, 1024 * 1024, '文本上限保持 1 MiB');
   await writeOriginal(projectRoot, 'docs/readme.md', 'hello');
   const preview = await previewTextFile(
     createRequest(projectRoot, FILE_A1, { maxBytes: MAX_PREVIEW_MAX_BYTES }),
@@ -256,6 +257,7 @@ test('请求上限非法时返回 INVALID_INPUT', async (t) => {
       400,
     );
     assert.ok(!error.message.includes(projectRoot));
+    assert.match(error.message, new RegExp(String(MAX_PREVIEW_MAX_BYTES)));
   }
 });
 

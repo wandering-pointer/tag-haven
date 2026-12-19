@@ -1,21 +1,26 @@
 /**
- * 应用入口组装：本机限定的请求边界、来源与 Host 校验、中文错误处理、
+ * 应用入口组装：本机限定的请求边界、可信来源与 Host 校验、中文错误处理、
  * 项目路由挂载点与应用工厂。环境变量的读取只放在入口文件，便于测试直接注入。
  */
 import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import { APP_NAME } from '@tag-haven/shared';
 import type { PrismaClient } from '@prisma/client';
+import { RecentProjects } from './repositories/recent-projects.js';
+import { hasProjectClientHeader, PROJECT_CLIENT_HEADER } from './middleware/project-auth.js';
 import {
   errorBody,
   HTTP_STATUS,
-  isLoopbackOrigin,
+  isTrustedOrigin,
+  normalizeTrustedOrigins,
   registerLocalBoundary,
 } from './middleware/local-boundary.js';
 import {
-  isValidProjectToken,
+  isUsableProjectRoot,
   registerProjectGuard,
 } from './middleware/project-auth.js';
+
+export { isUsableProjectRoot } from './middleware/project-auth.js';
 
 /** 项目路由统一挂载前缀；业务插件在子实例上注册相对路径 */
 export const PROJECT_ROUTE_PREFIX = '/api/project';
@@ -47,21 +52,24 @@ function containsChinese(text: string): boolean {
 /**
  * 项目路由注册回调：由业务编排插件提供。
  * 传入的 app 已带 PROJECT_ROUTE_PREFIX 前缀，插件应注册相对路径。
+ * `root` 是启动配置的默认项目根目录；单个请求的实际根目录由请求头解析后绑定到请求上。
  */
 export type RegisterProjectRoutes = (
   app: FastifyInstance,
-  deps: { prisma: PrismaClient; root: string },
+  deps: { prisma?: PrismaClient; root: string | null; recent?: RecentProjects },
 ) => Promise<void>;
 
 /** 创建应用所需选项 */
 export interface CreateAppOptions {
-  /** 注入的 Prisma Client；模块初始化时创建并复用 */
-  prisma: PrismaClient;
-  /** 显式配置的项目专属根目录，必须是绝对路径；未配置时为 null */
+  /** 测试专用的临时库；生产不注入全局连接。 */
+  prisma?: PrismaClient;
+  /** 本机最近项目记录目录，测试未指定时不读写用户配置。 */
+  globalDirectory?: string;
+  /** 显式配置的默认项目根目录，必须是绝对路径；未配置时为 null */
   projectRoot: string | null;
-  /** 显式配置的项目访问密钥；未配置或无效时为 null */
-  projectToken: string | null;
-  /** 业务路由注册回调；task-11 接线前可为空 */
+  /** 可信页面来源列表；未提供时只信任默认的 Vite 开发页面来源 */
+  trustedOrigins?: readonly string[];
+  /** 业务路由注册回调；未提供时项目前缀统一返回 503 */
   registerProjectRoutes?: RegisterProjectRoutes;
   /** 是否启用 Fastify 日志，默认启用；测试可传 false */
   logger?: boolean;
@@ -73,37 +81,30 @@ export interface CreateAppOptions {
 export interface CreatedApp {
   /** Fastify 实例 */
   app: FastifyInstance;
-  /** 已生效的项目根目录；未配置时为 null */
+  /** 已生效的默认项目根目录；未配置时为 null */
   projectRoot: string | null;
-  /** 已生效的项目访问密钥；未配置或无效时为 null */
-  projectToken: string | null;
   /** 项目功能是否已完整接线 */
   projectReady: boolean;
 }
 
-/** 判断项目根目录配置是否可用：非空且为绝对路径 */
-export function isUsableProjectRoot(root: string | null | undefined): root is string {
-  if (typeof root !== 'string' || root.trim() === '') return false;
-  return /^([A-Za-z]:[\\/]|\/|\\\\)/.test(root.trim());
-}
-
 /**
  * 创建 TagHaven 后端应用。
- * 项目根与密钥缺失或无效时仍启动健康检查与占位接口，但项目路由统一返回 503。
+ * 默认项目根未配置或无效时仍启动健康检查、占位接口与项目路由，
+ * 但请求既未带项目根头、也没有默认根时项目接口返回 503。
  */
 export async function createApp(options: CreateAppOptions): Promise<CreatedApp> {
   const projectRoot = isUsableProjectRoot(options.projectRoot) ? options.projectRoot.trim() : null;
-  const projectToken = isValidProjectToken(options.projectToken) ? options.projectToken : null;
-  const projectReady = Boolean(projectRoot && projectToken && options.registerProjectRoutes);
+  const projectReady = Boolean(options.registerProjectRoutes);
+  const trustedOrigins = normalizeTrustedOrigins(options.trustedOrigins);
 
   const app = Fastify({
     logger:
       options.logger === false
         ? false
         : {
-            // 敏感头不进日志：去掉 Authorization 与 Cookie
+            // 敏感头不进日志：去掉 Cookie 与携带绝对路径的项目根目录头
             redact: {
-              paths: ['req.headers.authorization', 'req.headers.cookie'],
+              paths: ['req.headers.cookie', 'req.headers["x-taghaven-root"]'],
               remove: true,
             },
             stream: options.loggerStream,
@@ -144,15 +145,15 @@ export async function createApp(options: CreateAppOptions): Promise<CreatedApp> 
   });
 
   // 来源、Host 与回环校验放在最外层，先于业务与 CORS 生效。
-  registerLocalBoundary(app);
+  registerLocalBoundary(app, trustedOrigins);
 
   await app.register(cors, {
     origin: (origin, callback) => {
-      // 只对明确的本机回环来源放开跨域；不带 Origin 的同源或本机工具请求由边界钩子校验
-      callback(null, origin !== undefined && isLoopbackOrigin(origin) ? origin : false);
+      // 只对显式可信的回环来源放开跨域，不放行任意回环端口
+      callback(null, origin !== undefined && isTrustedOrigin(origin, trustedOrigins) ? origin : false);
     },
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Authorization', 'Content-Type'],
+    allowedHeaders: ['Content-Type', 'X-Taghaven-Client', 'X-Taghaven-Root'],
     credentials: false,
     maxAge: CORS_MAX_AGE_SECONDS,
   });
@@ -166,9 +167,10 @@ export async function createApp(options: CreateAppOptions): Promise<CreatedApp> 
     };
   });
 
-  app.get('/api/placeholder', async () => {
+  const testClient = options.prisma;
+  if (testClient) app.get('/api/placeholder', async () => {
     // 空程序占位接口，证明后端、Prisma 与共享包链路已打通。
-    const meta = await options.prisma.appMeta.upsert({
+    const meta = await testClient.appMeta.upsert({
       where: { id: 'default' },
       update: {},
       create: { id: 'default' },
@@ -179,26 +181,49 @@ export async function createApp(options: CreateAppOptions): Promise<CreatedApp> 
     };
   });
 
-  // 项目路径守卫在根实例上按前缀生效，未注册业务路由时也能返回 401/503。
-  registerProjectGuard(app, { ready: projectReady, token: projectToken }, PROJECT_ROUTE_PREFIX);
+  const recent = options.globalDirectory ? new RecentProjects(options.globalDirectory) : undefined;
+  if (recent) {
+    await app.register(async (instance) => {
+      instance.addHook('onRequest', async (request, reply) => {
+        if (!hasProjectClientHeader(request.headers[PROJECT_CLIENT_HEADER])) {
+          return reply.code(403).send(errorBody(403, '仅允许本机客户端访问最近项目'));
+        }
+        reply.header('Cache-Control', 'no-store');
+      });
+      instance.get('/api/recent-projects', async () => recent.list());
+      instance.delete('/api/recent-projects', async (request, reply) => {
+        const root = (request.body as { root?: string } | null)?.root;
+        if (!isUsableProjectRoot(root)) return reply.code(400).send(errorBody(400, '项目路径无效'));
+        return recent.update(root);
+      });
+    });
+  }
+
+  // 项目路径守卫在根实例上按前缀生效，即使未接入业务路由也能给出稳定状态码。
+  registerProjectGuard(
+    app,
+    { ready: projectReady, defaultRoot: projectRoot },
+    PROJECT_ROUTE_PREFIX,
+  );
 
   // 项目路由统一前缀：业务插件注册相对路径。
-  await app.register(
-    async (instance) => {
-      if (projectReady && projectRoot && options.registerProjectRoutes) {
-        await options.registerProjectRoutes(instance, {
+  if (projectReady && options.registerProjectRoutes) {
+    const registerRoutes = options.registerProjectRoutes;
+    await app.register(
+      async (instance) => {
+        await registerRoutes(instance, {
           prisma: options.prisma,
+          recent,
           root: projectRoot,
         });
-      }
-    },
-    { prefix: PROJECT_ROUTE_PREFIX },
-  );
+      },
+      { prefix: PROJECT_ROUTE_PREFIX },
+    );
+  }
 
   return {
     app,
     projectRoot,
-    projectToken,
     projectReady,
   };
 }

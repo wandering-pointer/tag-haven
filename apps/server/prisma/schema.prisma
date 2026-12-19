@@ -106,15 +106,15 @@ model FileIndex {
   @@map("file_index")
 }
 
-/// 标签关系投影：只保存在用标签，停用标签在替换投影时移除。
+/// 标签关系投影：合并清单预设标签与文件实际标签，按名称比较键唯一；删除预设后同名文件标签按非预设投影。
 model TagIndex {
-  /// 复用清单中的标签标识（UUID 规范形式）；与项目标识组成复合主键。
+  /// 预设标签复用清单中的标签标识；非预设文件标签使用按项目与名称比较键生成的稳定内部 UUID；与项目标识组成复合主键。
   id         String
   /// 所属项目标识。
   projectId  String   @map("project_id")
-  /// 标签显示名（已去首尾空白）。
+  /// 标签显示名：命中预设时取预设名，否则取文件标签的规范显示写法。
   name       String
-  /// 名称比较键：显示名经 NFKC 与小写转换后的结果。
+  /// 名称比较键：显示名经 NFKC 与小写转换后的结果，项目内唯一。
   nameKey    String   @map("name_key")
   /// 索引行创建时间（UTC）。
   createTime DateTime @default(now()) @map("create_time")
@@ -126,7 +126,7 @@ model TagIndex {
   @@map("tag_index")
 }
 
-/// 文件赋标关系投影：只保存文件对在用标签的有效赋标。
+/// 文件赋标关系投影：保存文件标签名称按名称比较键解析后的有效赋标。
 model FileTag {
   /// 主键，关联行的独立 UUID。
   id         String   @id
@@ -134,7 +134,7 @@ model FileTag {
   projectId  String   @map("project_id")
   /// 文件标识。
   fileId     String   @map("file_id")
-  /// 标签标识。
+  /// 标签标识，指向本项目标签投影中的行（预设标识或内部标识）。
   tagId      String   @map("tag_id")
   /// 索引行创建时间（UTC）。
   createTime DateTime @default(now()) @map("create_time")
@@ -177,7 +177,7 @@ model GroupMember {
   projectId  String   @map("project_id")
   /// 快捷组标识。
   groupId    String   @map("group_id")
-  /// 标签标识。
+  /// 标签标识，指向本项目中的预设标签。
   tagId      String   @map("tag_id")
   /// 组内序位，对应清单中该组 tagIds 数组的下标。
   position   Int

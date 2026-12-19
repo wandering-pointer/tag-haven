@@ -7,7 +7,8 @@ import {
   parseProjectManifest,
   serializeProjectManifest,
 } from '../src/lib/metadata.js';
-import type { FileMetadata, ProjectManifest, Tag, TagGroup } from '../src/lib/metadata.js';
+import type { FileMetadata, ProjectManifest } from '../src/lib/metadata.js';
+import * as tagsModule from '../src/services/tags.js';
 import {
   TagOperationError,
   assignGroupToFile,
@@ -16,14 +17,15 @@ import {
   createGroup,
   createTag,
   deleteGroup,
-  findActiveTagByName,
-  getFileActiveTagIds,
+  deleteTag,
+  findTagByName,
   getGroupTagIds,
   removeTagsFromFile,
   renameGroup,
   renameTag,
+  reorderFileTags,
   reorderGroups,
-  retireTag,
+  setFileNote,
   setFileTags,
   setGroupTags,
 } from '../src/services/tags.js';
@@ -37,7 +39,7 @@ const TAG_IMPORTANT = 'aaaaaaaa-0000-4000-8000-000000000001';
 /** 测试用标签标识：报告（在用）。 */
 const TAG_REPORT = 'aaaaaaaa-0000-4000-8000-000000000002';
 
-/** 测试用标签标识：旧标签（已停用）。 */
+/** 测试用标签标识：已从清单删除的旧标签。 */
 const TAG_RETIRED = 'aaaaaaaa-0000-4000-8000-000000000003';
 
 /** 测试用快捷组标识：常用。 */
@@ -48,6 +50,9 @@ const GROUP_ARCHIVE = 'bbbbbbbb-0000-4000-8000-000000000002';
 
 /** 测试用文件标识。 */
 const FILE_ID = 'cccccccc-0000-4000-8000-000000000001';
+
+/** 另一个测试用文件标识，用于同时保留两份文件。 */
+const OTHER_FILE_ID = 'cccccccc-0000-4000-8000-000000000002';
 
 /** 测试用 UTC 时间。 */
 const CANONICAL_TIME = '2025-01-02T03:04:05.000Z';
@@ -68,9 +73,8 @@ function createManifest(overrides: Partial<ProjectManifest> = {}): ProjectManife
     updatedAt: CANONICAL_TIME,
     name: '示例项目',
     tags: [
-      { id: TAG_IMPORTANT, name: '重要', retired: false },
-      { id: TAG_REPORT, name: '报告', retired: false },
-      { id: TAG_RETIRED, name: '旧标签', retired: true },
+      { id: TAG_IMPORTANT, name: '重要' },
+      { id: TAG_REPORT, name: '报告' },
     ],
     groups: [
       { id: GROUP_COMMON, name: '常用', tagIds: [TAG_REPORT, TAG_IMPORTANT] },
@@ -80,7 +84,7 @@ function createManifest(overrides: Partial<ProjectManifest> = {}): ProjectManife
   };
 }
 
-/** 构造一份合法的逐文件文档。 */
+/** 构造一份合法的逐文件文档；文件标签是独立文本，默认含「报告」。 */
 function createFile(overrides: Partial<FileMetadata> = {}): FileMetadata {
   return {
     formatVersion: METADATA_FORMAT_VERSION,
@@ -90,7 +94,7 @@ function createFile(overrides: Partial<FileMetadata> = {}): FileMetadata {
     updatedAt: CANONICAL_TIME,
     fileId: FILE_ID,
     relativePath: 'docs/report.md',
-    tagIds: [TAG_REPORT],
+    tags: ['报告'],
     ...overrides,
   };
 }
@@ -113,13 +117,18 @@ function expectTagError(
   return caught;
 }
 
+/** 断言逐文件操作结果只包含 `file` 与 `changed`，不再携带清单或标签列表。 */
+function expectFileResultKeys(result: object): void {
+  assert.deepEqual(Object.keys(result).sort(), ['changed', 'file']);
+}
+
 test('createTag 创建标签、裁剪名称并推进清单修订', () => {
   const manifest = createManifest();
   const before = structuredClone(manifest);
   const result = createTag(manifest, { name: '  新标签  ', expectedRevision: 1, now: NOW });
   assert.equal(result.changed, true);
   assert.equal(result.tag.name, '新标签');
-  assert.equal(result.tag.retired, false);
+  assert.equal('retired' in result.tag, false);
   assert.match(result.tag.id, /^[0-9a-f-]{36}$/);
   assert.equal(result.manifest.revision, 2);
   assert.equal(result.manifest.updatedAt, NOW_TEXT);
@@ -131,7 +140,11 @@ test('createTag 创建标签、裁剪名称并推进清单修订', () => {
 
 test('createTag 按比较键拒绝重复名称', () => {
   const manifest = createManifest();
-  expectTagError(() => createTag(manifest, { name: '重要', expectedRevision: 1 }), 'TAG_NAME_CONFLICT', 409);
+  expectTagError(
+    () => createTag(manifest, { name: '重要', expectedRevision: 1 }),
+    'TAG_NAME_CONFLICT',
+    409,
+  );
   expectTagError(
     () => createTag(manifest, { name: '  重要  ', expectedRevision: 1 }),
     'TAG_NAME_CONFLICT',
@@ -145,7 +158,10 @@ test('createTag 按比较键拒绝重复名称', () => {
   );
   // 拉丁字母按不依赖地区的小写比较键判重
   const withAscii = createManifest({
-    tags: [...manifest.tags, { id: 'aaaaaaaa-0000-4000-8000-0000000000aa', name: 'Report', retired: false }],
+    tags: [
+      ...manifest.tags,
+      { id: 'aaaaaaaa-0000-4000-8000-0000000000aa', name: 'Report' },
+    ],
   });
   expectTagError(
     () => createTag(withAscii, { name: 'report', expectedRevision: 1 }),
@@ -157,7 +173,11 @@ test('createTag 按比较键拒绝重复名称', () => {
 test('createTag 拒绝空名称、控制字符与非字符串', () => {
   const manifest = createManifest();
   expectTagError(() => createTag(manifest, { name: '', expectedRevision: 1 }), 'INVALID_INPUT', 400);
-  expectTagError(() => createTag(manifest, { name: '   ', expectedRevision: 1 }), 'INVALID_INPUT', 400);
+  expectTagError(
+    () => createTag(manifest, { name: '   ', expectedRevision: 1 }),
+    'INVALID_INPUT',
+    400,
+  );
   expectTagError(
     () => createTag(manifest, { name: '标\u0007签', expectedRevision: 1 }),
     'INVALID_INPUT',
@@ -170,18 +190,17 @@ test('createTag 拒绝空名称、控制字符与非字符串', () => {
   );
 });
 
-test('createTag 可复用已停用标签的名称并生成新标识', () => {
+test('createTag 可复用已删除预置的名称并生成新标识', () => {
   const manifest = createManifest();
-  const result = createTag(manifest, { name: '旧标签', expectedRevision: 1, now: NOW });
+  const deleted = deleteTag(manifest, { tagId: TAG_REPORT, expectedRevision: 1, now: NOW }).manifest;
+  const result = createTag(deleted, { name: '报告', expectedRevision: deleted.revision, now: NOW });
   assert.equal(result.changed, true);
-  assert.notEqual(result.tag.id, TAG_RETIRED);
-  assert.equal(result.tag.retired, false);
+  assert.notEqual(result.tag.id, TAG_REPORT);
+  assert.equal('retired' in result.tag, false);
   assert.doesNotThrow(() => parseProjectManifest(result.manifest));
-  // 旧标签保持停用，不恢复旧关联
-  const retired = result.manifest.tags.find((tag) => tag.id === TAG_RETIRED);
-  assert.equal(retired?.retired, true);
-  // 两个同名标签一个在用、一个已停用，查找返回在用项
-  assert.equal(findActiveTagByName(result.manifest, '旧标签')?.id, result.tag.id);
+  // 旧标识不会恢复，查找返回新标签
+  assert.equal(result.manifest.tags.some((tag) => tag.id === TAG_REPORT), false);
+  assert.equal(findTagByName(result.manifest, '报告')?.id, result.tag.id);
 });
 
 test('createTag 拒绝过期的清单修订', () => {
@@ -193,9 +212,14 @@ test('createTag 拒绝过期的清单修订', () => {
   );
 });
 
-test('renameTag 改名成功并拒绝与其他在用标签重名', () => {
+test('renameTag 改名成功并拒绝与其他标签重名', () => {
   const manifest = createManifest();
-  const renamed = renameTag(manifest, { tagId: TAG_REPORT, name: ' 文档 ', expectedRevision: 1, now: NOW });
+  const renamed = renameTag(manifest, {
+    tagId: TAG_REPORT,
+    name: ' 文档 ',
+    expectedRevision: 1,
+    now: NOW,
+  });
   assert.equal(renamed.changed, true);
   assert.equal(renamed.tag.name, '文档');
   assert.equal(renamed.manifest.revision, 2);
@@ -223,29 +247,39 @@ test('renameTag 相同显示名不变化；仅改变大小写显示形式允许�
 
   const recased = createManifest({
     tags: [
-      { id: TAG_IMPORTANT, name: 'Report', retired: false },
-      { id: TAG_REPORT, name: 'Other', retired: false },
+      { id: TAG_IMPORTANT, name: 'Report' },
+      { id: TAG_REPORT, name: 'Other' },
     ],
     groups: [],
   });
-  const result = renameTag(recased, { tagId: TAG_IMPORTANT, name: 'report', expectedRevision: 1, now: NOW });
+  const result = renameTag(recased, {
+    tagId: TAG_IMPORTANT,
+    name: 'report',
+    expectedRevision: 1,
+    now: NOW,
+  });
   assert.equal(result.changed, true);
   assert.equal(result.manifest.revision, 2);
   assert.equal(result.tag.name, 'report');
   assert.doesNotThrow(() => parseProjectManifest(result.manifest));
 });
 
-test('renameTag 拒绝不存在的标签与已停用标签', () => {
+test('renameTag 拒绝不存在的标签（含已删除标签）', () => {
   const manifest = createManifest();
   expectTagError(
-    () => renameTag(manifest, { tagId: 'aaaaaaaa-0000-4000-8000-0000000000ff', name: '新名', expectedRevision: 1 }),
+    () => renameTag(manifest, {
+      tagId: 'aaaaaaaa-0000-4000-8000-0000000000ff',
+      name: '新名',
+      expectedRevision: 1,
+    }),
     'TAG_NOT_FOUND',
     404,
   );
+  const deleted = deleteTag(manifest, { tagId: TAG_REPORT, expectedRevision: 1 }).manifest;
   expectTagError(
-    () => renameTag(manifest, { tagId: TAG_RETIRED, name: '新名', expectedRevision: 1 }),
-    'TAG_RETIRED',
-    409,
+    () => renameTag(deleted, { tagId: TAG_REPORT, name: '新名', expectedRevision: deleted.revision }),
+    'TAG_NOT_FOUND',
+    404,
   );
   expectTagError(
     () => renameTag(manifest, { tagId: TAG_REPORT, name: '报告', expectedRevision: 9 }),
@@ -254,14 +288,15 @@ test('renameTag 拒绝不存在的标签与已停用标签', () => {
   );
 });
 
-test('retireTag 停用标签并移出所有快捷组', () => {
+test('deleteTag 从清单物理删除标签并移出所有快捷组', () => {
   const manifest = createManifest();
-  const result = retireTag(manifest, { tagId: TAG_REPORT, expectedRevision: 1, now: NOW });
+  const result = deleteTag(manifest, { tagId: TAG_REPORT, expectedRevision: 1, now: NOW });
   assert.equal(result.changed, true);
-  assert.equal(result.tag.retired, true);
+  assert.equal(result.tag.id, TAG_REPORT);
   assert.equal(result.tag.name, '报告');
   assert.equal(result.manifest.revision, 2);
-  assert.equal(result.manifest.tags.length, manifest.tags.length);
+  assert.equal(result.manifest.tags.length, manifest.tags.length - 1);
+  assert.equal(result.manifest.tags.some((tag) => tag.id === TAG_REPORT), false);
   assert.deepEqual(result.manifest.groups[0]?.tagIds, [TAG_IMPORTANT]);
   assert.deepEqual(result.manifest.groups[1]?.tagIds, []);
   assert.deepEqual(manifest.groups[0]?.tagIds, [TAG_REPORT, TAG_IMPORTANT], '入参不得被修改');
@@ -269,50 +304,82 @@ test('retireTag 停用标签并移出所有快捷组', () => {
   assert.deepEqual(getGroupTagIds(result.manifest, GROUP_COMMON), [TAG_IMPORTANT]);
 });
 
-test('retireTag 对已停用标签幂等，不推进修订', () => {
+test('deleteTag 拒绝不存在的标签，删除后再次删除返回 TAG_NOT_FOUND', () => {
   const manifest = createManifest();
-  const result = retireTag(manifest, { tagId: TAG_RETIRED, expectedRevision: 1 });
-  assert.equal(result.changed, false);
-  assert.equal(result.manifest, manifest);
-  assert.equal(result.tag.id, TAG_RETIRED);
-  assert.equal(result.tag.retired, true);
   expectTagError(
-    () => retireTag(manifest, { tagId: 'aaaaaaaa-0000-4000-8000-0000000000ff', expectedRevision: 1 }),
+    () => deleteTag(manifest, { tagId: 'aaaaaaaa-0000-4000-8000-0000000000ff', expectedRevision: 1 }),
+    'TAG_NOT_FOUND',
+    404,
+  );
+  expectTagError(
+    () => deleteTag(manifest, { tagId: TAG_REPORT, expectedRevision: 2 }),
+    'REVISION_CONFLICT',
+    409,
+  );
+  const deleted = deleteTag(manifest, { tagId: TAG_REPORT, expectedRevision: 1, now: NOW });
+  expectTagError(
+    () => deleteTag(deleted.manifest, { tagId: TAG_REPORT, expectedRevision: deleted.manifest.revision }),
     'TAG_NOT_FOUND',
     404,
   );
 });
 
-test('retireTag 之后文件旧引用不展示，下次实际保存时剔除', () => {
+test('清单预设改名、删除与删除快捷组都不改写已有文件标签', () => {
   const manifest = createManifest();
-  const file = createFile({ tagIds: [TAG_REPORT, TAG_IMPORTANT] });
-  const retiredManifest = retireTag(manifest, { tagId: TAG_REPORT, expectedRevision: 1, now: NOW }).manifest;
+  const file = createFile({ tags: ['报告', '重要', '手写标签'] });
+  const before = structuredClone(file);
 
-  // 读视图隐藏停用引用，不改文件
-  assert.deepEqual(getFileActiveTagIds(retiredManifest, file), [TAG_IMPORTANT]);
-  assert.deepEqual(file.tagIds, [TAG_REPORT, TAG_IMPORTANT]);
+  // 删除预设：只改清单与组，文件里的同名文本原样保留
+  const deletedManifest = deleteTag(manifest, {
+    tagId: TAG_REPORT,
+    expectedRevision: 1,
+    now: NOW,
+  }).manifest;
+  assert.deepEqual(file, before, '删除预设不得改写文件');
 
-  // 再次对含有旧停用引用的文件执行赋标保存：在用集合没变，但存储的旧引用被清理并推进修订
-  const noop = assignTagsToFile(retiredManifest, file, {
-    tagIds: [TAG_IMPORTANT],
-    expectedManifestRevision: retiredManifest.revision,
+  // 已删除预设名仍作为文件文本被移除，移除按名称匹配而非预设是否存在
+  const removed = removeTagsFromFile(deletedManifest, file, {
+    tags: ['报告'],
+    expectedManifestRevision: deletedManifest.revision,
     expectedFileRevision: file.revision,
-  });
-  assert.equal(noop.changed, true);
-  assert.deepEqual(noop.file.tagIds, [TAG_IMPORTANT]);
-  assert.equal(noop.file.revision, 2);
-  assert.notEqual(noop.file, file);
-
-  // 清理后的文件再次执行同一赋标才是真正的幂等：不推进修订
-  const saved = assignTagsToFile(retiredManifest, noop.file, {
-    tagIds: [TAG_IMPORTANT],
-    expectedManifestRevision: retiredManifest.revision,
-    expectedFileRevision: noop.file.revision,
     now: NOW,
   });
-  assert.equal(saved.changed, false);
-  assert.equal(saved.file, noop.file);
-  assert.doesNotThrow(() => parseFileMetadata(noop.file));
+  assert.equal(removed.changed, true);
+  assert.deepEqual(removed.file.tags, ['重要', '手写标签']);
+
+  // 预设改名后，只有后续赋标使用新名称；旧文件保持已有文本
+  const renamedManifest = renameTag(manifest, {
+    tagId: TAG_REPORT,
+    name: '文档',
+    expectedRevision: 1,
+    now: NOW,
+  }).manifest;
+  assert.deepEqual(file, before, '改名预设不得改写文件');
+  const otherFile = createFile({ fileId: OTHER_FILE_ID, tags: [] });
+  const assigned = assignTagsToFile(renamedManifest, otherFile, {
+    tags: ['文档', '手写标签'],
+    expectedManifestRevision: renamedManifest.revision,
+    expectedFileRevision: 1,
+    now: NOW,
+  });
+  assert.deepEqual(assigned.file.tags, ['文档', '手写标签']);
+
+  // 删除快捷组只改清单；之后按组赋标会因组不存在被拒绝，文件本身不受影响
+  const withoutGroup = deleteGroup(manifest, {
+    groupId: GROUP_COMMON,
+    expectedRevision: 1,
+    now: NOW,
+  }).manifest;
+  assert.deepEqual(file, before, '删除快捷组不得改写文件');
+  expectTagError(
+    () => assignGroupToFile(withoutGroup, file, {
+      groupId: GROUP_COMMON,
+      expectedManifestRevision: withoutGroup.revision,
+      expectedFileRevision: file.revision,
+    }),
+    'GROUP_NOT_FOUND',
+    404,
+  );
 });
 
 test('createGroup 创建快捷组，校验组名唯一与成员合法性', () => {
@@ -344,17 +411,25 @@ test('createGroup 创建快捷组，校验组名唯一与成员合法性', () =>
     400,
   );
   expectTagError(
-    () => createGroup(manifest, { name: '新组', tagIds: [TAG_IMPORTANT, TAG_IMPORTANT], expectedRevision: 1 }),
+    () => createGroup(manifest, {
+      name: '新组',
+      tagIds: [TAG_IMPORTANT, TAG_IMPORTANT],
+      expectedRevision: 1,
+    }),
     'INVALID_INPUT',
     400,
   );
   expectTagError(
     () => createGroup(manifest, { name: '新组', tagIds: [TAG_RETIRED], expectedRevision: 1 }),
-    'TAG_RETIRED',
-    409,
+    'TAG_NOT_FOUND',
+    404,
   );
   expectTagError(
-    () => createGroup(manifest, { name: '新组', tagIds: ['aaaaaaaa-0000-4000-8000-0000000000ff'], expectedRevision: 1 }),
+    () => createGroup(manifest, {
+      name: '新组',
+      tagIds: ['aaaaaaaa-0000-4000-8000-0000000000ff'],
+      expectedRevision: 1,
+    }),
     'TAG_NOT_FOUND',
     404,
   );
@@ -367,7 +442,12 @@ test('createGroup 创建快捷组，校验组名唯一与成员合法性', () =>
 
 test('renameGroup 改名与重名拒绝', () => {
   const manifest = createManifest();
-  const renamed = renameGroup(manifest, { groupId: GROUP_ARCHIVE, name: '已归档', expectedRevision: 1, now: NOW });
+  const renamed = renameGroup(manifest, {
+    groupId: GROUP_ARCHIVE,
+    name: '已归档',
+    expectedRevision: 1,
+    now: NOW,
+  });
   assert.equal(renamed.changed, true);
   assert.equal(renamed.group.name, '已归档');
   assert.equal(renamed.group.id, GROUP_ARCHIVE);
@@ -385,7 +465,11 @@ test('renameGroup 改名与重名拒绝', () => {
     409,
   );
   expectTagError(
-    () => renameGroup(manifest, { groupId: 'bbbbbbbb-0000-4000-8000-0000000000ff', name: 'x', expectedRevision: 1 }),
+    () => renameGroup(manifest, {
+      groupId: 'bbbbbbbb-0000-4000-8000-0000000000ff',
+      name: 'x',
+      expectedRevision: 1,
+    }),
     'GROUP_NOT_FOUND',
     404,
   );
@@ -422,11 +506,15 @@ test('setGroupTags 替换成员并保持顺序；相同顺序幂等', () => {
 
   expectTagError(
     () => setGroupTags(manifest, { groupId: GROUP_COMMON, tagIds: [TAG_RETIRED], expectedRevision: 1 }),
-    'TAG_RETIRED',
-    409,
+    'TAG_NOT_FOUND',
+    404,
   );
   expectTagError(
-    () => setGroupTags(manifest, { groupId: GROUP_COMMON, tagIds: [TAG_REPORT, TAG_REPORT], expectedRevision: 1 }),
+    () => setGroupTags(manifest, {
+      groupId: GROUP_COMMON,
+      tagIds: [TAG_REPORT, TAG_REPORT],
+      expectedRevision: 1,
+    }),
     'INVALID_INPUT',
     400,
   );
@@ -445,11 +533,17 @@ test('reorderGroups 重排展示顺序并拒绝缺漏或重复的组标识', () 
     now: NOW,
   });
   assert.equal(reordered.changed, true);
-  assert.deepEqual(reordered.manifest.groups.map((group) => group.id), [GROUP_ARCHIVE, GROUP_COMMON]);
+  assert.deepEqual(reordered.manifest.groups.map((group) => group.id), [
+    GROUP_ARCHIVE,
+    GROUP_COMMON,
+  ]);
   assert.equal(reordered.manifest.revision, 2);
   assert.deepEqual(manifest.groups.map((group) => group.id), [GROUP_COMMON, GROUP_ARCHIVE]);
 
-  const same = reorderGroups(manifest, { groupIds: [GROUP_COMMON, GROUP_ARCHIVE], expectedRevision: 1 });
+  const same = reorderGroups(manifest, {
+    groupIds: [GROUP_COMMON, GROUP_ARCHIVE],
+    expectedRevision: 1,
+  });
   assert.equal(same.changed, false);
   assert.equal(same.manifest, manifest);
 
@@ -493,232 +587,273 @@ test('deleteGroup 删除快捷组且不影响标签与组标识以外的顺序',
   );
 });
 
-test('assignTagsToFile 赋标去重、按标识排序且同集合重复赋标无变化', () => {
+test('assignTagsToFile 追加标签名称，按比较键去重并保留首次写法与顺序', () => {
   const manifest = createManifest();
-  const file = createFile();
+  const manifestBefore = structuredClone(manifest);
+  const file = createFile({ tags: ['报告', 'Report'] });
+  const fileBefore = structuredClone(file);
   const assigned = assignTagsToFile(manifest, file, {
-    tagIds: [TAG_IMPORTANT, TAG_IMPORTANT, TAG_REPORT],
+    tags: [' 重要 ', '报告', 'report', '重要', 'ＲＥＰＯＲＴ'],
     expectedManifestRevision: 1,
     expectedFileRevision: 1,
     now: NOW,
   });
+  expectFileResultKeys(assigned);
   assert.equal(assigned.changed, true);
   assert.equal(assigned.file.revision, 2);
   assert.equal(assigned.file.updatedAt, NOW_TEXT);
-  assert.deepEqual(assigned.file.tagIds, [TAG_IMPORTANT, TAG_REPORT]);
-  assert.deepEqual(file.tagIds, [TAG_REPORT]);
+  // 已有「Report」保留写法，输入「report」与全角「ＲＥＰＯＲＴ」视为重复
+  assert.deepEqual(assigned.file.tags, ['报告', 'Report', '重要']);
+  assert.equal(assigned.file.fileId, FILE_ID);
+  assert.equal(assigned.file.relativePath, 'docs/report.md');
+  assert.equal(assigned.file.createdAt, CANONICAL_TIME);
+  assert.deepEqual(file, fileBefore, '入参文件不得被修改');
+  assert.deepEqual(manifest, manifestBefore, '文件赋标不得修改清单预设');
+  assert.equal(manifest.revision, 1);
+  assert.equal('manifest' in assigned, false);
+  assert.doesNotThrow(() => parseFileMetadata(assigned.file));
 
+  // 已包含全部名称时返回原对象、不推进修订
   const repeat = assignTagsToFile(manifest, assigned.file, {
-    tagIds: [TAG_REPORT, TAG_IMPORTANT],
+    tags: ['重要', '报告'],
     expectedManifestRevision: 1,
     expectedFileRevision: 2,
   });
   assert.equal(repeat.changed, false);
   assert.equal(repeat.file, assigned.file);
   assert.equal(repeat.file.revision, 2);
-
-  expectTagError(
-    () => assignTagsToFile(manifest, file, {
-      tagIds: [TAG_RETIRED],
-      expectedManifestRevision: 1,
-      expectedFileRevision: 1,
-    }),
-    'TAG_RETIRED',
-    409,
-  );
-  expectTagError(
-    () => assignTagsToFile(manifest, file, {
-      tagIds: ['aaaaaaaa-0000-4000-8000-0000000000ff'],
-      expectedManifestRevision: 1,
-      expectedFileRevision: 1,
-    }),
-    'TAG_NOT_FOUND',
-    404,
-  );
-  expectTagError(
-    () => assignTagsToFile(manifest, file, {
-      tagIds: [TAG_IMPORTANT],
-      expectedManifestRevision: 1,
-      expectedFileRevision: 5,
-    }),
-    'REVISION_CONFLICT',
-    409,
-  );
-  expectTagError(
-    () => assignTagsToFile(manifest, file, {
-      tagIds: [TAG_IMPORTANT],
-      expectedManifestRevision: 4,
-      expectedFileRevision: 1,
-    }),
-    'REVISION_CONFLICT',
-    409,
-  );
+  expectFileResultKeys(repeat);
 });
 
-test('removeTagsFromFile 移除标签；移除不在文件上的标签不改变文件', () => {
+test('assignTagsToFile 不要求名称存在于预设，也不拒绝文件上的任意旧名称', () => {
   const manifest = createManifest();
-  const file = createFile({ tagIds: [TAG_REPORT, TAG_IMPORTANT] });
+  const file = createFile({ tags: ['自定义', '旧标签', '任意文本'] });
+  const assigned = assignTagsToFile(manifest, file, {
+    tags: ['新文本'],
+    expectedManifestRevision: 1,
+    expectedFileRevision: 1,
+    now: NOW,
+  });
+  assert.equal(assigned.changed, true);
+  assert.deepEqual(assigned.file.tags, ['自定义', '旧标签', '任意文本', '新文本']);
+  assert.equal(assigned.file.revision, 2);
+  assert.equal(manifest.tags.length, 2, '手输名称不得新建预设');
+  assert.doesNotThrow(() => parseFileMetadata(assigned.file));
+});
+
+test('removeTagsFromFile 按名称比较键移除，保留其余标签顺序与写法', () => {
+  const manifest = createManifest();
+  const manifestBefore = structuredClone(manifest);
+  const file = createFile({ tags: ['报告', 'Report', '重要', '自定义'] });
   const removed = removeTagsFromFile(manifest, file, {
-    tagIds: [TAG_IMPORTANT],
+    tags: [' 重要 ', 'report', '不存在的名称'],
     expectedManifestRevision: 1,
     expectedFileRevision: 1,
     now: NOW,
   });
+  expectFileResultKeys(removed);
   assert.equal(removed.changed, true);
-  assert.deepEqual(removed.file.tagIds, [TAG_REPORT]);
+  assert.deepEqual(removed.file.tags, ['报告', '自定义']);
   assert.equal(removed.file.revision, 2);
+  assert.equal(removed.file.updatedAt, NOW_TEXT);
+  assert.deepEqual(file.tags, ['报告', 'Report', '重要', '自定义'], '入参文件不得被修改');
+  assert.deepEqual(manifest, manifestBefore, '移除标签不得修改清单预设');
+  assert.doesNotThrow(() => parseFileMetadata(removed.file));
 
-  // 移除文件上没有的在用标签：保持无变化，不推进修订
-  const notOnFile = removeTagsFromFile(manifest, createFile(), {
-    tagIds: [TAG_IMPORTANT],
+  // 移除文件上不存在的名称（含已删除预设名）不改变文件、不推进修订
+  const absent = removeTagsFromFile(manifest, file, {
+    tags: ['旧标签', '不存在的名称'],
     expectedManifestRevision: 1,
     expectedFileRevision: 1,
   });
-  assert.equal(notOnFile.changed, false);
-  assert.equal(notOnFile.file.tagIds.length, 1);
-  // 重复给出的标签只移除一次；已停用标签不参与在用集合，移除它不改变文件
-  const onlyRetired = removeTagsFromFile(manifest, file, {
-    tagIds: [TAG_RETIRED],
+  assert.equal(absent.changed, false);
+  assert.equal(absent.file, file);
+  expectFileResultKeys(absent);
+
+  // 文件持有非预设的同名文本时，按名称仍可移除
+  const oldNameFile = createFile({ tags: ['旧标签', '其他'] });
+  const oldRemoved = removeTagsFromFile(manifest, oldNameFile, {
+    tags: ['旧标签'],
     expectedManifestRevision: 1,
     expectedFileRevision: 1,
+    now: NOW,
   });
-  assert.equal(onlyRetired.changed, false);
-  assert.equal(onlyRetired.file, file);
-
-  expectTagError(
-    () => removeTagsFromFile(manifest, file, {
-      tagIds: ['aaaaaaaa-0000-4000-8000-0000000000ff'],
-      expectedManifestRevision: 1,
-      expectedFileRevision: 1,
-    }),
-    'TAG_NOT_FOUND',
-    404,
-  );
+  assert.equal(oldRemoved.changed, true);
+  assert.deepEqual(oldRemoved.file.tags, ['其他']);
 });
 
-test('setFileTags 用给定在用标签集合整体替换文件标签', () => {
+test('setFileTags 按给定顺序与写法整体替换并去重，空数组表示清空', () => {
   const manifest = createManifest();
-  const file = createFile();
+  const manifestBefore = structuredClone(manifest);
+  const file = createFile({ tags: ['报告', '旧文本'] });
+
   const replaced = setFileTags(manifest, file, {
-    tagIds: [TAG_IMPORTANT],
+    tags: ['重要', '手写新标签', '重要'],
     expectedManifestRevision: 1,
     expectedFileRevision: 1,
     now: NOW,
   });
+  expectFileResultKeys(replaced);
   assert.equal(replaced.changed, true);
-  assert.deepEqual(replaced.file.tagIds, [TAG_IMPORTANT]);
+  assert.deepEqual(replaced.file.tags, ['重要', '手写新标签']);
   assert.equal(replaced.file.revision, 2);
+  assert.equal(replaced.file.updatedAt, NOW_TEXT);
+  assert.deepEqual(file.tags, ['报告', '旧文本'], '入参文件不得被修改');
+  assert.deepEqual(manifest, manifestBefore, '整体替换不得修改清单预设');
+  assert.doesNotThrow(() => parseFileMetadata(replaced.file));
 
-  const clear = setFileTags(manifest, file, {
-    tagIds: [],
+  // 顺序变化属于实际变化，保持给定顺序而不排序
+  const reordered = setFileTags(manifest, replaced.file, {
+    tags: ['手写新标签', '重要'],
     expectedManifestRevision: 1,
-    expectedFileRevision: 1,
+    expectedFileRevision: 2,
+    now: NOW,
   });
-  assert.equal(clear.changed, true);
-  assert.deepEqual(clear.file.tagIds, []);
+  assert.equal(reordered.changed, true);
+  assert.deepEqual(reordered.file.tags, ['手写新标签', '重要']);
+  assert.equal(reordered.file.revision, 3);
 
-  const same = setFileTags(manifest, file, {
-    tagIds: [TAG_REPORT],
+  // 相同名称序列（输入带多余空白）不推进修订，返回原对象
+  const same = setFileTags(manifest, reordered.file, {
+    tags: [' 手写新标签 ', '重要'],
     expectedManifestRevision: 1,
-    expectedFileRevision: 1,
+    expectedFileRevision: 3,
   });
   assert.equal(same.changed, false);
-  assert.equal(same.file, file);
+  assert.equal(same.file, reordered.file);
+  expectFileResultKeys(same);
 
+  // 大小写与全角不同的同名写法视为同一标签，保留首个写法
+  const folded = setFileTags(manifest, file, {
+    tags: ['Report', 'report', 'ＲＥＰＯＲＴ'],
+    expectedManifestRevision: 1,
+    expectedFileRevision: 1,
+    now: NOW,
+  });
+  assert.equal(folded.changed, true);
+  assert.deepEqual(folded.file.tags, ['Report']);
+
+  // 空数组清空文件标签
+  const cleared = setFileTags(manifest, file, {
+    tags: [],
+    expectedManifestRevision: 1,
+    expectedFileRevision: 1,
+    now: NOW,
+  });
+  assert.equal(cleared.changed, true);
+  assert.deepEqual(cleared.file.tags, []);
+  assert.equal(cleared.file.revision, 2);
+});
+
+test('reorderFileTags 只重排现有标签，保留写法与顺序并推进文件修订', () => {
+  const manifest = createManifest();
+  const manifestBefore = structuredClone(manifest);
+  const file = createFile({ tags: ['报告', 'ＡＢＣ', '重要'] });
+  const fileBefore = structuredClone(file);
+
+  const reordered = reorderFileTags(manifest, file, {
+    tags: ['重要', '报告', 'ＡＢＣ'],
+    expectedManifestRevision: 1,
+    expectedFileRevision: 1,
+    now: NOW,
+  });
+  expectFileResultKeys(reordered);
+  assert.equal(reordered.changed, true);
+  assert.deepEqual(reordered.file.tags, ['重要', '报告', 'ＡＢＣ']);
+  assert.equal(reordered.file.revision, 2);
+  assert.equal(reordered.file.updatedAt, NOW_TEXT);
+  assert.equal(reordered.file.fileId, FILE_ID);
+  assert.equal(reordered.file.relativePath, 'docs/report.md');
+  assert.deepEqual(file, fileBefore, '入参文件不得被修改');
+  assert.deepEqual(manifest, manifestBefore, '重排文件标签不得修改清单');
+  assert.equal('manifest' in reordered, false);
+  assert.doesNotThrow(() => parseFileMetadata(reordered.file));
+
+  // 顺序未变化时幂等，返回原对象且不推进修订
+  const same = reorderFileTags(manifest, reordered.file, {
+    tags: ['重要', '报告', 'ＡＢＣ'],
+    expectedManifestRevision: 1,
+    expectedFileRevision: 2,
+    now: NOW,
+  });
+  assert.equal(same.changed, false);
+  assert.equal(same.file, reordered.file);
+  assert.equal(same.file.revision, 2);
+  expectFileResultKeys(same);
+
+  // 空标签集合保持为空
+  const empty = createFile({ tags: [] });
+  const emptyResult = reorderFileTags(manifest, empty, {
+    tags: [],
+    expectedManifestRevision: 1,
+    expectedFileRevision: 1,
+  });
+  assert.equal(emptyResult.changed, false);
+  assert.equal(emptyResult.file, empty);
+});
+
+test('reorderFileTags 拒绝新增、缺失、重复、改名或改写写法的标签集合', () => {
+  const manifest = createManifest();
+  const file = createFile({ tags: ['报告', 'Report', '重要'] });
+  const fileBefore = structuredClone(file);
+  const invalidInputs: unknown[] = [
+    ['Report', '重要'],
+    ['报告', 'Report', '重要', '新标签'],
+    ['报告', 'Report', '重要', '重要'],
+    ['报告', '重要', '新标签'],
+    ['报告', 'report', '重要'],
+    ['报告', 'ＲＥＰＯＲＴ', '重要'],
+    ['报告', ' Report ', '重要'],
+    ['报告', 'Report'],
+    ['报告', '', '重要'],
+    ['报告', '标\u0007签', '重要'],
+    ['报告', 42, '重要'],
+    '报告',
+  ];
+  for (const tags of invalidInputs) {
+    expectTagError(
+      () => reorderFileTags(manifest, file, {
+        tags: tags as string[],
+        expectedManifestRevision: 1,
+        expectedFileRevision: 1,
+      }),
+      'INVALID_INPUT',
+      400,
+    );
+  }
+  assert.deepEqual(file, fileBefore, '失败操作不得修改入参');
+
+  // 修订过期、跨项目与非法文件文档均不产生结果
   expectTagError(
-    () => setFileTags(manifest, file, {
-      tagIds: [TAG_RETIRED],
+    () => reorderFileTags(manifest, file, {
+      tags: ['重要', 'Report', '报告'],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 2,
+    }),
+    'REVISION_CONFLICT',
+    409,
+  );
+  expectTagError(
+    () => reorderFileTags(manifest, file, {
+      tags: ['重要', 'Report', '报告'],
+      expectedManifestRevision: 2,
+      expectedFileRevision: 1,
+    }),
+    'REVISION_CONFLICT',
+    409,
+  );
+  expectTagError(
+    () => reorderFileTags(manifest, createFile({ projectId: 'eeeeeeee-0000-4000-8000-000000000001' }), {
+      tags: ['报告'],
       expectedManifestRevision: 1,
       expectedFileRevision: 1,
     }),
-    'TAG_RETIRED',
+    'PROJECT_MISMATCH',
     409,
   );
-});
-
-test('assignTagNamesToFile 复用已有标签、新建缺失标签并去重', () => {
-  const manifest = createManifest();
-  const file = createFile({ tagIds: [] });
-  const result = assignTagNamesToFile(manifest, file, {
-    names: [' 报告 ', '新标签', '报告', '新标签', 'Another'],
-    expectedManifestRevision: 1,
-    expectedFileRevision: 1,
-    now: NOW,
-  });
-  assert.equal(result.manifestChanged, true);
-  assert.equal(result.fileChanged, true);
-  assert.equal(result.manifest.revision, 2);
-  assert.equal(result.manifest.tags.length, manifest.tags.length + 2);
-  assert.equal(result.file.revision, 2);
-  assert.equal(result.file.updatedAt, NOW_TEXT);
-  assert.equal(result.tags.length, 3);
-  assert.equal(result.tags[0]?.id, TAG_REPORT);
-  assert.equal(result.tags[1]?.name, '新标签');
-  assert.equal(result.tags[2]?.name, 'Another');
-  assert.ok(result.tags.slice(1).every((tag) => !manifest.tags.some((old) => old.id === tag.id)));
-  // 文件标签按标识排序
-  assert.deepEqual(result.file.tagIds, [...result.file.tagIds].sort());
-  assert.deepEqual(result.file.tagIds, result.tags.map((tag) => tag.id).sort());
-  assert.equal(manifest.tags.length, 3, '入参不得被修改');
-  assert.doesNotThrow(() => parseProjectManifest(result.manifest));
-  assert.doesNotThrow(() => parseFileMetadata(result.file));
-  // 新旧清单都能 serialize
-  assert.ok(serializeProjectManifest(result.manifest).includes('新标签'));
-});
-
-test('assignTagNamesToFile 全部已有且文件已含这些标签时清单与文件都不变化', () => {
-  const manifest = createManifest();
-  const file = createFile({ tagIds: [TAG_REPORT] });
-  const result = assignTagNamesToFile(manifest, file, {
-    names: ['报告'],
-    expectedManifestRevision: 1,
-    expectedFileRevision: 1,
-  });
-  assert.equal(result.manifestChanged, false);
-  assert.equal(result.fileChanged, false);
-  assert.equal(result.manifest, manifest);
-  assert.equal(result.file, file);
-  assert.equal(result.tags.length, 1);
-  assert.equal(result.tags[0]?.id, TAG_REPORT);
-});
-
-test('assignTagNamesToFile 复用已停用标签名时新建标签而非复活旧关联', () => {
-  const manifest = createManifest();
-  const file = createFile({ tagIds: [TAG_RETIRED] });
-  const result = assignTagNamesToFile(manifest, file, {
-    names: ['旧标签'],
-    expectedManifestRevision: 1,
-    expectedFileRevision: 1,
-    now: NOW,
-  });
-  assert.equal(result.manifestChanged, true);
-  assert.equal(result.tags.length, 1);
-  const newTag = result.tags[0];
-  assert.ok(newTag !== undefined);
-  assert.notEqual(newTag.id, TAG_RETIRED);
-  assert.equal(newTag.retired, false);
-  // 新标签加入文件，旧引用在本次实际保存中剔除
-  assert.deepEqual(result.file.tagIds, [newTag.id]);
-  assert.equal(result.file.revision, 2);
-  assert.doesNotThrow(() => parseProjectManifest(result.manifest));
-  assert.doesNotThrow(() => parseFileMetadata(result.file));
-});
-
-test('assignTagNamesToFile 全部名称都已在文件上时不改清单也不改文件', () => {
-  const manifest = createManifest();
-  const file = createFile({ tagIds: [TAG_IMPORTANT, TAG_REPORT] });
-  const result = assignTagNamesToFile(manifest, file, {
-    names: ['重要', '报告'],
-    expectedManifestRevision: 1,
-    expectedFileRevision: 1,
-  });
-  assert.equal(result.fileChanged, false);
-  assert.equal(result.file, file);
-  assert.equal(result.manifest, manifest);
-  // 新标签名非法时整体拒绝，不产生半套结果
   expectTagError(
-    () => assignTagNamesToFile(manifest, file, {
-      names: ['合法新名', '  '],
+    () => reorderFileTags(manifest, createFile({ tags: [42 as unknown as string] }), {
+      tags: ['报告'],
       expectedManifestRevision: 1,
       expectedFileRevision: 1,
     }),
@@ -727,34 +862,169 @@ test('assignTagNamesToFile 全部名称都已在文件上时不改清单也不�
   );
 });
 
-test('assignGroupToFile 展开组内标签；组的后续变化不影响已写入文件的赋标', () => {
+test('assignTagNamesToFile 按名称追加、去重保序且不新增预设', () => {
   const manifest = createManifest();
-  const file = createFile({ tagIds: [] });
+  const manifestBefore = structuredClone(manifest);
+  const file = createFile({ tags: ['重要'] });
+  const result = assignTagNamesToFile(manifest, file, {
+    names: [' 新标签 ', '报告', '新标签', '旧标签', 'Another', 'another'],
+    expectedManifestRevision: 1,
+    expectedFileRevision: 1,
+    now: NOW,
+  });
+  expectFileResultKeys(result);
+  assert.equal(result.changed, true);
+  assert.equal(result.file.revision, 2);
+  assert.equal(result.file.updatedAt, NOW_TEXT);
+  assert.deepEqual(result.file.tags, ['重要', '新标签', '报告', '旧标签', 'Another']);
+  assert.deepEqual(manifest, manifestBefore, '按名称赋标不得修改清单预设');
+  assert.equal(manifest.tags.length, 2);
+  assert.equal(manifest.revision, 1);
+  assert.equal('manifest' in result, false);
+  assert.equal('manifestChanged' in result, false);
+  assert.equal('tags' in result, false);
+  assert.doesNotThrow(() => parseFileMetadata(result.file));
+  assert.doesNotThrow(() => parseProjectManifest(manifest));
+
+  // 全部名称已在文件上时保持不变，且不改写已有顺序
+  const existing = createFile({ tags: ['重要', '报告'] });
+  const unchanged = assignTagNamesToFile(manifest, existing, {
+    names: [' 报告 ', '重要'],
+    expectedManifestRevision: 1,
+    expectedFileRevision: 1,
+  });
+  assert.equal(unchanged.changed, false);
+  assert.equal(unchanged.file, existing);
+  expectFileResultKeys(unchanged);
+
+  // 使用已删除预设的同名文本只写文件，不重新创建预设
+  const oldNameFile = assignTagNamesToFile(manifest, createFile({ tags: [] }), {
+    names: ['旧标签'],
+    expectedManifestRevision: 1,
+    expectedFileRevision: 1,
+    now: NOW,
+  });
+  assert.equal(oldNameFile.changed, true);
+  assert.deepEqual(oldNameFile.file.tags, ['旧标签']);
+  assert.deepEqual(manifest, manifestBefore);
+  assert.equal(manifest.tags.some((tag) => tag.name === '旧标签'), false);
+
+  // 非法名称或非数组整体拒绝，不产生部分结果
+  const target = createFile({ tags: ['报告'] });
+  const targetBefore = structuredClone(target);
+  expectTagError(
+    () => assignTagNamesToFile(manifest, target, {
+      names: ['合法新名', '  '],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 1,
+    }),
+    'INVALID_INPUT',
+    400,
+  );
+  expectTagError(
+    () => assignTagNamesToFile(manifest, target, {
+      names: 'bad' as unknown as string[],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 1,
+    }),
+    'INVALID_INPUT',
+    400,
+  );
+  expectTagError(
+    () => assignTagNamesToFile(manifest, target, {
+      names: ['合法新名', '标\u0007签'],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 1,
+    }),
+    'INVALID_INPUT',
+    400,
+  );
+  expectTagError(
+    () => assignTagNamesToFile(manifest, target, {
+      names: ['新标签'],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 5,
+    }),
+    'REVISION_CONFLICT',
+    409,
+  );
+  assert.deepEqual(target, targetBefore, '失败操作不得产生部分结果');
+});
+
+test('assignGroupToFile 按组内顺序展开当前预设名称并追加到文件', () => {
+  const manifest = createManifest();
+  const manifestBefore = structuredClone(manifest);
+  const file = createFile({ tags: ['自定义'] });
   const assigned = assignGroupToFile(manifest, file, {
     groupId: GROUP_COMMON,
     expectedManifestRevision: 1,
     expectedFileRevision: 1,
     now: NOW,
   });
+  expectFileResultKeys(assigned);
   assert.equal(assigned.changed, true);
   assert.equal(assigned.file.revision, 2);
-  assert.deepEqual(assigned.file.tagIds, [TAG_IMPORTANT, TAG_REPORT]);
+  assert.equal(assigned.file.updatedAt, NOW_TEXT);
+  // 组内顺序为「报告」「重要」，文件已有标签保持在前
+  assert.deepEqual(assigned.file.tags, ['自定义', '报告', '重要']);
+  assert.deepEqual(file.tags, ['自定义'], '入参文件不得被修改');
+  assert.deepEqual(manifest, manifestBefore, '组赋标不得修改清单');
+  assert.doesNotThrow(() => parseFileMetadata(assigned.file));
 
-  // 组被清空后，文件仍保有已写入的标签
-  const clearedGroup = setGroupTags(manifest, {
+  // 文件已有同比较键标签时保留原写法，不重复追加
+  const mixedManifest = createManifest({
+    tags: [
+      { id: TAG_IMPORTANT, name: 'Report' },
+      { id: TAG_REPORT, name: '重要' },
+    ],
+    groups: [{ id: GROUP_COMMON, name: '常用', tagIds: [TAG_REPORT, TAG_IMPORTANT] }],
+  });
+  const mixedFile = createFile({ tags: ['report'] });
+  const mixed = assignGroupToFile(mixedManifest, mixedFile, {
     groupId: GROUP_COMMON,
-    tagIds: [],
+    expectedManifestRevision: 1,
+    expectedFileRevision: 1,
+    now: NOW,
+  });
+  assert.deepEqual(mixed.file.tags, ['report', '重要']);
+
+  // 赋标后改名预设与清空组：文件保留赋标当时的文本，不追溯改写
+  const renamedManifest = renameTag(manifest, {
+    tagId: TAG_REPORT,
+    name: '文档',
     expectedRevision: 1,
     now: NOW,
   }).manifest;
-  assert.deepEqual(assigned.file.tagIds, [TAG_IMPORTANT, TAG_REPORT]);
-  const repeat = assignGroupToFile(clearedGroup, assigned.file, {
+  assert.deepEqual(assigned.file.tags, ['自定义', '报告', '重要']);
+  const clearedManifest = setGroupTags(renamedManifest, {
     groupId: GROUP_COMMON,
-    expectedManifestRevision: clearedGroup.revision,
+    tagIds: [],
+    expectedRevision: renamedManifest.revision,
+    now: NOW,
+  }).manifest;
+  assert.deepEqual(assigned.file.tags, ['自定义', '报告', '重要']);
+  const repeat = assignGroupToFile(clearedManifest, assigned.file, {
+    groupId: GROUP_COMMON,
+    expectedManifestRevision: clearedManifest.revision,
     expectedFileRevision: assigned.file.revision,
   });
   assert.equal(repeat.changed, false);
   assert.equal(repeat.file, assigned.file);
+  expectFileResultKeys(repeat);
+
+  // 删除预设会移出快捷组，之后按组赋标只展开剩余预设
+  const deletedManifest = deleteTag(manifest, {
+    tagId: TAG_REPORT,
+    expectedRevision: 1,
+    now: NOW,
+  }).manifest;
+  const afterDelete = assignGroupToFile(deletedManifest, createFile({ tags: [] }), {
+    groupId: GROUP_COMMON,
+    expectedManifestRevision: deletedManifest.revision,
+    expectedFileRevision: 1,
+    now: NOW,
+  });
+  assert.deepEqual(afterDelete.file.tags, ['重要']);
 
   expectTagError(
     () => assignGroupToFile(manifest, file, {
@@ -765,42 +1035,117 @@ test('assignGroupToFile 展开组内标签；组的后续变化不影响已写�
     'GROUP_NOT_FOUND',
     404,
   );
+  expectTagError(
+    () => assignGroupToFile(manifest, file, {
+      groupId: GROUP_COMMON,
+      expectedManifestRevision: 1,
+      expectedFileRevision: 2,
+    }),
+    'REVISION_CONFLICT',
+    409,
+  );
 });
 
-test('文件操作拒绝跨项目文档、未知标签引用与非数组输入', () => {
+test('文件操作拒绝跨项目、过期修订与非法名称输入', () => {
   const manifest = createManifest();
+  const file = createFile();
   const otherProjectFile = createFile({ projectId: 'dddddddd-0000-4000-8000-000000000001' });
   expectTagError(
     () => assignTagsToFile(manifest, otherProjectFile, {
-      tagIds: [TAG_IMPORTANT],
+      tags: ['重要'],
       expectedManifestRevision: 1,
       expectedFileRevision: 1,
     }),
     'PROJECT_MISMATCH',
     409,
   );
-
-  const orphanFile = createFile({ tagIds: ['aaaaaaaa-0000-4000-8000-0000000000ff'] });
-  expectTagError(
-    () => assignTagsToFile(manifest, orphanFile, {
-      tagIds: [TAG_IMPORTANT],
-      expectedManifestRevision: 1,
-      expectedFileRevision: 1,
-    }),
-    'UNKNOWN_TAG_REFERENCE',
-    409,
-  );
-
-  const file = createFile();
   expectTagError(
     () => assignTagsToFile(manifest, file, {
-      tagIds: 'bad' as unknown as string[],
+      tags: ['重要'],
+      expectedManifestRevision: 2,
+      expectedFileRevision: 1,
+    }),
+    'REVISION_CONFLICT',
+    409,
+  );
+  expectTagError(
+    () => assignTagsToFile(manifest, file, {
+      tags: ['重要'],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 2,
+    }),
+    'REVISION_CONFLICT',
+    409,
+  );
+  expectTagError(
+    () => assignTagsToFile(manifest, file, {
+      tags: 'bad' as unknown as string[],
       expectedManifestRevision: 1,
       expectedFileRevision: 1,
     }),
     'INVALID_INPUT',
     400,
   );
+  expectTagError(
+    () => assignTagsToFile(manifest, file, {
+      tags: ['合法', '  '],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 1,
+    }),
+    'INVALID_INPUT',
+    400,
+  );
+  expectTagError(
+    () => assignTagsToFile(manifest, file, {
+      tags: ['标\u0007签'],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 1,
+    }),
+    'INVALID_INPUT',
+    400,
+  );
+  expectTagError(
+    () => assignTagsToFile(manifest, file, {
+      tags: [42 as unknown as string],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 1,
+    }),
+    'INVALID_INPUT',
+    400,
+  );
+  expectTagError(
+    () => removeTagsFromFile(manifest, file, {
+      tags: 'bad' as unknown as string[],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 1,
+    }),
+    'INVALID_INPUT',
+    400,
+  );
+  expectTagError(
+    () => setFileTags(manifest, file, {
+      tags: ['合法', ''],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 1,
+    }),
+    'INVALID_INPUT',
+    400,
+  );
+  // 非法列表整体拒绝，不产生部分结果
+  const before = structuredClone(file);
+  assert.throws(
+    () => setFileTags(manifest, file, {
+      tags: ['合法', '标\u0007签'],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 1,
+    }),
+    TagOperationError,
+  );
+  assert.deepEqual(file, before);
+});
+
+test('非法修订号、无效时间与非法清单或文件文档被包装为 INVALID_INPUT', () => {
+  const manifest = createManifest();
   expectTagError(
     () => renameTag(manifest, { tagId: TAG_REPORT, name: '报告', expectedRevision: 0 }),
     'INVALID_INPUT',
@@ -811,13 +1156,11 @@ test('文件操作拒绝跨项目文档、未知标签引用与非数组输入',
     'INVALID_INPUT',
     400,
   );
-});
 
-test('非法清单输入被包装为 INVALID_INPUT，不泄漏内部错误类型', () => {
   const broken = createManifest({
     tags: [
-      { id: TAG_IMPORTANT, name: '重复', retired: false },
-      { id: TAG_REPORT, name: '重复', retired: false },
+      { id: TAG_IMPORTANT, name: '重复' },
+      { id: TAG_REPORT, name: '重复' },
     ],
   });
   const error = expectTagError(
@@ -827,17 +1170,223 @@ test('非法清单输入被包装为 INVALID_INPUT，不泄漏内部错误类型
   );
   assert.equal(error.name, 'TagOperationError');
   assert.ok(error.message.includes('不合法'));
+
+  const brokenFile = createFile({ tags: [42 as unknown as string] });
+  const fileError = expectTagError(
+    () => assignTagsToFile(manifest, brokenFile, {
+      tags: ['重要'],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 1,
+    }),
+    'INVALID_INPUT',
+    400,
+  );
+  assert.ok(fileError.message.includes('文件元数据'));
 });
 
-test('getFileActiveTagIds 与 getGroupTagIds 只返回在用标签并按约定排序', () => {
+test('getGroupTagIds 与 findTagByName 只处理清单预设；不再导出 getFileActiveTagIds', () => {
   const manifest = createManifest();
-  const file = createFile({ tagIds: [TAG_REPORT, TAG_IMPORTANT, TAG_RETIRED, TAG_IMPORTANT] });
-  assert.deepEqual(getFileActiveTagIds(manifest, file), [TAG_IMPORTANT, TAG_REPORT]);
+  const file = createFile({ tags: ['报告', '重要', '旧标签'] });
   assert.deepEqual(getGroupTagIds(manifest, GROUP_COMMON), [TAG_REPORT, TAG_IMPORTANT]);
-  assert.deepEqual(file.tagIds, [TAG_REPORT, TAG_IMPORTANT, TAG_RETIRED, TAG_IMPORTANT]);
+  assert.deepEqual(getGroupTagIds(manifest, GROUP_ARCHIVE), []);
+  assert.equal(getGroupTagIds(manifest, GROUP_COMMON).includes(TAG_RETIRED), false);
+  assert.deepEqual(file.tags, ['报告', '重要', '旧标签']);
 
-  // 查找在用标签不裁剪输入
-  assert.equal(findActiveTagByName(manifest, '重要'), manifest.tags[0]);
-  assert.equal(findActiveTagByName(manifest, ' 重要'), undefined);
-  assert.equal(findActiveTagByName(manifest, '不存在'), undefined);
+  // 查找预设标签不裁剪输入，也不匹配非预设或已删除的预设
+  assert.equal(findTagByName(manifest, '重要'), manifest.tags[0]);
+  assert.equal(findTagByName(manifest, ' 重要'), undefined);
+  assert.equal(findTagByName(manifest, '不存在'), undefined);
+  assert.equal(findTagByName(manifest, '旧标签'), undefined);
+
+  // 文件标签直接来自文件，不再提供按清单过滤文件标签的辅助函数
+  assert.equal('getFileActiveTagIds' in tagsModule, false);
+});
+
+/** 测试用标签颜色。 */
+const SAMPLE_COLOR = {
+  base: '#336699',
+  light: { bg: '#eef4fb', fg: '#1f3a5f' },
+  dark: { bg: '#12253a', fg: '#cfe2f5' },
+};
+
+test('createTag 支持可选颜色并保留原写法；非法颜色被拒绝', () => {
+  const manifest = createManifest();
+  const withColor = createTag(manifest, {
+    name: '带颜色',
+    color: SAMPLE_COLOR,
+    expectedRevision: 1,
+    now: NOW,
+  });
+  assert.deepEqual(withColor.tag.color, SAMPLE_COLOR);
+  assert.deepEqual(withColor.manifest.tags.at(-1)?.color, SAMPLE_COLOR);
+  // 不提供颜色时不写出 color 字段
+  const withoutColor = createTag(manifest, { name: '无颜色', expectedRevision: 1, now: NOW });
+  assert.equal('color' in withoutColor.tag, false);
+  for (const badColor of [
+    { ...SAMPLE_COLOR, base: '#12345' },
+    { ...SAMPLE_COLOR, light: { bg: '#fff', fg: '#000' } },
+    'red',
+    null,
+  ]) {
+    expectTagError(
+      () => createTag(manifest, {
+        name: '坏颜色',
+        color: badColor as never,
+        expectedRevision: 1,
+        now: NOW,
+      }),
+      'INVALID_INPUT',
+      400,
+    );
+  }
+});
+
+test('renameTag 允许只改颜色、同时改名改色，并保留未改字段', () => {
+  const manifest = createManifest();
+  const created = createTag(manifest, {
+    name: '带颜色',
+    color: SAMPLE_COLOR,
+    expectedRevision: 1,
+    now: NOW,
+  });
+  const afterCreate = created.manifest;
+  const tagId = created.tag.id;
+
+  // 只改颜色：名称保持不变，清单修订推进
+  const recolorOnly = renameTag(afterCreate, {
+    tagId,
+    color: { ...SAMPLE_COLOR, base: '#112233' },
+    expectedRevision: 2,
+    now: NOW,
+  });
+  assert.equal(recolorOnly.changed, true);
+  assert.equal(recolorOnly.tag.name, '带颜色');
+  assert.equal(recolorOnly.tag.color?.base, '#112233');
+  assert.deepEqual(recolorOnly.tag.color?.light, SAMPLE_COLOR.light);
+  assert.equal(recolorOnly.manifest.revision, 3);
+
+  // 只改名：原颜色保留
+  const renameOnly = renameTag(recolorOnly.manifest, {
+    tagId,
+    name: '改名后',
+    expectedRevision: 3,
+    now: NOW,
+  });
+  assert.equal(renameOnly.changed, true);
+  assert.equal(renameOnly.tag.name, '改名后');
+  assert.equal(renameOnly.tag.color?.base, '#112233');
+
+  // 同名称同颜色幂等，不推进修订
+  const noop = renameTag(renameOnly.manifest, {
+    tagId,
+    name: '改名后',
+    color: renameOnly.tag.color,
+    expectedRevision: 4,
+    now: NOW,
+  });
+  assert.equal(noop.changed, false);
+  assert.equal(noop.manifest, renameOnly.manifest);
+
+  // 两者都不提供视为非法输入
+  expectTagError(
+    () => renameTag(renameOnly.manifest, { tagId, expectedRevision: 4, now: NOW }),
+    'INVALID_INPUT',
+    400,
+  );
+});
+
+test('renameTag 删除后再改名返回 TAG_NOT_FOUND', () => {
+  const manifest = createManifest();
+  const deleted = deleteTag(manifest, { tagId: TAG_REPORT, expectedRevision: 1, now: NOW }).manifest;
+  expectTagError(
+    () => renameTag(deleted, {
+      tagId: TAG_REPORT,
+      name: '新名',
+      color: SAMPLE_COLOR,
+      expectedRevision: deleted.revision,
+      now: NOW,
+    }),
+    'TAG_NOT_FOUND',
+    404,
+  );
+});
+
+test('setFileNote 设置、更新、清除备注，保留其他字段并核对文件修订', () => {
+  const manifest = createManifest();
+  const original = createFile({
+    note: '旧备注',
+    observation: { sizeBytes: '10', modifiedAt: CANONICAL_TIME },
+    source: {
+      captureId: 'cap-1',
+      title: '标题',
+      url: 'https://example.com/a',
+      capturedAt: CANONICAL_TIME,
+    },
+  });
+
+  const updated = setFileNote(manifest, original, {
+    note: '  新备注\n第二行  ',
+    expectedFileRevision: 1,
+    now: NOW,
+  });
+  assert.equal(updated.changed, true);
+  assert.equal(updated.file.note, '新备注\n第二行');
+  assert.equal(updated.file.revision, 2);
+  assert.equal(updated.file.updatedAt, NOW_TEXT);
+  assert.deepEqual(updated.file.tags, original.tags);
+  assert.deepEqual(updated.file.observation, original.observation);
+  assert.deepEqual(updated.file.source, original.source);
+  assert.equal(original.note, '旧备注', '不修改入参');
+
+  // 内容未变化时不推进修订
+  const noop = setFileNote(manifest, updated.file, {
+    note: '新备注\n第二行',
+    expectedFileRevision: 2,
+    now: NOW,
+  });
+  assert.equal(noop.changed, false);
+  assert.equal(noop.file, updated.file);
+
+  // 空文本或纯空白清除备注，其他字段保留
+  const cleared = setFileNote(manifest, updated.file, {
+    note: '   ',
+    expectedFileRevision: 2,
+    now: NOW,
+  });
+  assert.equal(cleared.changed, true);
+  assert.equal('note' in cleared.file, false);
+  assert.equal(cleared.file.revision, 3);
+  assert.deepEqual(cleared.file.observation, original.observation);
+
+  // 清空后再清空幂等
+  const clearedAgain = setFileNote(manifest, cleared.file, {
+    note: '',
+    expectedFileRevision: 3,
+  });
+  assert.equal(clearedAgain.changed, false);
+
+  // 修订冲突、非法输入与跨项目
+  expectTagError(
+    () => setFileNote(manifest, original, { note: '新', expectedFileRevision: 2 }),
+    'REVISION_CONFLICT',
+    409,
+  );
+  expectTagError(
+    () => setFileNote(manifest, original, { note: 42 as never, expectedFileRevision: 1 }),
+    'INVALID_INPUT',
+    400,
+  );
+  expectTagError(
+    () => setFileNote(manifest, original, { note: '含\u0000', expectedFileRevision: 1 }),
+    'INVALID_INPUT',
+    400,
+  );
+  expectTagError(
+    () => setFileNote(manifest, createFile({ projectId: '99999999-0000-4000-8000-000000000001' }), {
+      note: '新',
+      expectedFileRevision: 1,
+    }),
+    'PROJECT_MISMATCH',
+    409,
+  );
 });

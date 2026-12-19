@@ -6,7 +6,7 @@
  */
 
 /** 当前支持并写出的元数据格式代次。 */
-export const METADATA_FORMAT_VERSION = 1;
+export const METADATA_FORMAT_VERSION = 2;
 
 /** 由校验函数收集到的单条问题，`path` 指向输入中的具体位置，例如 `$.tags[0].name`。 */
 export interface MetadataIssue {
@@ -33,11 +33,32 @@ export class MetadataValidationError extends Error {
   }
 }
 
-/** 标签：项目清单中的词典项。`retired` 为真表示已停用，停用项不再展示、检索或允许新引用。 */
+/** 标签颜色：浅色与深色界面各自的底色与前景色，四个取值均为六位十六进制颜色。 */
+export interface TagColor {
+  /** 基础色，六位 #HEX。 */
+  base: string;
+  /** 浅色界面配色。 */
+  light: {
+    /** 浅色背景色，六位 #HEX。 */
+    bg: string;
+    /** 浅色前景色，六位 #HEX。 */
+    fg: string;
+  };
+  /** 深色界面配色。 */
+  dark: {
+    /** 深色背景色，六位 #HEX。 */
+    bg: string;
+    /** 深色前景色，六位 #HEX。 */
+    fg: string;
+  };
+}
+
+/** 预设标签：清单中的可复用标签；文件标签按名称独立保存，不随预设增删改变化。 */
 export interface Tag {
   id: string;
   name: string;
-  retired: boolean;
+  /** 可选标签配色；未设置时不出现该字段。 */
+  color?: TagColor;
 }
 
 /** 快捷组：有序的标签标识列表，数组顺序与组内顺序均是展示顺序。 */
@@ -47,7 +68,7 @@ export interface TagGroup {
   tagIds: string[];
 }
 
-/** 项目清单：标签名称与快捷组的唯一来源，整份原子替换。 */
+/** 项目清单：保存项目配置、预设标签与快捷组，整份原子替换。 */
 export interface ProjectManifest {
   formatVersion: number;
   projectId: string;
@@ -83,7 +104,10 @@ export interface FileMetadata {
   updatedAt: string;
   fileId: string;
   relativePath: string;
-  tagIds: string[];
+  /** 文件独立持有的标签名称，按首次出现顺序保存，不引用预设。 */
+  tags: string[];
+  /** 可选的个人备注，已去掉首尾空白；空备注不写出该字段。 */
+  note?: string;
   observation?: FileObservation;
   source?: FileSource;
 }
@@ -101,10 +125,18 @@ const FIELD_NAME = 'name';
 const FIELD_TAGS = 'tags';
 const FIELD_GROUPS = 'groups';
 const FIELD_ID = 'id';
+/** 旧清单遗留的停用标记字段；仅在读取时兼容，新写出的清单不再包含它。 */
 const FIELD_RETIRED = 'retired';
 const FIELD_TAG_IDS = 'tagIds';
+const FIELD_COLOR = 'color';
+const FIELD_LIGHT = 'light';
+const FIELD_DARK = 'dark';
+const FIELD_BASE = 'base';
+const FIELD_BG = 'bg';
+const FIELD_FG = 'fg';
 const FIELD_FILE_ID = 'fileId';
 const FIELD_RELATIVE_PATH = 'relativePath';
+const FIELD_NOTE = 'note';
 const FIELD_OBSERVATION = 'observation';
 const FIELD_SOURCE = 'source';
 const FIELD_SIZE_BYTES = 'sizeBytes';
@@ -127,8 +159,14 @@ const MANIFEST_KEYS: ReadonlySet<string> = new Set([
   FIELD_GROUPS,
 ]);
 
-/** 标签允许的字段集合。 */
-const TAG_KEYS: ReadonlySet<string> = new Set([FIELD_ID, FIELD_NAME, FIELD_RETIRED]);
+/** 标签允许的字段集合；含旧清单兼容字段 `retired`，读取时剔除已停用项。 */
+const TAG_KEYS: ReadonlySet<string> = new Set([FIELD_ID, FIELD_NAME, FIELD_COLOR, FIELD_RETIRED]);
+
+/** 标签颜色允许的字段集合。 */
+const COLOR_KEYS: ReadonlySet<string> = new Set([FIELD_BASE, FIELD_LIGHT, FIELD_DARK]);
+
+/** 标签颜色内浅色或深色配色允许的字段集合。 */
+const COLOR_PAIR_KEYS: ReadonlySet<string> = new Set([FIELD_BG, FIELD_FG]);
 
 /** 快捷组允许的字段集合。 */
 const GROUP_KEYS: ReadonlySet<string> = new Set([FIELD_ID, FIELD_NAME, FIELD_TAG_IDS]);
@@ -142,7 +180,8 @@ const FILE_METADATA_KEYS: ReadonlySet<string> = new Set([
   FIELD_UPDATED_AT,
   FIELD_FILE_ID,
   FIELD_RELATIVE_PATH,
-  FIELD_TAG_IDS,
+  FIELD_TAGS,
+  FIELD_NOTE,
   FIELD_OBSERVATION,
   FIELD_SOURCE,
 ]);
@@ -192,7 +231,13 @@ const URL_AUTHORITY_USERINFO_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*@/;
 /** 空白或控制字符，用于 URL 的严格校验。 */
 const URL_FORBIDDEN_CHARACTER_PATTERN = /[\s\p{Cc}]/u;
 
-/** 标签或快捷组停用判断使用的固定文字，避免散落的提示文案。 */
+/** 六位十六进制颜色写法，必须以 # 开头。 */
+const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+
+/** 备注禁止的控制字符：除制表、换行与回车外的全部 C0/C1 控制字符。 */
+const NOTE_FORBIDDEN_CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+
+/** 元数据结构校验使用的固定文字，避免散落的提示文案。 */
 const MESSAGE_VALUE_OBJECT = '必须为对象';
 const MESSAGE_REQUIRED_STRING = '必须为字符串';
 const MESSAGE_REQUIRED_BOOLEAN = '必须为布尔值';
@@ -306,26 +351,6 @@ function readRequiredString(
   const raw = obj[key];
   if (typeof raw !== 'string') {
     issues.push({ path, message: MESSAGE_REQUIRED_STRING });
-    return undefined;
-  }
-  return raw;
-}
-
-/** 读取必填布尔字段，缺失或类型不符时登记问题。 */
-function readRequiredBoolean(
-  obj: PlainObject,
-  key: string,
-  basePath: string,
-  issues: MetadataIssue[],
-): boolean | undefined {
-  const path = `${basePath}.${key}`;
-  if (!hasOwn(obj, key)) {
-    issues.push({ path, message: MESSAGE_MISSING_FIELD });
-    return undefined;
-  }
-  const raw = obj[key];
-  if (typeof raw !== 'boolean') {
-    issues.push({ path, message: MESSAGE_REQUIRED_BOOLEAN });
     return undefined;
   }
   return raw;
@@ -482,53 +507,116 @@ function readRelativePathValue(
   return raw;
 }
 
-/** 校验标签标识数组：每项为 UUID、无重复，合法时返回按码元升序排序的新数组。 */
-function readTagIdsArray(value: unknown, basePath: string, issues: MetadataIssue[]): string[] | undefined {
+/** 文件标签按名称比较键去重，保留首次出现的显示写法及顺序。 */
+function readFileTags(value: unknown, basePath: string, issues: MetadataIssue[]): string[] | undefined {
   if (!Array.isArray(value)) {
     issues.push({ path: basePath, message: MESSAGE_REQUIRED_ARRAY });
     return undefined;
   }
-  const ids: string[] = [];
+  const tags: string[] = [];
   const seen = new Set<string>();
-  let allValid = true;
-  value.forEach((item, index) => {
+  const before = issues.length;
+  for (const [index, item] of value.entries()) {
     const itemPath = `${basePath}[${index}]`;
     if (typeof item !== 'string') {
       issues.push({ path: itemPath, message: MESSAGE_REQUIRED_STRING });
-      allValid = false;
-      return;
+      continue;
     }
-    const id = readUuidValue(item, itemPath, issues);
-    if (id === undefined) {
-      allValid = false;
-      return;
-    }
-    if (seen.has(id)) {
-      issues.push({ path: itemPath, message: '标签标识重复' });
-      allValid = false;
-      return;
-    }
-    seen.add(id);
-    ids.push(id);
-  });
-  if (!allValid) {
+    const name = readDisplayNameAt(item, itemPath, '标签名', issues);
+    if (name === undefined) continue;
+    const key = normalizeName(name);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tags.push(name);
+  }
+  return issues.length === before ? tags : undefined;
+}
+
+/** 供领域操作复用逐文件标签的规范化规则，不修改入参。 */
+export function normalizeFileTags(tags: readonly string[]): string[] {
+  const issues: MetadataIssue[] = [];
+  const result = readFileTags(tags, `$.${FIELD_TAGS}`, issues);
+  if (result === undefined) throw new MetadataValidationError(issues);
+  return result;
+}
+
+/** 读取并校验单个六位十六进制颜色字段。 */
+function readHexColorField(
+  obj: PlainObject,
+  key: string,
+  basePath: string,
+  issues: MetadataIssue[],
+): string | undefined {
+  const raw = readRequiredString(obj, key, basePath, issues);
+  if (raw === undefined) {
     return undefined;
   }
-  return ids.sort(compareIds);
+  if (!HEX_COLOR_PATTERN.test(raw)) {
+    issues.push({ path: `${basePath}.${key}`, message: '必须为六位 #HEX 颜色值' });
+    return undefined;
+  }
+  return raw;
 }
 
-/** 按 UTF-16 码元比较两个标识，作为与地区无关的稳定排序。 */
-function compareIds(left: string, right: string): number {
-  if (left < right) {
-    return -1;
+/** 校验浅色或深色配色对象，返回规范化结果。 */
+function validateColorPairAt(
+  value: unknown,
+  basePath: string,
+  issues: MetadataIssue[],
+): { bg: string; fg: string } | undefined {
+  if (!isPlainObject(value)) {
+    issues.push({ path: basePath, message: MESSAGE_VALUE_OBJECT });
+    return undefined;
   }
-  if (left > right) {
-    return 1;
+  const startIssueCount = issues.length;
+  collectUnknownFields(value, COLOR_PAIR_KEYS, basePath, issues);
+  const bg = readHexColorField(value, FIELD_BG, basePath, issues);
+  const fg = readHexColorField(value, FIELD_FG, basePath, issues);
+  if (bg === undefined || fg === undefined || issues.length !== startIssueCount) {
+    return undefined;
   }
-  return 0;
+  return { bg, fg };
 }
 
-/** 校验标签数组，检查标识唯一与在用名称唯一；标签数组保持原有顺序。 */
+/** 校验标签颜色对象，返回规范化结果；结构或颜色写法不合法时登记问题并返回 undefined。 */
+function validateTagColorAt(
+  value: unknown,
+  basePath: string,
+  issues: MetadataIssue[],
+): TagColor | undefined {
+  if (!isPlainObject(value)) {
+    issues.push({ path: basePath, message: MESSAGE_VALUE_OBJECT });
+    return undefined;
+  }
+  const startIssueCount = issues.length;
+  collectUnknownFields(value, COLOR_KEYS, basePath, issues);
+  const base = readHexColorField(value, FIELD_BASE, basePath, issues);
+  const light = hasOwn(value, FIELD_LIGHT)
+    ? validateColorPairAt(value[FIELD_LIGHT], `${basePath}.${FIELD_LIGHT}`, issues)
+    : (issues.push({ path: `${basePath}.${FIELD_LIGHT}`, message: MESSAGE_MISSING_FIELD }), undefined);
+  const dark = hasOwn(value, FIELD_DARK)
+    ? validateColorPairAt(value[FIELD_DARK], `${basePath}.${FIELD_DARK}`, issues)
+    : (issues.push({ path: `${basePath}.${FIELD_DARK}`, message: MESSAGE_MISSING_FIELD }), undefined);
+  if (base === undefined || light === undefined || dark === undefined || issues.length !== startIssueCount) {
+    return undefined;
+  }
+  return { base, light, dark };
+}
+
+/** 解析并规范化标签颜色，不修改入参；不合法时抛出 MetadataValidationError。 */
+export function parseTagColor(value: unknown): TagColor {
+  const issues: MetadataIssue[] = [];
+  const color = validateTagColorAt(value, '$', issues);
+  if (color === undefined) {
+    throw new MetadataValidationError(issues);
+  }
+  return color;
+}
+
+/**
+ * 校验标签数组，检查标识唯一与名称唯一；标签数组保持原有顺序。
+ * 兼容读取旧清单的 `retired` 字段：布尔值以外的取值判为结构错误，读取时丢弃已停用项。
+ */
 function validateTagsAt(value: unknown, basePath: string, issues: MetadataIssue[]): Tag[] | undefined {
   if (!Array.isArray(value)) {
     issues.push({ path: basePath, message: MESSAGE_REQUIRED_ARRAY });
@@ -537,7 +625,7 @@ function validateTagsAt(value: unknown, basePath: string, issues: MetadataIssue[
   const startIssueCount = issues.length;
   const tags: Tag[] = [];
   const seenIds = new Set<string>();
-  const activeNameKeys = new Set<string>();
+  const nameKeys = new Set<string>();
   value.forEach((item, index) => {
     const itemPath = `${basePath}[${index}]`;
     if (!isPlainObject(item)) {
@@ -559,17 +647,33 @@ function validateTagsAt(value: unknown, basePath: string, issues: MetadataIssue[
       rawName === undefined
         ? undefined
         : readDisplayNameAt(rawName, `${itemPath}.${FIELD_NAME}`, '标签名', issues);
-    const retired = readRequiredBoolean(item, FIELD_RETIRED, itemPath, issues);
-    if (name !== undefined && retired === false) {
-      const nameKey = normalizeName(name);
-      if (activeNameKeys.has(nameKey)) {
-        issues.push({ path: `${itemPath}.${FIELD_NAME}`, message: '在用标签名称在项目内重复' });
+    let retired = false;
+    if (hasOwn(item, FIELD_RETIRED)) {
+      const rawRetired = item[FIELD_RETIRED];
+      if (typeof rawRetired !== 'boolean') {
+        issues.push({ path: `${itemPath}.${FIELD_RETIRED}`, message: MESSAGE_REQUIRED_BOOLEAN });
       } else {
-        activeNameKeys.add(nameKey);
+        retired = rawRetired;
       }
     }
-    if (issues.length === beforeItem && id !== undefined && name !== undefined && retired !== undefined) {
-      tags.push({ id, name, retired });
+    let color: TagColor | undefined;
+    if (hasOwn(item, FIELD_COLOR)) {
+      color = validateTagColorAt(item[FIELD_COLOR], `${itemPath}.${FIELD_COLOR}`, issues);
+    }
+    if (name !== undefined && !retired) {
+      const nameKey = normalizeName(name);
+      if (nameKeys.has(nameKey)) {
+        issues.push({ path: `${itemPath}.${FIELD_NAME}`, message: '标签名称在项目内重复' });
+      } else {
+        nameKeys.add(nameKey);
+      }
+    }
+    if (issues.length === beforeItem && id !== undefined && name !== undefined && !retired) {
+      const tag: Tag = { id, name };
+      if (color !== undefined) {
+        tag.color = color;
+      }
+      tags.push(tag);
     }
   });
   if (issues.length !== startIssueCount) {
@@ -662,11 +766,6 @@ function validateGroupsAt(
           allValid = false;
           return;
         }
-        if (referenced.retired) {
-          issues.push({ path: tagIdPath, message: '引用了已停用的标签' });
-          allValid = false;
-          return;
-        }
         collected.push(tagId);
       });
       if (allValid) {
@@ -715,7 +814,6 @@ function validateManifestAt(value: unknown, basePath: string, issues: MetadataIs
       : hasOwn(value, FIELD_GROUPS)
         ? validateGroupsAt(value[FIELD_GROUPS], `${basePath}.${FIELD_GROUPS}`, tags, issues)
         : (issues.push({ path: `${basePath}.${FIELD_GROUPS}`, message: MESSAGE_MISSING_FIELD }), undefined);
-
   if (
     formatVersion === undefined ||
     projectId === undefined ||
@@ -851,10 +949,7 @@ function validateUrlValue(raw: string, path: string, issues: MetadataIssue[]): s
   return raw;
 }
 
-/**
- * 校验逐文件文档结构并返回规范化结果；`tagIds` 去重后按标识升序保存。
- * 只检查文档自身，不核对清单里的标签引用。
- */
+/** 校验逐文件文档结构并返回规范化结果，标签直接来自文件。 */
 function validateFileAt(value: unknown, basePath: string, issues: MetadataIssue[]): FileMetadata | undefined {
   if (!isPlainObject(value)) {
     issues.push({ path: basePath, message: '逐文件元数据必须为对象' });
@@ -874,12 +969,12 @@ function validateFileAt(value: unknown, basePath: string, issues: MetadataIssue[
       ? undefined
       : readRelativePathValue(rawRelativePath, `${basePath}.${FIELD_RELATIVE_PATH}`, issues);
 
-  const tagIdsPath = `${basePath}.${FIELD_TAG_IDS}`;
-  let tagIds: string[] | undefined;
-  if (!hasOwn(value, FIELD_TAG_IDS)) {
-    issues.push({ path: tagIdsPath, message: MESSAGE_MISSING_FIELD });
+  const tagsPath = `${basePath}.${FIELD_TAGS}`;
+  let tags: string[] | undefined;
+  if (!hasOwn(value, FIELD_TAGS)) {
+    issues.push({ path: tagsPath, message: MESSAGE_MISSING_FIELD });
   } else {
-    tagIds = readTagIdsArray(value[FIELD_TAG_IDS], tagIdsPath, issues);
+    tags = readFileTags(value[FIELD_TAGS], tagsPath, issues);
   }
 
   let observation: FileObservation | undefined;
@@ -890,6 +985,20 @@ function validateFileAt(value: unknown, basePath: string, issues: MetadataIssue[
   if (hasOwn(value, FIELD_SOURCE)) {
     source = validateSourceAt(value[FIELD_SOURCE], `${basePath}.${FIELD_SOURCE}`, issues);
   }
+  let note: string | undefined;
+  if (hasOwn(value, FIELD_NOTE)) {
+    const rawNote = readRequiredString(value, FIELD_NOTE, basePath, issues);
+    if (rawNote !== undefined) {
+      const trimmedNote = rawNote.trim();
+      if (trimmedNote.length === 0) {
+        issues.push({ path: `${basePath}.${FIELD_NOTE}`, message: '备注去首尾空白后不能为空' });
+      } else if (NOTE_FORBIDDEN_CONTROL_PATTERN.test(trimmedNote)) {
+        issues.push({ path: `${basePath}.${FIELD_NOTE}`, message: '备注不能包含控制字符' });
+      } else {
+        note = trimmedNote;
+      }
+    }
+  }
 
   if (
     formatVersion === undefined ||
@@ -899,7 +1008,7 @@ function validateFileAt(value: unknown, basePath: string, issues: MetadataIssue[
     updatedAt === undefined ||
     fileId === undefined ||
     relativePath === undefined ||
-    tagIds === undefined
+    tags === undefined
   ) {
     return undefined;
   }
@@ -912,6 +1021,9 @@ function validateFileAt(value: unknown, basePath: string, issues: MetadataIssue[
   if (hasOwn(value, FIELD_SOURCE) && source === undefined) {
     return undefined;
   }
+  if (hasOwn(value, FIELD_NOTE) && note === undefined) {
+    return undefined;
+  }
 
   const file: FileMetadata = {
     formatVersion,
@@ -921,8 +1033,11 @@ function validateFileAt(value: unknown, basePath: string, issues: MetadataIssue[
     updatedAt,
     fileId,
     relativePath,
-    tagIds,
+    tags,
   };
+  if (note !== undefined) {
+    file.note = note;
+  }
   if (observation !== undefined) {
     file.observation = observation;
   }
@@ -987,8 +1102,7 @@ export function deserializeFileMetadata(text: string): FileMetadata {
 }
 
 /**
- * 校验单份逐文件文档对清单的引用：项目标识必须一致，标签标识必须存在于清单中。
- * 指向已停用标签的旧引用允许保留、不报错，由领域逻辑在下次正常保存时剔除。
+ * 文件与清单只核对项目归属；预设的新增、改名或删除都不改变文件标签。
  * 入参应为已解析的规范结果；本函数只做跨对象引用核对，不重复做结构校验。
  */
 export function validateFileReferences(file: FileMetadata, manifest: ProjectManifest): MetadataIssue[] {
@@ -1005,20 +1119,11 @@ function collectReferenceIssues(
   if (file.projectId !== manifest.projectId) {
     issues.push({ path: `${basePath}.${FIELD_PROJECT_ID}`, message: '与清单的项目标识不一致' });
   }
-  const knownTagIds = new Set(manifest.tags.map((tag) => tag.id));
-  file.tagIds.forEach((tagId, index) => {
-    if (!knownTagIds.has(tagId)) {
-      issues.push({
-        path: `${basePath}.${FIELD_TAG_IDS}[${index}]`,
-        message: '引用了清单中不存在的标签',
-      });
-    }
-  });
   return issues;
 }
 
 /**
- * 校验一组逐文件文档与清单的整体一致性：结构、项目归属、标签引用、
+ * 校验一组逐文件文档与清单的整体一致性：结构、项目归属、
  * 文件标识与相对路径在项目内唯一、非空采集标识唯一。
  * 路径只做精确字符串去重，大小写与 Unicode 规范化比较由调用方按绑定卷规则处理。
  * 顶层问题路径分别以 `$.manifest` 与 `$.files[i]` 开头。不修改入参。

@@ -9,15 +9,15 @@ import type { ProjectGroup, ProjectTag } from '../api/project';
 /** 工作台模式：真实项目或内存示例。 */
 export type WorkspaceMode = 'real' | 'demo';
 
-/** 标签面板里的标签及其文件数。 */
+/** 标签面板里的预设标签及其同名文件数。 */
 export interface TagWithCount {
-  /** 标签。 */
+  /** 预设标签。 */
   tag: ProjectTag;
-  /** 用到这个标签的文件数。 */
+  /** 文件标签与预设同名的文件数。 */
   fileCount: number;
 }
 
-/** 标签面板里的快捷组及其展开后的在用标签。 */
+/** 标签面板里的快捷组及其展开后的在用预设标签。 */
 export interface GroupWithTags {
   /** 快捷组。 */
   group: ProjectGroup;
@@ -25,9 +25,9 @@ export interface GroupWithTags {
   tags: ProjectTag[];
 }
 
-/** 空间树节点。 */
+/** 目录树节点。 */
 export interface SpaceNode {
-  /** 空间路径；空串表示文件根。 */
+  /** 目录路径；空串表示根目录。 */
   path: string;
   /** 目录显示名。 */
   name: string;
@@ -41,15 +41,22 @@ export interface SpaceNode {
 export interface FileRowItem {
   /** 文件标识。 */
   id: string;
+  /** 相对文件根的完整路径；供复制路径等操作使用。 */
+  relativePath: string;
   /** 原件名。 */
   name: string;
-  /** 空间显示名。 */
+  /** 相对当前所选目录的所在目录文案；直属文件为「当前目录」，未限定目录时为完整目录。 */
   spaceText: string;
   /** 大小文案。 */
   sizeText: string;
   /** 业务更新时间文案。 */
   updatedText: string;
-  /** 该文件上的在用标签。 */
+  /**
+   * 原件缩略图刷新键：原件修改时间与大小组成，仅在原件在线时非空。
+   * 原件变化后该值随之变化，界面据此重新请求缩略图；缺失原件时为空串。
+   */
+  thumbnailKey: string;
+  /** 该文件自己的标签；id 与 name 都是标签名，不依赖预设。 */
   tags: Array<{ id: string; name: string }>;
   /** 原件是否在线；缺失原件时只显示基本信息。 */
   present: boolean;
@@ -59,11 +66,15 @@ export interface FileRowItem {
 
 /** 详情面板的文件展示数据。 */
 export interface DetailFile {
+  /** 该文件的单条文本备注。 */
+  note?: string;
   /** 文件标识。 */
   id: string;
+  /** 相对文件根的完整路径。 */
+  relativePath: string;
   /** 原件名。 */
   name: string;
-  /** 所在空间路径。 */
+  /** 所在目录路径。 */
   space: string;
   /** 大小文案。 */
   sizeText: string;

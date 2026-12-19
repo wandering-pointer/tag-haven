@@ -16,13 +16,12 @@ const DEMO_TIME = '2025-03-16T06:20:00Z';
 
 /** 示例标签词典。 */
 const DEMO_TAGS: ProjectTag[] = [
-  { id: 'tag-important', name: '重要', retired: false },
-  { id: 'tag-report', name: '报告', retired: false },
-  { id: 'tag-todo', name: '待整理', retired: false },
-  { id: 'tag-idea', name: '灵感', retired: false },
-  { id: 'tag-archive', name: '归档', retired: false },
-  { id: 'tag-reference', name: '参考', retired: false },
-  { id: 'tag-old', name: '旧版方案', retired: true },
+  { id: 'tag-important', name: '重要' },
+  { id: 'tag-report', name: '报告' },
+  { id: 'tag-todo', name: '待整理' },
+  { id: 'tag-idea', name: '灵感' },
+  { id: 'tag-archive', name: '归档' },
+  { id: 'tag-reference', name: '参考' },
 ];
 
 /** 示例快捷组。 */
@@ -41,7 +40,7 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     updatedAt: '2025-03-14T10:05:00Z',
     fileId: 'file-01',
     relativePath: '报告/季度经营报告.md',
-    tagIds: ['tag-report', 'tag-important'],
+    tags: ['报告', '重要'],
     observation: { sizeBytes: '18432', modifiedAt: '2025-03-14T09:20:00Z' },
     present: true,
     previewText: [
@@ -72,7 +71,7 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     updatedAt: '2025-02-03T08:30:00Z',
     fileId: 'file-02',
     relativePath: '报告/2025/年度经营报告.pdf',
-    tagIds: ['tag-report', 'tag-archive'],
+    tags: ['报告', '归档'],
     observation: { sizeBytes: '2418880', modifiedAt: '2025-02-02T14:00:00Z' },
     present: true,
   },
@@ -84,7 +83,7 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     updatedAt: '2025-03-12T17:10:00Z',
     fileId: 'file-03',
     relativePath: '会议纪要-0312.md',
-    tagIds: ['tag-todo'],
+    tags: ['待整理'],
     observation: { sizeBytes: '6120', modifiedAt: '2025-03-12T16:40:00Z' },
     present: true,
     previewText: [
@@ -111,7 +110,7 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     updatedAt: '2025-03-10T11:25:00Z',
     fileId: 'file-04',
     relativePath: '设计/界面草图.png',
-    tagIds: ['tag-idea', 'tag-reference'],
+    tags: ['灵感', '参考'],
     observation: { sizeBytes: '842137', modifiedAt: '2025-03-10T11:25:00Z' },
     present: true,
   },
@@ -123,25 +122,25 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     updatedAt: '2025-03-11T15:48:00Z',
     fileId: 'file-05',
     relativePath: '设计/标签面板说明.md',
-    tagIds: ['tag-reference'],
+    tags: ['参考'],
     observation: { sizeBytes: '9876', modifiedAt: '2025-03-11T13:05:00Z' },
     present: true,
     previewText: [
       '# 标签面板说明',
       '',
-      '标签面板分三块：快捷组、全部标签、手输赋标。',
+      '标签面板分三块：快捷组、预设标签、手输赋标。',
       '',
       '## 快捷组',
       '',
-      '点一下把整组标签赋给选中的文件。组后续变化不影响已经写下的赋标。',
+      '点一下把整组标签名追加到选中的文件。组后续变化不影响已经写下的标签。',
       '',
       '## 全部标签',
       '',
-      '单个标签可点、可拖。拖到文件行上等于赋给那个文件。',
+      '单个标签可点、可拖。拖到文件行上等于给那个文件追加这个标签。',
       '',
       '## 手输赋标',
       '',
-      '输入新名称时按同名匹配已有标签，没有同名才新建。',
+      '输入新名称只写到文件上，不会新建预设标签。',
     ].join('\n'),
   },
   {
@@ -152,7 +151,7 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     updatedAt: '2025-03-09T20:15:00Z',
     fileId: 'file-06',
     relativePath: '代码/query.ts',
-    tagIds: ['tag-reference'],
+    tags: ['参考'],
     observation: { sizeBytes: '4096', modifiedAt: '2025-03-09T20:15:00Z' },
     present: true,
     previewText: [
@@ -175,11 +174,11 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     updatedAt: '2025-03-13T08:02:00Z',
     fileId: 'file-07',
     relativePath: '代码/检索语法笔记.txt',
-    tagIds: ['tag-reference', 'tag-idea'],
+    tags: ['参考', '灵感'],
     observation: { sizeBytes: '2048', modifiedAt: '2025-03-13T08:02:00Z' },
     present: true,
     previewText: [
-      'tag: 表示标签，space: 表示含后代的空间，dir: 表示精确目录。',
+      'tag: 表示标签，space: 表示含后代的目录，dir: 表示精确目录。',
       '双引号保留空白和运算符，反斜线转义引号与反斜线。',
       '括号优先，其次是一元 -，然后是 + 或相邻词的隐式与，最后是 |。',
       '',
@@ -196,7 +195,7 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     updatedAt: '2025-03-07T09:12:00Z',
     fileId: 'file-08',
     relativePath: '搬家清单.md',
-    tagIds: ['tag-todo'],
+    tags: ['待整理'],
     observation: { sizeBytes: '3310', modifiedAt: '2025-03-06T19:30:00Z' },
     present: true,
     previewText: [
@@ -220,7 +219,7 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     updatedAt: '2025-02-18T10:45:00Z',
     fileId: 'file-09',
     relativePath: '报告/2025/供应商报价.csv',
-    tagIds: ['tag-important'],
+    tags: ['重要'],
     observation: { sizeBytes: '15360', modifiedAt: '2025-02-18T10:45:00Z' },
     present: true,
     previewText: [
@@ -238,7 +237,7 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     updatedAt: '2025-03-15T07:55:00Z',
     fileId: 'file-10',
     relativePath: '采集/网页采集-配色参考.md',
-    tagIds: ['tag-idea'],
+    tags: ['灵感', '采集'],
     observation: { sizeBytes: '1792', modifiedAt: '2025-03-15T07:55:00Z' },
     source: {
       captureId: 'demo-capture-1',
@@ -262,7 +261,7 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     updatedAt: '2024-11-20T09:00:00Z',
     fileId: 'file-11',
     relativePath: '设计/旧版界面方案.md',
-    tagIds: ['tag-old', 'tag-archive'],
+    tags: ['旧版方案', '归档'],
     observation: { sizeBytes: '5120', modifiedAt: '2024-11-20T09:00:00Z' },
     present: true,
     previewText: [
@@ -280,7 +279,7 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     updatedAt: DEMO_TIME,
     fileId: 'file-12',
     relativePath: '采集/待补标签的草稿.txt',
-    tagIds: [],
+    tags: [],
     observation: { sizeBytes: '921', modifiedAt: DEMO_TIME },
     present: true,
     previewText: '还没想好怎么归类，先放这里。',
@@ -310,7 +309,7 @@ export function createDemoProject(): { manifest: ProjectManifest; files: PublicF
     },
     files: DEMO_FILES.map(({ previewText: _previewText, ...file }) => ({
       ...file,
-      tagIds: [...file.tagIds],
+      tags: [...file.tags],
     })),
   };
 }

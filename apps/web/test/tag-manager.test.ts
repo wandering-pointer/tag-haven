@@ -1,8 +1,8 @@
 /**
  * 标签与快捷组管理面板的状态层回归测试。
  *
- * 覆盖范围：`useWorkspaceReal` 暴露的词典操作（新建、改名、停用标签，新建、改名、删除快捷组，
- * 替换成员、重排顺序）、停用影响与排序的纯计算、请求的路径与请求体、清单冲突后重新载入、
+ * 覆盖范围：`useWorkspaceReal` 暴露的词典操作（新建、改名、删除标签，新建、改名、删除快捷组，
+ * 替换成员、重排顺序）、删除影响与排序的纯计算、请求的路径、请求头与请求体、清单冲突后重新载入、
  * 空名称与越界移动时不发请求，以及内存示例模式不提供词典管理。
  *
  * 边界：这里不挂载 Vue 组件，也不启动后端；请求由替换后的 axios 适配器按路径应答，
@@ -26,14 +26,14 @@ import type {
 } from '../src/api/project';
 import {
   movedGroupIds,
-  retireImpactOf,
+  deleteImpactOf,
   useWorkspaceReal,
   type RealWorkspace,
 } from '../src/workspace/useWorkspaceReal';
 import { useWorkspaceDemo } from '../src/workspace/useWorkspaceDemo';
 
-/** 测试用项目访问密钥（占位，不是真实密钥）。 */
-const TEST_TOKEN = 'tag-manager-test-token-123456';
+/** 测试用项目根（占位绝对路径，不是真实目录）。 */
+const ROOT = 'C:\\Projects\\tag-manager-project';
 
 /** 标签标识：重要。 */
 const TAG_IMPORTANT = 'tag-important';
@@ -41,8 +41,8 @@ const TAG_IMPORTANT = 'tag-important';
 /** 标签标识：归档。 */
 const TAG_ARCHIVE = 'tag-archive';
 
-/** 标签标识：已停用的旧版方案。 */
-const TAG_RETIRED = 'tag-old';
+/** 标签标识：旧版方案。 */
+const TAG_OLD = 'tag-old';
 
 /** 快捷组标识：待处理（重要 + 归档）。 */
 const GROUP_INBOX = 'group-inbox';
@@ -58,8 +58,10 @@ interface RecordedRequest {
   url: string;
   /** 请求体；没有时为 undefined。 */
   body: unknown;
-  /** 实际发出的 Authorization 头。 */
-  authorization: unknown;
+  /** 实际发出的客户端标识头。 */
+  client: unknown;
+  /** 实际发出的项目根头。 */
+  root: unknown;
 }
 
 /** 内存里的假项目：每次写入直接改这里的清单。 */
@@ -73,9 +75,9 @@ interface FakeProject {
 /** 构造初始清单。 */
 function createManifest(): ProjectManifest {
   const tags: ProjectTag[] = [
-    { id: TAG_IMPORTANT, name: '重要', retired: false },
-    { id: TAG_ARCHIVE, name: '归档', retired: false },
-    { id: TAG_RETIRED, name: '旧版方案', retired: true },
+    { id: TAG_IMPORTANT, name: '重要' },
+    { id: TAG_ARCHIVE, name: '归档' },
+    { id: TAG_OLD, name: '旧版方案' },
   ];
   const groups: ProjectGroup[] = [
     { id: GROUP_INBOX, name: '待处理', tagIds: [TAG_IMPORTANT, TAG_ARCHIVE] },
@@ -104,10 +106,17 @@ function createFiles(): PublicFile[] {
     present: true,
   };
   return [
-    { ...base, fileId: 'file-1', relativePath: '报告/季度.md', tagIds: [TAG_IMPORTANT] },
-    { ...base, fileId: 'file-2', relativePath: '报告/年度.md', tagIds: [TAG_IMPORTANT] },
-    { ...base, fileId: 'file-3', relativePath: '笔记.txt', tagIds: [TAG_ARCHIVE] },
+    { ...base, fileId: 'file-1', relativePath: '报告/季度.md', tags: ['重要'] },
+    { ...base, fileId: 'file-2', relativePath: '报告/年度.md', tags: ['重要'] },
+    { ...base, fileId: 'file-3', relativePath: '笔记.txt', tags: ['归档'] },
   ];
+}
+
+/** 按名称不区分大小写地读取请求头。 */
+function headerOf(config: InternalAxiosRequestConfig, name: string): unknown {
+  const headers = config.headers as unknown as Record<string, unknown>;
+  const key = Object.keys(headers).find((item) => item.toLowerCase() === name);
+  return key === undefined ? undefined : headers[key];
 }
 
 /** 构造一次成功响应。 */
@@ -178,7 +187,8 @@ function installFakeBackend(
       method,
       url,
       body: bodyOf(config),
-      authorization: (config.headers as unknown as Record<string, unknown>).Authorization,
+      client: headerOf(config, 'x-taghaven-client'),
+      root: headerOf(config, 'x-taghaven-root'),
     });
     const override = overrides[`${method} ${url}`];
     if (override) {
@@ -210,8 +220,7 @@ function installFakeBackend(
             modifiedAt: null,
             present: file.present,
             previewable: false,
-            tagIds: file.tagIds,
-            tags: [],
+            tags: file.tags,
           })),
           total: items.length,
           limit: 50,
@@ -221,7 +230,7 @@ function installFakeBackend(
     }
     if (method === 'POST' && url === '/project/tags') {
       const body = bodyOf(config) as { name: string; expectedRevision: number };
-      const tag: ProjectTag = { id: 'tag-new', name: body.name, retired: false };
+      const tag: ProjectTag = { id: 'tag-new', name: body.name };
       project.manifest = {
         ...manifest,
         revision: manifest.revision + 1,
@@ -231,7 +240,7 @@ function installFakeBackend(
     }
     if (method === 'PATCH' && url === `/project/tags/${TAG_IMPORTANT}`) {
       const body = bodyOf(config) as { name: string; expectedRevision: number };
-      const tag: ProjectTag = { id: TAG_IMPORTANT, name: body.name, retired: false };
+      const tag: ProjectTag = { id: TAG_IMPORTANT, name: body.name };
       project.manifest = {
         ...manifest,
         revision: manifest.revision + 1,
@@ -239,12 +248,12 @@ function installFakeBackend(
       };
       return Promise.resolve(okResponse(config, mutationResponse(project.manifest, { tag })));
     }
-    if (method === 'POST' && url === `/project/tags/${TAG_IMPORTANT}/retire`) {
-      const tag: ProjectTag = { id: TAG_IMPORTANT, name: '重要', retired: true };
+    if (method === 'DELETE' && url === `/project/tags/${TAG_IMPORTANT}`) {
+      const tag = manifest.tags.find((item) => item.id === TAG_IMPORTANT);
       project.manifest = {
         ...manifest,
         revision: manifest.revision + 1,
-        tags: manifest.tags.map((item) => (item.id === TAG_IMPORTANT ? tag : item)),
+        tags: manifest.tags.filter((item) => item.id !== TAG_IMPORTANT),
         groups: manifest.groups.map((group) => ({
           ...group,
           tagIds: group.tagIds.filter((id) => id !== TAG_IMPORTANT),
@@ -322,7 +331,7 @@ async function connect(
 }> {
   const recorded = installFakeBackend(project, overrides);
   const real = useWorkspaceReal();
-  await real.connect(TEST_TOKEN);
+  await real.connect(ROOT);
   assert.equal(real.phase.value, 'ready', real.failure.value);
   recorded.length = 0;
   return { real, recorded };
@@ -340,14 +349,14 @@ afterEach(() => {
 });
 
 describe('标签管理：纯计算', () => {
-  it('停用影响列出会被移出的快捷组与仍带着它的文件数', () => {
+  it('删除影响列出会被移出的快捷组与仍带着它的文件数', () => {
     const manifest = createManifest();
     const files = createFiles();
-    assert.deepEqual(retireImpactOf(manifest, files, TAG_IMPORTANT), {
+    assert.deepEqual(deleteImpactOf(manifest, files, TAG_IMPORTANT), {
       groupNames: ['待处理'],
       fileCount: 2,
     });
-    assert.deepEqual(retireImpactOf(manifest, files, TAG_RETIRED), {
+    assert.deepEqual(deleteImpactOf(manifest, files, TAG_OLD), {
       groupNames: [],
       fileCount: 0,
     });
@@ -371,14 +380,15 @@ describe('标签管理：纯计算', () => {
 });
 
 describe('标签管理：请求与状态', () => {
-  it('新建与改名标签带修订号与密钥，并写回最新清单', async () => {
+  it('新建与改名标签带修订号与项目请求头，并写回最新清单', async () => {
     const project: FakeProject = { manifest: createManifest(), files: createFiles() };
     const { real, recorded } = await connect(project);
 
     assert.equal(await real.lexicon.createTag('  待办  '), true);
     const created = findRequest(recorded, 'POST', '/project/tags');
     assert.deepEqual(created.body, { name: '待办', expectedRevision: 3 });
-    assert.equal(created.authorization, `Bearer ${TEST_TOKEN}`);
+    assert.equal(created.client, '1');
+    assert.equal(created.root, encodeURIComponent(ROOT));
     assert.equal(real.lexicon.tags.value.some((tag) => tag.name === '待办'), true);
     assert.equal(real.feedback.value?.ok, true);
 
@@ -388,6 +398,11 @@ describe('标签管理：请求与状态', () => {
     assert.equal(
       real.lexicon.tags.value.find((tag) => tag.id === TAG_IMPORTANT)?.name,
       '紧急',
+    );
+    assert.deepEqual(
+      real.usedTags.value.find((entry) => entry.name === '重要'),
+      { name: '重要', count: 2 },
+      '预设改名不改变文件标签',
     );
     assert.equal(real.busy.value, false, '操作结束后不再处于忙碌状态');
   });
@@ -403,27 +418,41 @@ describe('标签管理：请求与状态', () => {
     assert.match(real.feedback.value?.message ?? '', /不能为空/);
   });
 
-  it('停用标签前给出影响，停用后它离开快捷组且不再在用', async () => {
+  it('删除预设前给出影响，删除后它从清单与快捷组移除但文件标签保留', async () => {
     const project: FakeProject = { manifest: createManifest(), files: createFiles() };
     const { real, recorded } = await connect(project);
 
-    assert.deepEqual(real.lexicon.retireImpact(TAG_IMPORTANT), {
+    assert.deepEqual(real.lexicon.deleteImpact(TAG_IMPORTANT), {
       groupNames: ['待处理'],
       fileCount: 2,
     });
-    assert.equal(await real.lexicon.retireTag(TAG_IMPORTANT), true);
-    assert.deepEqual(findRequest(recorded, 'POST', `/project/tags/${TAG_IMPORTANT}/retire`).body, {
+    assert.equal(await real.lexicon.deleteTag(TAG_IMPORTANT), true);
+    assert.deepEqual(findRequest(recorded, 'DELETE', `/project/tags/${TAG_IMPORTANT}`).body, {
       expectedRevision: 3,
     });
     const tag = real.lexicon.tags.value.find((item) => item.id === TAG_IMPORTANT);
-    assert.equal(tag?.retired, true);
+    assert.equal(tag, undefined, '删除后预设从清单中移除');
     const inbox = real.lexicon.groups.value.find((group) => group.id === GROUP_INBOX);
     assert.equal(
       inbox?.tagIds.includes(TAG_IMPORTANT),
       false,
-      '停用后移出快捷组',
+      '删除后移出快捷组',
     );
-    assert.equal(real.tagOptions.value.includes('重要'), false, '停用后不再是在用标签');
+    assert.equal(
+      real.tagsInUse.value.some((entry) => entry.tag.id === TAG_IMPORTANT),
+      false,
+      '删除后预设不再出现在面板里',
+    );
+    assert.deepEqual(
+      real.usedTags.value.find((entry) => entry.name === '重要'),
+      { name: '重要', count: 2 },
+      '文件上的同名标签不受删除影响',
+    );
+    assert.equal(
+      real.tagOptions.value.includes('重要'),
+      true,
+      '实际文件标签仍可作为筛选候选',
+    );
   });
 
   it('快捷组的新建、改名、成员替换与删除', async () => {
@@ -506,7 +535,7 @@ describe('标签管理：请求与状态', () => {
             revision: project.manifest.revision + 1,
             tags: [
               ...project.manifest.tags,
-              { id: 'tag-other', name: '别人的标签', retired: false },
+              { id: 'tag-other', name: '别人的标签' },
             ],
           };
           return failResponse(config, 409, '项目清单已被修改，请重新加载后再试');

@@ -1,14 +1,16 @@
 /**
- * 工作台模式选择。
+ * 工作台模式选择与项目切换。
  *
- * - 真实项目模式：用户输入项目访问密钥后连接本机后端；密钥只存在这次会话的内存里。
+ * - 真实项目模式：免密连接本机后端；可选绝对路径项目根（桌面端由原生目录选择器给出），
+ *   省略时使用后端配置的默认项目根。不保存任何访问密钥。
  * - 内存示例模式：用户显式开启，用写死的演示数据浏览交互，不发任何请求。
  *
- * 两种模式互不混用数据。真实模式失败（未配置、密钥错误、后端未就绪）时如实显示原因，
- * 不自动回退到示例模式。
+ * 两种模式互不混用数据。真实模式失败（未配置默认根、目录不可用、后端未就绪）时如实显示原因，
+ * 不自动回退到示例模式。切换项目会作废旧会话的在途响应。
  */
 
 import { computed, ref, type ComputedRef, type Ref } from 'vue';
+import { selectProjectDirectory } from '../api/client';
 import { useWorkspaceDemo } from './useWorkspaceDemo';
 import { useWorkspaceReal, type RealPhase, type RealWorkspace } from './useWorkspaceReal';
 import type { WorkspaceController } from './model';
@@ -21,10 +23,6 @@ export type WorkspaceMode = 'real' | 'demo';
 export interface WorkspaceSwitch {
   /** 当前模式。 */
   mode: Ref<WorkspaceMode>;
-  /** 密钥输入框内容；只保存在内存里，不写存储。 */
-  tokenDraft: Ref<string>;
-  /** 密钥是否已提交并被接受。 */
-  hasToken: ComputedRef<boolean>;
   /** 当前模式的工作台控制器。 */
   workspace: ComputedRef<WorkspaceController>;
   /** 真实模式的控制器；示例模式下为 null。 */
@@ -39,14 +37,26 @@ export interface WorkspaceSwitch {
   indexReady: ComputedRef<boolean>;
   /** 未纳管原件与缺失文件。 */
   candidates: ComputedRef<CandidatesResponse | null>;
-  /** 提交密钥并连接真实项目。 */
-  connectReal: () => Promise<void>;
+  /** 项目根的绝对路径输入；留空表示使用默认项目根。 */
+  locationDraft: Ref<string>;
+  /** 当前项目显示名；示例模式为「内存示例」。 */
+  projectName: ComputedRef<string>;
+  /** 当前选中的项目绝对路径；默认根、未连接或示例模式时为空串。 */
+  projectPath: ComputedRef<string>;
+  /** 打开项目：路径留空表示默认根；省略参数时读取 locationDraft。 */
+  openProject: (path?: string) => Promise<void>;
+  /** 打开后端配置的默认项目根。 */
+  openDefaultProject: () => Promise<void>;
+  /** 断开当前项目并回到未连接状态。 */
+  closeProject: () => void;
+  /** 调起桌面端原生目录选择；返回绝对路径，取消或浏览器环境返回 null。 */
+  pickProjectDirectory: () => Promise<string | null>;
+  /** 按当前选中的项目根重试连接。 */
+  retry: () => Promise<void>;
   /** 显式切换到内存示例模式。 */
   enterDemo: () => void;
-  /** 回到真实项目模式；没有密钥时停在密钥输入。 */
+  /** 回到真实项目模式；保留已连接的项目，未连接时停在项目选择页。 */
   enterReal: () => void;
-  /** 退出并清空密钥。 */
-  forgetToken: () => void;
 }
 
 /** 创建模式选择状态。 */
@@ -55,34 +65,61 @@ export function useWorkspace(): WorkspaceSwitch {
   const real = useWorkspaceReal();
 
   const mode = ref<WorkspaceMode>('real');
-  const tokenDraft = ref('');
-  /** 已提交并通过校验的密钥；只有它会被用于请求。 */
-  const acceptedToken = ref('');
-
-  const hasToken = computed(() => acceptedToken.value !== '');
+  /** 项目根输入框内容；只保存在内存里，不写存储。 */
+  const locationDraft = ref('');
 
   const workspace = computed<WorkspaceController>(() => (mode.value === 'real' ? real : demo));
 
-  /** 提交密钥并连接真实项目。 */
-  async function connectReal(): Promise<void> {
-    const token = tokenDraft.value.trim();
-    if (token === '') {
-      real.failure.value = '请填写项目访问密钥。';
-      return;
-    }
+  const projectName = computed(() =>
+    mode.value === 'demo' ? '内存示例' : real.projectName.value,
+  );
+
+  const projectPath = computed(() =>
+    mode.value === 'demo' ? '' : real.projectPath.value,
+  );
+
+  /** 打开项目：路径留空表示默认根；省略参数时读取输入框内容。 */
+  async function openProject(path?: string): Promise<void> {
+    const raw = path === undefined ? locationDraft.value : path;
+    const trimmed = raw.trim();
+    locationDraft.value = trimmed;
     mode.value = 'real';
-    acceptedToken.value = token;
-    await real.connect(token);
-    if (real.phase.value !== 'ready' && real.phase.value !== 'uninitialized') {
-      // 连接失败：保留输入方便改后重试；已提交的密钥与任何已载入数据都不保留。
-      acceptedToken.value = '';
+    await real.connect(trimmed === '' ? null : trimmed);
+  }
+
+  /** 打开后端配置的默认项目根。 */
+  async function openDefaultProject(): Promise<void> {
+    locationDraft.value = '';
+    mode.value = 'real';
+    await real.connect(null);
+  }
+
+  /** 断开当前项目并回到未连接状态。 */
+  function closeProject(): void {
+    real.close();
+    locationDraft.value = '';
+  }
+
+  /**
+   * 调起桌面端原生目录选择；返回绝对路径，取消或浏览器环境返回 null。
+   * 选到的路径只写入输入框，不自动打开，由用户确认后再调用 openProject。
+   */
+  async function pickProjectDirectory(): Promise<string | null> {
+    const picked = await selectProjectDirectory();
+    if (picked !== null) {
+      locationDraft.value = picked;
     }
+    return picked;
+  }
+
+  /** 按当前选中的项目根重试连接。 */
+  async function retry(): Promise<void> {
+    mode.value = 'real';
+    await real.connect(real.projectRoot.value);
   }
 
   return {
     mode,
-    tokenDraft,
-    hasToken,
     workspace,
     real: computed(() => (mode.value === 'real' ? real : null)),
     phase: computed(() => real.phase.value),
@@ -90,7 +127,14 @@ export function useWorkspace(): WorkspaceSwitch {
     initName: real.initName,
     indexReady: computed(() => real.indexReady.value),
     candidates: computed(() => real.candidates.value),
-    connectReal,
+    locationDraft,
+    projectName,
+    projectPath,
+    openProject,
+    openDefaultProject,
+    closeProject,
+    pickProjectDirectory,
+    retry,
     enterDemo() {
       // 切到示例：作废真实模式所有在途响应，示例数据不会与真实项目混用。
       if (mode.value === 'real') {
@@ -100,14 +144,6 @@ export function useWorkspace(): WorkspaceSwitch {
     },
     enterReal() {
       mode.value = 'real';
-    },
-    forgetToken() {
-      // 退出：清空密钥与已载入的数据，作废所有在途响应。
-      real.resetSession();
-      acceptedToken.value = '';
-      tokenDraft.value = '';
-      real.phase.value = 'idle';
-      real.failure.value = '';
     },
   };
 }

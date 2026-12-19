@@ -36,9 +36,42 @@ export type SearchErrorCode =
   | 'PROJECT_MISMATCH'
   | 'INVALID_QUERY'
   | 'INVALID_LIMIT'
+  | 'INVALID_SORT'
+  | 'INVALID_OFFSET'
   | 'INVALID_ANCHOR'
   | 'ANCHOR_MISMATCH'
   | 'INVALID_SNAPSHOT';
+
+/** 可选的排序字段：名称、大小、修改时间、业务更新时间、完整路径与扩展名类型。 */
+export type SearchSortBy = 'name' | 'size' | 'modifiedAt' | 'updatedAt' | 'path' | 'type';
+
+/** 排序方向；缺省降序。 */
+export type SearchSortOrder = 'asc' | 'desc';
+
+/** 全部允许的排序字段。 */
+const SEARCH_SORT_BY_VALUES: readonly SearchSortBy[] = [
+  'name',
+  'size',
+  'modifiedAt',
+  'updatedAt',
+  'path',
+  'type',
+];
+
+/** 全部允许的排序方向。 */
+const SEARCH_SORT_ORDER_VALUES: readonly SearchSortOrder[] = ['asc', 'desc'];
+
+/** 默认排序字段：原件修改时间倒序。 */
+const DEFAULT_SORT_BY: SearchSortBy = 'modifiedAt';
+
+/** 默认排序方向。 */
+const DEFAULT_SORT_ORDER: SearchSortOrder = 'desc';
+
+/** 旧式翻页锚点省略排序字段时按业务更新时间降序解释。 */
+const LEGACY_ANCHOR_SORT_BY: SearchSortBy = 'updatedAt';
+
+/** 非负十进制整数字符串写法，用于大小锚点值校验。 */
+const NON_NEGATIVE_DECIMAL_PATTERN = /^(?:0|[1-9][0-9]*)$/;
 
 /** 检索领域错误，携带错误码与建议的 HTTP 状态码。 */
 export class SearchError extends Error {
@@ -64,8 +97,6 @@ export interface SearchTagRecord {
   readonly id: string;
   /** 标签显示名；解析时按名称规则裁剪空白并规范化。 */
   readonly name: string;
-  /** 是否已停用；停用标签不参与检索。 */
-  readonly retired: boolean;
 }
 
 /** 检索用的项目内文件记录；原件状态与身份冲突是调用方给出的派生值。 */
@@ -76,12 +107,16 @@ export interface SearchFileRecord {
   readonly fileId: string;
   /** 相对文件根的完整路径，使用 `/` 分段。 */
   readonly relativePath: string;
-  /** 文件当前引用的标签标识；停用或跨项目的引用不会参与匹配。 */
+  /** 文件当前引用的标签标识；不存在或跨项目的引用不会参与匹配。 */
   readonly tagIds: readonly string[];
   /** 业务更新时间，ISO 8601 UTC 字符串；检索按它排序，不使用索引重建时间。 */
   readonly updatedAt: string;
   /** 网页采集来源标题，可选；参与关键词匹配。 */
   readonly sourceTitle?: string;
+  /** 原件大小（十进制整数字符串）；未知时不出现或为 null。 */
+  readonly sizeBytes?: string | null;
+  /** 原件修改时间（ISO 8601 UTC）；未知时不出现或为 null。 */
+  readonly modifiedAt?: string | null;
   /** 原件当前是否在线；离线文件仍可检索，但标记为不可预览。 */
   readonly present: boolean;
   /** 是否为身份冲突记录；冲突记录不混入结果，缺省为 false。 */
@@ -100,7 +135,10 @@ export interface SearchSnapshot {
   readonly files: readonly SearchFileRecord[];
 }
 
-/** 翻页锚点：绑定项目、查询条件与索引代次，位置取上一页最后一项的业务更新时间与文件标识。 */
+/**
+ * 翻页锚点：绑定项目、查询条件、作用域、索引代次与排序方式，位置取上一页最后一项的排序字段值与文件标识。
+ * 旧式锚点省略 sortBy、sortOrder 与 sortValue 时按业务更新时间降序解释。
+ */
 export interface SearchAnchor {
   /** 锚点所属的项目标识。 */
   readonly projectId: string;
@@ -112,6 +150,24 @@ export interface SearchAnchor {
   readonly updatedAt: string;
   /** 上一页最后一项的文件标识。 */
   readonly fileId: string;
+  /** 生成锚点时的排序字段；省略时按 updatedAt 解释。 */
+  readonly sortBy?: SearchSortBy;
+  /** 生成锚点时的排序方向；省略时按 desc 解释。 */
+  readonly sortOrder?: SearchSortOrder;
+  /** 上一页最后一项的排序字段值；大小与时间为字符串或 null，名称、路径与类型为字符串。 */
+  readonly sortValue?: string | null;
+}
+
+/** 规范化后的锚点：省略字段补齐默认排序，旧式锚点以业务更新时间作为排序值。 */
+interface ParsedAnchor {
+  projectId: string;
+  queryFingerprint: string;
+  indexGeneration: number;
+  updatedAt: string;
+  fileId: string;
+  sortBy: SearchSortBy;
+  sortOrder: SearchSortOrder;
+  sortValue: string | null;
 }
 
 /** 检索请求；项目标识由会话强制传入，查询条件重新校验后才执行。 */
@@ -124,10 +180,26 @@ export interface SearchRequest {
   readonly limit?: number;
   /** 上一页返回的锚点；缺省时从第一项开始。 */
   readonly anchor?: SearchAnchor;
+  /** 任意跳页的起始偏移量（从 0 开始）；与 anchor 互斥。 */
+  readonly offset?: number;
+  /** 排序字段，缺省按原件修改时间。 */
+  readonly sortBy?: SearchSortBy;
+  /** 排序方向，缺省降序。 */
+  readonly sortOrder?: SearchSortOrder;
+  /**
+   * 目录范围：只返回位于该目录自身及全部后代目录中的文件；空串、`/` 或省略表示根目录，
+   * 根目录包含项目内全部目录与文件。该值纳入查询指纹，避免跨目录范围复用锚点。
+   */
+  readonly space?: string;
+  /**
+   * 无标签筛选：true 时只保留未引用任何在用标签的文件；false 或省略不做额外限制。
+   * 与查询条件、目录范围及分页取交集；该值纳入查询指纹，避免开启前后复用锚点。
+   */
+  readonly untagged?: boolean;
   /**
    * 把目录路径转换为目录比较键，需与快照数据遵循同一绑定卷规则；
    * 缺省使用 normalizeQueryText（NFKC 后不依赖地区的小写）。转换结果必须保留 `/` 作为路径段分隔符，
-   * 执行器以「等于该键或以 `该键/` 开头」判断后代空间。
+   * 执行器以「等于该键或以 `该键/` 开头」判断后代目录。
    */
   readonly toDirectoryKey?: (directory: string) => string;
 }
@@ -154,7 +226,7 @@ export interface SearchPage {
   readonly indexGeneration: number;
   /** 本次查询条件指纹，与锚点绑定的值一致。 */
   readonly queryFingerprint: string;
-  /** 当前页的文件，已按业务更新时间降序、文件标识升序排列。 */
+  /** 当前页的文件，已按请求的排序字段与方向排列，平局按文件标识升序。 */
   readonly items: readonly SearchResultItem[];
   /** 满足条件的文件总数（不受当前页与锚点截断影响）。 */
   readonly total: number;
@@ -170,10 +242,26 @@ interface PreparedFile {
   readonly fileId: string;
   /** 相对文件根的完整路径。 */
   readonly relativePath: string;
+  /** 相对路径按文本规范化得到的键，用于路径排序。 */
+  readonly relativePathKey: string;
+  /** 文件名（相对路径最后一段）。 */
+  readonly fileName: string;
+  /** 文件名按文本规范化得到的键，用于名称排序。 */
+  readonly fileNameKey: string;
+  /** 扩展名类型比较键（不含点、小写）；没有扩展名时为空串，用于类型排序。 */
+  readonly typeKey: string;
   /** 业务更新时间。 */
   readonly updatedAt: string;
   /** 业务更新时间对应的毫秒数，用于排序与锚点比较。 */
   readonly updatedAtMs: number;
+  /** 原件修改时间原始写法；未知时为 null。 */
+  readonly modifiedAt: string | null;
+  /** 原件修改时间对应的毫秒数；未知时为 null。 */
+  readonly modifiedAtMs: number | null;
+  /** 原件大小原始十进制字符串；未知时为 null。 */
+  readonly sizeText: string | null;
+  /** 原件大小数值；未知时为 null。 */
+  readonly sizeBytes: bigint | null;
   /** 本项目在用标签标识（去重）。 */
   readonly tagIds: readonly string[];
   /** 原件是否可预览。 */
@@ -236,10 +324,80 @@ function resolveLimit(limit: number | undefined): number {
   return limit;
 }
 
-/** 校验外部传入的翻页锚点形状；字段缺失或类型不符时抛出 INVALID_ANCHOR。 */
-function parseAnchor(value: unknown): SearchAnchor {
+/** 生成翻页锚点格式错误。 */
+function invalidAnchor(): SearchError {
+  return new SearchError('INVALID_ANCHOR', '翻页锚点格式无效，请从第一页重新查询', STATUS_BAD_REQUEST);
+}
+
+/** 判断值是否为允许的排序字段。 */
+function isSortBy(value: unknown): value is SearchSortBy {
+  return typeof value === 'string' && (SEARCH_SORT_BY_VALUES as readonly string[]).includes(value);
+}
+
+/** 判断值是否为允许的排序方向。 */
+function isSortOrder(value: unknown): value is SearchSortOrder {
+  return typeof value === 'string' && (SEARCH_SORT_ORDER_VALUES as readonly string[]).includes(value);
+}
+
+/** 校验并返回排序字段；缺省为原件修改时间。 */
+function resolveSortBy(value: unknown): SearchSortBy {
+  if (value === undefined) {
+    return DEFAULT_SORT_BY;
+  }
+  if (!isSortBy(value)) {
+    throw new SearchError('INVALID_SORT', '排序字段无效', STATUS_BAD_REQUEST);
+  }
+  return value;
+}
+
+/** 校验并返回排序方向；缺省为降序。 */
+function resolveSortOrder(value: unknown): SearchSortOrder {
+  if (value === undefined) {
+    return DEFAULT_SORT_ORDER;
+  }
+  if (!isSortOrder(value)) {
+    throw new SearchError('INVALID_SORT', '排序方向必须为 asc 或 desc', STATUS_BAD_REQUEST);
+  }
+  return value;
+}
+
+/** 校验任意跳页偏移量：必须为非负安全整数；缺省返回 undefined。 */
+function resolveOffset(value: unknown): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new SearchError('INVALID_OFFSET', '偏移量必须为非负整数', STATUS_BAD_REQUEST);
+  }
+  return value;
+}
+
+/** 校验目录范围：只接受字符串，去掉首尾斜杠；空串表示根目录。 */
+function resolveSpaceScope(value: unknown): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new SearchError('INVALID_QUERY', '目录参数必须为字符串', STATUS_BAD_REQUEST);
+  }
+  return trimDirectorySlashes(value);
+}
+
+/** 校验无标签筛选：只接受布尔值；省略或 false 表示不限制。 */
+function resolveUntagged(value: unknown): boolean {
+  if (value === undefined) {
+    return false;
+  }
+  if (typeof value !== 'boolean') {
+    throw new SearchError('INVALID_QUERY', '无标签筛选必须为布尔值', STATUS_BAD_REQUEST);
+  }
+  return value;
+}
+
+/** 校验外部传入的翻页锚点形状；字段缺失、类型不符或排序值非法时抛出 INVALID_ANCHOR。 */
+function parseAnchor(value: unknown): ParsedAnchor {
   if (!isRecord(value)) {
-    throw new SearchError('INVALID_ANCHOR', '翻页锚点格式无效，请从第一页重新查询', STATUS_BAD_REQUEST);
+    throw invalidAnchor();
   }
   const { projectId, queryFingerprint, indexGeneration, updatedAt, fileId } = value;
   if (
@@ -253,9 +411,53 @@ function parseAnchor(value: unknown): SearchAnchor {
     typeof fileId !== 'string' ||
     fileId === ''
   ) {
-    throw new SearchError('INVALID_ANCHOR', '翻页锚点格式无效，请从第一页重新查询', STATUS_BAD_REQUEST);
+    throw invalidAnchor();
   }
-  return { projectId, queryFingerprint, indexGeneration, updatedAt, fileId };
+
+  let sortBy: SearchSortBy;
+  if (value.sortBy === undefined) {
+    // 旧式锚点未携带排序字段，按当时的默认业务更新时间降序解释。
+    sortBy = LEGACY_ANCHOR_SORT_BY;
+  } else if (isSortBy(value.sortBy)) {
+    sortBy = value.sortBy;
+  } else {
+    throw invalidAnchor();
+  }
+  let sortOrder: SearchSortOrder;
+  if (value.sortOrder === undefined) {
+    sortOrder = DEFAULT_SORT_ORDER;
+  } else if (isSortOrder(value.sortOrder)) {
+    sortOrder = value.sortOrder;
+  } else {
+    throw invalidAnchor();
+  }
+
+  let sortValue: string | null;
+  if (value.sortValue === undefined) {
+    if (sortBy !== 'updatedAt') {
+      throw invalidAnchor();
+    }
+    sortValue = updatedAt;
+  } else if (value.sortValue === null) {
+    if (sortBy !== 'size' && sortBy !== 'modifiedAt') {
+      throw invalidAnchor();
+    }
+    sortValue = null;
+  } else if (typeof value.sortValue === 'string') {
+    if (sortBy === 'size' && !NON_NEGATIVE_DECIMAL_PATTERN.test(value.sortValue)) {
+      throw invalidAnchor();
+    }
+    if (
+      (sortBy === 'updatedAt' || sortBy === 'modifiedAt') &&
+      Number.isNaN(Date.parse(value.sortValue))
+    ) {
+      throw invalidAnchor();
+    }
+    sortValue = value.sortValue;
+  } else {
+    throw invalidAnchor();
+  }
+  return { projectId, queryFingerprint, indexGeneration, updatedAt, fileId, sortBy, sortOrder, sortValue };
 }
 
 /** 校验快照顶层：索引代次必须是非负整数，记录必须是数组。 */
@@ -271,7 +473,7 @@ function assertSnapshotShape(snapshot: SearchSnapshot): void {
   }
 }
 
-/** 收集本项目在用标签：按名称比较键索引标识，同时给出在用标识集合。 */
+/** 收集本项目标签：按名称比较键索引标识，同时给出已知标签标识集合。 */
 function collectActiveTags(
   snapshot: SearchSnapshot,
   projectId: string,
@@ -285,14 +487,8 @@ function collectActiveTags(
     if (tag.projectId !== projectId) {
       continue;
     }
-    if (typeof tag.retired !== 'boolean') {
-      throw invalidSnapshot('标签记录的停用标志必须是布尔值');
-    }
     if (typeof tag.id !== 'string' || tag.id === '' || typeof tag.name !== 'string') {
       throw invalidSnapshot('标签记录的标识或名称无效');
-    }
-    if (tag.retired) {
-      continue;
     }
     activeTagIds.add(tag.id);
     const nameKey = normalizeName(tag.name.trim());
@@ -304,6 +500,44 @@ function collectActiveTags(
     }
   }
   return { tagIdsByName, activeTagIds };
+}
+
+/** 取文件名扩展名（不含点、小写）；没有扩展名或点开头/结尾时返回空串。 */
+function extractTypeKey(fileName: string): string {
+  const dotIndex = fileName.lastIndexOf('.');
+  if (dotIndex <= 0 || dotIndex === fileName.length - 1) {
+    return '';
+  }
+  return fileName.slice(dotIndex + 1).toLowerCase();
+}
+
+/** 读取可选大小字段：缺省或 null 返回 null；非规范十进制整数字符串视为快照错误。 */
+function readOptionalSize(value: unknown, fileId: string): { text: string; bytes: bigint } | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value !== 'string' || !NON_NEGATIVE_DECIMAL_PATTERN.test(value)) {
+    throw invalidSnapshot(`文件 ${fileId} 的大小必须为非负十进制整数字符串`);
+  }
+  return { text: value, bytes: BigInt(value) };
+}
+
+/** 读取可选修改时间字段：缺省或 null 返回 null；无合法时间值视为快照错误。 */
+function readOptionalModifiedAt(
+  value: unknown,
+  fileId: string,
+): { text: string; ms: number } | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value !== 'string') {
+    throw invalidSnapshot(`文件 ${fileId} 的修改时间必须为字符串`);
+  }
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) {
+    throw invalidSnapshot(`文件 ${fileId} 的修改时间无效`);
+  }
+  return { text: value, ms };
 }
 
 /**
@@ -340,6 +574,8 @@ function prepareFiles(
     if (record.sourceTitle !== undefined && typeof record.sourceTitle !== 'string') {
       throw invalidSnapshot(`文件 ${record.fileId} 的来源标题必须是字符串`);
     }
+    const size = readOptionalSize(record.sizeBytes, record.fileId);
+    const modifiedAt = readOptionalModifiedAt(record.modifiedAt, record.fileId);
     if (record.identityConflict !== undefined && typeof record.identityConflict !== 'boolean') {
       throw invalidSnapshot(`文件 ${record.fileId} 的身份冲突标志必须是布尔值`);
     }
@@ -363,17 +599,27 @@ function prepareFiles(
     seenFileIds.add(record.fileId);
     const separatorIndex = record.relativePath.lastIndexOf(PATH_SEPARATOR);
     const filename = record.relativePath.slice(separatorIndex + 1);
+    const fileNameKey = normalizeQueryText(filename);
+    const typeKey = extractTypeKey(filename);
     const uniqueTagIds = [...new Set(record.tagIds.filter((tagId) => activeTagIds.has(tagId)))];
     prepared.push({
       fileId: record.fileId,
       relativePath: record.relativePath,
+      relativePathKey: normalizeQueryText(record.relativePath),
+      fileName: filename,
+      fileNameKey,
+      typeKey,
       updatedAt: record.updatedAt,
       updatedAtMs,
+      modifiedAt: modifiedAt === null ? null : modifiedAt.text,
+      modifiedAtMs: modifiedAt === null ? null : modifiedAt.ms,
+      sizeText: size === null ? null : size.text,
+      sizeBytes: size === null ? null : size.bytes,
       tagIds: uniqueTagIds,
       previewable: record.present,
       directoryKey,
       directoryTextKey: normalizeQueryText(directory),
-      filenameKey: normalizeQueryText(filename),
+      filenameKey: fileNameKey,
       titleKey:
         record.sourceTitle === undefined || record.sourceTitle.trim() === ''
           ? undefined
@@ -399,7 +645,7 @@ function buildFileIdsByTagId(files: readonly PreparedFile[]): Map<string, Set<st
   return fileIdsByTagId;
 }
 
-/** 判断目录比较键是否等于给定空间或位于其后代；根空间包含项目内所有目录。 */
+/** 判断目录比较键是否等于给定目录或位于其后代；根目录包含项目内所有目录。 */
 function isSameOrDescendantDirectory(directoryKey: string, spaceKey: string): boolean {
   if (spaceKey === ROOT_DIRECTORY_KEY) {
     return true;
@@ -407,7 +653,7 @@ function isSameOrDescendantDirectory(directoryKey: string, spaceKey: string): bo
   return directoryKey === spaceKey || directoryKey.startsWith(`${spaceKey}${PATH_SEPARATOR}`);
 }
 
-/** 去掉空间与目录查询值首尾的 `/`，使 `docs/` 与 `docs` 指向同一目录；根目录值归一为空串。 */
+/** 去掉目录查询值首尾的 `/`，使 `docs/` 与 `docs` 指向同一目录；根目录值归一为空串。 */
 function trimDirectorySlashes(value: string): string {
   let start = 0;
   let end = value.length;
@@ -468,7 +714,9 @@ function evaluateNode(node: QueryNode, context: SearchContext): Set<string> {
       return matched;
     }
     case 'space': {
-      const spaceKey = context.toDirectoryKey(trimDirectorySlashes(node.value));
+      const trimmed = trimDirectorySlashes(node.value);
+      const spaceKey =
+        trimmed === ROOT_DIRECTORY_KEY ? ROOT_DIRECTORY_KEY : context.toDirectoryKey(trimmed);
       const matched = new Set<string>();
       for (const file of context.files) {
         if (isSameOrDescendantDirectory(file.directoryKey, spaceKey)) {
@@ -527,17 +775,129 @@ function compareFileIds(left: string, right: string): number {
   return 0;
 }
 
-/** 用分页最后一项的业务更新时间与文件标识生成绑定项目、条件与索引代次的锚点。 */
+/** 比较两个数值，升序时返回负数表示前者在前。 */
+function compareNumbers(left: number, right: number): number {
+  if (left < right) {
+    return -1;
+  }
+  if (left > right) {
+    return 1;
+  }
+  return 0;
+}
+
+/** 比较两个大整数，升序时返回负数表示前者在前。 */
+function compareBigInts(left: bigint, right: bigint): number {
+  if (left < right) {
+    return -1;
+  }
+  if (left > right) {
+    return 1;
+  }
+  return 0;
+}
+
+/** 取文件在指定排序字段上的锚点值；大小与时间未知时为 null。 */
+function sortAnchorValue(file: PreparedFile, sortBy: SearchSortBy): string | null {
+  switch (sortBy) {
+    case 'name':
+      return file.fileName;
+    case 'path':
+      return file.relativePath;
+    case 'type':
+      return file.typeKey;
+    case 'size':
+      return file.sizeText;
+    case 'modifiedAt':
+      return file.modifiedAt;
+    case 'updatedAt':
+      return file.updatedAt;
+  }
+}
+
+/**
+ * 按排序字段与方向比较两个文件：名称、路径与类型按规范化比较键；
+ * 大小与修改时间缺失时无论升降序都排在最后；所有平局按文件标识升序。
+ */
+function comparePreparedFiles(
+  left: PreparedFile,
+  right: PreparedFile,
+  sortBy: SearchSortBy,
+  sortOrder: SearchSortOrder,
+): number {
+  let diff = 0;
+  switch (sortBy) {
+    case 'name':
+      diff = compareFileIds(left.fileNameKey, right.fileNameKey);
+      break;
+    case 'path':
+      diff = compareFileIds(left.relativePathKey, right.relativePathKey);
+      break;
+    case 'type':
+      diff = compareFileIds(left.typeKey, right.typeKey);
+      break;
+    case 'updatedAt':
+      diff = compareNumbers(left.updatedAtMs, right.updatedAtMs);
+      break;
+    case 'size': {
+      if (left.sizeBytes === null || right.sizeBytes === null) {
+        if (left.sizeBytes === null && right.sizeBytes === null) {
+          return compareFileIds(left.fileId, right.fileId);
+        }
+        return left.sizeBytes === null ? 1 : -1;
+      }
+      diff = compareBigInts(left.sizeBytes, right.sizeBytes);
+      break;
+    }
+    case 'modifiedAt': {
+      if (left.modifiedAtMs === null || right.modifiedAtMs === null) {
+        if (left.modifiedAtMs === null && right.modifiedAtMs === null) {
+          return compareFileIds(left.fileId, right.fileId);
+        }
+        return left.modifiedAtMs === null ? 1 : -1;
+      }
+      diff = compareNumbers(left.modifiedAtMs, right.modifiedAtMs);
+      break;
+    }
+  }
+  if (diff !== 0) {
+    return sortOrder === 'asc' ? diff : -diff;
+  }
+  return compareFileIds(left.fileId, right.fileId);
+}
+
+/** 判断文件是否与锚点记录项一致：标识相同且排序字段值相等。 */
+function matchesAnchorValue(
+  file: PreparedFile,
+  sortBy: SearchSortBy,
+  anchorValue: string | null,
+): boolean {
+  const value = sortAnchorValue(file, sortBy);
+  if (sortBy === 'updatedAt' || sortBy === 'modifiedAt') {
+    if (value === null || anchorValue === null) {
+      return value === anchorValue;
+    }
+    return Date.parse(value) === Date.parse(anchorValue);
+  }
+  return value === anchorValue;
+}
+
+/** 用分页最后一项的排序字段值、业务更新时间与文件标识生成绑定项目、条件、排序与索引代次的锚点。 */
 function createAnchor(
   projectId: string,
   queryFingerprint: string,
   indexGeneration: number,
+  sortBy: SearchSortBy,
+  sortOrder: SearchSortOrder,
   file: PreparedFile,
 ): SearchAnchor {
   return {
     projectId,
     queryFingerprint,
     indexGeneration,
+    sortBy,
+    sortOrder,
+    sortValue: sortAnchorValue(file, sortBy),
     updatedAt: file.updatedAt,
     fileId: file.fileId,
   };
@@ -555,11 +915,34 @@ function toResultItem(file: PreparedFile): SearchResultItem {
 }
 
 /**
+ * 生成查询指纹：条件树，加上非根目录范围与无标签筛选。
+ * 根目录（省略或空）与未启用无标签筛选属于默认作用域，不追加后缀，等价范围得到同一指纹。
+ */
+function buildQueryFingerprint(
+  query: QueryNode | null,
+  spaceKey: string,
+  untagged: boolean,
+): string {
+  let fingerprint = serializeQuery(query);
+  if (spaceKey !== ROOT_DIRECTORY_KEY) {
+    fingerprint += `\u0000space:${JSON.stringify(spaceKey)}`;
+  }
+  if (untagged) {
+    fingerprint += '\u0000untagged:true';
+  }
+  return fingerprint;
+}
+
+/**
  * 在项目快照上执行条件树检索，返回一页结果与下一页锚点。
  *
  * 查询树为 null 表示空查询，浏览项目内全部可查询文件；项目范围由 request.projectId 强制限定，
- * 快照内其他项目或身份冲突的文件不会进入结果，也不参与否定条件的补集。排序为业务更新时间降序、
- * 文件标识升序。分页锚点必须与当前项目、查询条件及索引代次一致，否则抛出 ANCHOR_MISMATCH。
+ * 快照内其他项目或身份冲突的文件不会进入结果，也不参与否定条件的补集。目录范围 space 含自身与
+ * 全部后代，省略或空为根目录（全部文件）；untagged 为 true 时只保留无标签文件，与查询和目录取交集。
+ * 默认按原件修改时间降序（缺失修改时间排最后）、文件标识升序；可通过 sortBy 与 sortOrder 改变全局
+ * 排序，通过 offset 跳页，或用 anchor 续读。旧式省略 sortBy/sortOrder/sortValue 的锚点仍按业务
+ * 更新时间降序解释。分页锚点必须与当前项目、查询条件、目录范围、无标签筛选、排序方式及索引代次
+ * 一致，否则抛出 ANCHOR_MISMATCH。
  */
 export function searchFiles(snapshot: SearchSnapshot, request: SearchRequest): SearchPage {
   if (!isRecord(snapshot)) {
@@ -586,12 +969,24 @@ export function searchFiles(snapshot: SearchSnapshot, request: SearchRequest): S
   }
 
   const limit = resolveLimit(request.limit);
+  const sortBy = resolveSortBy(request.sortBy);
+  const sortOrder = resolveSortOrder(request.sortOrder);
+  const offset = resolveOffset(request.offset);
   const anchor = request.anchor === undefined ? undefined : parseAnchor(request.anchor);
-  const queryFingerprint = serializeQuery(query);
+  if (anchor !== undefined && offset !== undefined) {
+    throw new SearchError('INVALID_OFFSET', '偏移量与翻页锚点不能同时使用', STATUS_BAD_REQUEST);
+  }
+  const spaceScope = resolveSpaceScope(request.space);
+  const untagged = resolveUntagged(request.untagged);
   const toDirectoryKey = request.toDirectoryKey ?? normalizeQueryText;
   if (typeof toDirectoryKey !== 'function') {
     throw new SearchError('INVALID_QUERY', '目录比较键转换器必须是函数', STATUS_BAD_REQUEST);
   }
+  const spaceKey =
+    spaceScope === undefined || spaceScope === ROOT_DIRECTORY_KEY
+      ? ROOT_DIRECTORY_KEY
+      : toDirectoryKey(spaceScope);
+  const queryFingerprint = buildQueryFingerprint(query, spaceKey, untagged);
 
   const { tagIdsByName, activeTagIds } = collectActiveTags(snapshot, request.projectId);
   const files = prepareFiles(snapshot, request.projectId, activeTagIds, toDirectoryKey);
@@ -605,14 +1000,13 @@ export function searchFiles(snapshot: SearchSnapshot, request: SearchRequest): S
   };
 
   const matchedFileIds = query === null ? allFileIds : evaluateNode(query, context);
-  const matched = files.filter((file) => matchedFileIds.has(file.fileId));
-  matched.sort((left, right) => {
-    const timeDiff = right.updatedAtMs - left.updatedAtMs;
-    if (timeDiff !== 0) {
-      return timeDiff;
-    }
-    return compareFileIds(left.fileId, right.fileId);
-  });
+  const matched = files.filter(
+    (file) =>
+      matchedFileIds.has(file.fileId) &&
+      isSameOrDescendantDirectory(file.directoryKey, spaceKey) &&
+      (!untagged || file.tagIds.length === 0),
+  );
+  matched.sort((left, right) => comparePreparedFiles(left, right, sortBy, sortOrder));
 
   let startIndex = 0;
   if (anchor !== undefined) {
@@ -625,21 +1019,32 @@ export function searchFiles(snapshot: SearchSnapshot, request: SearchRequest): S
     if (anchor.indexGeneration !== snapshot.indexGeneration) {
       throw anchorMismatch('索引已更新，请从第一页重新查询');
     }
-    const anchorTime = Date.parse(anchor.updatedAt);
+    if (anchor.sortBy !== sortBy || anchor.sortOrder !== sortOrder) {
+      throw anchorMismatch('排序方式已变化，请从第一页重新查询');
+    }
     const anchorIndex = matched.findIndex(
-      (file) => file.fileId === anchor.fileId && file.updatedAtMs === anchorTime,
+      (file) => file.fileId === anchor.fileId && matchesAnchorValue(file, sortBy, anchor.sortValue),
     );
     if (anchorIndex === -1) {
       throw anchorMismatch('翻页锚点不在当前结果中，请从第一页重新查询');
     }
     startIndex = anchorIndex + 1;
+  } else if (offset !== undefined) {
+    startIndex = offset;
   }
 
   const pageFiles = matched.slice(startIndex, startIndex + limit);
   const lastPageFile = pageFiles[pageFiles.length - 1];
   const nextAnchor =
     lastPageFile !== undefined && startIndex + pageFiles.length < matched.length
-      ? createAnchor(request.projectId, queryFingerprint, snapshot.indexGeneration, lastPageFile)
+      ? createAnchor(
+          request.projectId,
+          queryFingerprint,
+          snapshot.indexGeneration,
+          sortBy,
+          sortOrder,
+          lastPageFile,
+        )
       : null;
 
   return {

@@ -2,11 +2,12 @@
  * 项目关系投影：把内存中的项目快照写入七类关系表，并按项目读取供检索使用。
  *
  * 本模块只做 JSON 事实到 SQLite 关系投影的映射，不修改 JSON、不决定标签或文件归属。
- * 表结构见 apps/server/prisma/schema.prisma 与 docs/设计/索引与检索.md；不使用物理外键，
- * 所有查询与写入都显式限定 projectId。每次替换都在一个事务内完成，并推进索引代次。
+ * 文件标签是独立名称，投影时按名称比较键合并清单预设与文件实际标签：命中预设复用预设标识，
+ * 其余名称生成稳定内部标识。表结构见 apps/server/prisma/schema.prisma 与 docs/设计/索引与检索.md；
+ * 不使用物理外键，所有查询与写入都显式限定 projectId。每次替换都在一个事务内完成，并推进索引代次。
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import {
   PrismaClient,
@@ -28,6 +29,7 @@ import {
   validateFileSet,
   type FileMetadata,
   type ProjectManifest,
+  type Tag,
 } from '../lib/metadata.js';
 import type { ProjectSnapshot } from './project-files.js';
 
@@ -112,23 +114,23 @@ export interface ProjectIndexFileRecord {
   sourceTitle: string | null;
   /** 网页采集标识；无来源为 null。 */
   captureId: string | null;
-  /** 有效标签标识，按标识码元升序。 */
+  /** 文件标签名称解析出的标签标识（预设标识或内部标识），按标识码元升序。 */
   tagIds: string[];
 }
 
-/** 投影中的标签记录；只包含在用标签。 */
+/** 投影中的标签记录；由清单预设标签与文件实际标签按名称比较键合并而成。 */
 export interface ProjectIndexTagRecord {
   /** 标签标识。 */
   tagId: string;
   /** 所属项目。 */
   projectId: string;
-  /** 标签显示名。 */
+  /** 标签显示名：命中预设时取预设名，否则取文件标签的规范显示写法。 */
   name: string;
   /** 名称比较键（NFKC + 小写）。 */
   nameKey: string;
 }
 
-/** 投影中的文件赋标记录。 */
+/** 投影中的文件赋标记录：文件标签名称经合并解析后的标签标识关联。 */
 export interface ProjectIndexFileTagRecord {
   /** 文件标识。 */
   fileId: string;
@@ -160,7 +162,7 @@ export interface ProjectIndexSnapshot {
   spaces: ProjectIndexSpaceRecord[];
   /** 文件列表，按业务更新时间降序、文件标识升序。 */
   files: ProjectIndexFileRecord[];
-  /** 在用标签列表，按名称比较键升序。 */
+  /** 合并后的标签列表，按名称比较键升序。 */
   tags: ProjectIndexTagRecord[];
   /** 文件赋标列表，按文件标识、标签标识升序。 */
   fileTags: ProjectIndexFileTagRecord[];
@@ -176,8 +178,6 @@ export interface ProjectIndexSearchTagRecord {
   id: string;
   /** 标签显示名。 */
   name: string;
-  /** 是否已停用；投影只包含在用标签，因此固定为 false。 */
-  retired: boolean;
 }
 
 /** 检索服务使用的文件记录形状（与 SearchFileRecord 对齐，不反向依赖业务服务）。 */
@@ -188,12 +188,16 @@ export interface ProjectIndexSearchFileRecord {
   fileId: string;
   /** 原件相对路径原始写法。 */
   relativePath: string;
-  /** 当前有效的标签标识（已剔除停用标签引用），按标识升序。 */
+  /** 文件标签名称解析出的标签标识（预设标识或内部标识），按标识升序。 */
   tagIds: string[];
   /** 业务更新时间（ISO 8601 UTC）。 */
   updatedAt: string;
   /** 网页采集页面标题；没有来源时不出现该字段。 */
   sourceTitle?: string;
+  /** 原件大小（十进制整数字符串）；没有观察值时为 null。 */
+  sizeBytes: string | null;
+  /** 原件修改时间（ISO 8601 UTC）；没有观察值时为 null。 */
+  modifiedAt: string | null;
   /** 原件当前是否在线。 */
   present: boolean;
 }
@@ -204,7 +208,7 @@ export interface ProjectIndexSearchSnapshot {
   projectId: string;
   /** 索引代次，绑定翻页锚点。 */
   indexGeneration: number;
-  /** 在用标签列表，按名称比较键升序。 */
+  /** 合并后的可用标签列表，按名称比较键升序。 */
   tags: ProjectIndexSearchTagRecord[];
   /** 文件列表，按业务更新时间降序、文件标识升序。 */
   files: ProjectIndexSearchFileRecord[];
@@ -220,7 +224,7 @@ export interface ProjectIndexReplaceResult {
   indexGeneration: number;
   /** 写入的文件条数。 */
   fileCount: number;
-  /** 写入的在用标签条数。 */
+  /** 写入的标签条数。 */
   tagCount: number;
   /** 写入的空间条数。 */
   spaceCount: number;
@@ -353,6 +357,134 @@ function compareText(left: string, right: string): number {
 /** 把日期字段转换为 ISO 8601 UTC 字符串。 */
 function toIsoString(value: Date): string {
   return value.toISOString();
+}
+
+/** 非预设标签内部标识的 UUID v5 命名空间；固定值保证同名标签在多次重建间得到相同标识。 */
+const INTERNAL_TAG_NAMESPACE = '0b6f8a5e-3d1c-4f2a-9b7e-5c8d1a2f3e4b';
+
+/** UUID v5 摘要取前 16 字节构成标识主体。 */
+const INTERNAL_TAG_ID_BYTES = 16;
+
+/** UUID 版本号写入的字节下标。 */
+const UUID_VERSION_BYTE_INDEX = 6;
+
+/** UUID 变体位写入的字节下标。 */
+const UUID_VARIANT_BYTE_INDEX = 8;
+
+/** 写入版本位时保留的低 4 位掩码。 */
+const UUID_VERSION_MASK = 0x0f;
+
+/** UUID 版本 5 的版本位取值。 */
+const UUID_VERSION_5 = 0x50;
+
+/** 写入变体位时保留的低 6 位掩码。 */
+const UUID_VARIANT_MASK = 0x3f;
+
+/** RFC 4122 变体位（二进制 10xx）的取值。 */
+const UUID_VARIANT_RFC4122 = 0x80;
+
+/** UUID 文本前四段在 32 位十六进制中的结束下标。 */
+const UUID_SEGMENT_ENDS = [8, 12, 16, 20] as const;
+
+/**
+ * 由项目标识与名称比较键生成稳定的非预设标签内部标识（UUID v5）。
+ * 同一项目内同一名称比较键在任意次重建中都得到同一标识；不同项目互不影响。
+ */
+function stableInternalTagId(projectId: string, nameKey: string): string {
+  const namespaceBytes = Buffer.from(INTERNAL_TAG_NAMESPACE.replace(/-/g, ''), 'hex');
+  const digest = createHash('sha1')
+    .update(namespaceBytes)
+    .update('\u0000')
+    .update(projectId, 'utf8')
+    .update('\u0000')
+    .update(nameKey, 'utf8')
+    .digest();
+  const bytes = Buffer.from(digest.subarray(0, INTERNAL_TAG_ID_BYTES));
+  bytes[UUID_VERSION_BYTE_INDEX] =
+    (bytes[UUID_VERSION_BYTE_INDEX] & UUID_VERSION_MASK) | UUID_VERSION_5;
+  bytes[UUID_VARIANT_BYTE_INDEX] =
+    (bytes[UUID_VARIANT_BYTE_INDEX] & UUID_VARIANT_MASK) | UUID_VARIANT_RFC4122;
+  const hex = bytes.toString('hex');
+  const ends = UUID_SEGMENT_ENDS;
+  return [
+    hex.slice(0, ends[0]),
+    hex.slice(ends[0], ends[1]),
+    hex.slice(ends[1], ends[2]),
+    hex.slice(ends[2], ends[3]),
+    hex.slice(ends[3]),
+  ].join('-');
+}
+
+/** 名称比较键解析出的标签投影结果。 */
+interface TagProjection {
+  /** 合并后的标签行，按名称比较键、标识排序。 */
+  tags: ProjectionTagPlan[];
+  /** 名称比较键到标签标识的映射。 */
+  tagIdByKey: Map<string, string>;
+}
+
+/**
+ * 按名称比较键合并清单预设标签与文件实际标签：命中预设时复用预设标识与显示名；
+ * 非预设名称生成稳定的内部标识，显示名取所有文件写法中码元最小者，与文件顺序无关。
+ * 预设从清单删除后，文件上与其同名的标签按非预设标签投影，仍可检索。
+ */
+function buildTagProjection(
+  manifest: ProjectManifest,
+  files: readonly FileMetadata[],
+): TagProjection {
+  const projectId = manifest.projectId;
+  const presetByKey = new Map<string, Tag>();
+  for (const tag of manifest.tags) {
+    const nameKey = normalizeName(tag.name);
+    const existing = presetByKey.get(nameKey);
+    if (existing !== undefined && existing.id !== tag.id) {
+      throw new ProjectIndexError('CONFLICT', `预设标签名称比较键重复：${tag.name}`);
+    }
+    presetByKey.set(nameKey, tag);
+  }
+
+  const fileDisplayByKey = new Map<string, string>();
+  for (const file of files) {
+    for (const name of file.tags) {
+      const nameKey = normalizeName(name);
+      if (presetByKey.has(nameKey)) {
+        continue;
+      }
+      const existing = fileDisplayByKey.get(nameKey);
+      if (existing === undefined || compareText(name, existing) < 0) {
+        fileDisplayByKey.set(nameKey, name);
+      }
+    }
+  }
+
+  const tags: ProjectionTagPlan[] = [];
+  const tagIdByKey = new Map<string, string>();
+  const usedIds = new Set<string>();
+  for (const preset of presetByKey.values()) {
+    const nameKey = normalizeName(preset.name);
+    tags.push({ id: preset.id, projectId, name: preset.name, nameKey });
+    tagIdByKey.set(nameKey, preset.id);
+    usedIds.add(preset.id);
+  }
+  const nonPresetKeys = [...fileDisplayByKey.keys()].sort(compareText);
+  for (const nameKey of nonPresetKeys) {
+    const id = stableInternalTagId(projectId, nameKey);
+    if (usedIds.has(id)) {
+      throw new ProjectIndexError('CONFLICT', `标签内部标识与已有标签冲突：${nameKey}`);
+    }
+    const name = fileDisplayByKey.get(nameKey);
+    if (name === undefined) {
+      continue;
+    }
+    tags.push({ id, projectId, name, nameKey });
+    tagIdByKey.set(nameKey, id);
+    usedIds.add(id);
+  }
+  tags.sort((left, right) => {
+    const keyDiff = compareText(left.nameKey, right.nameKey);
+    return keyDiff !== 0 ? keyDiff : compareText(left.id, right.id);
+  });
+  return { tags, tagIdByKey };
 }
 
 /** 将十进制大小字符串转换为 BigInt；非法或超出范围时抛出投影输入错误。 */
@@ -489,7 +621,7 @@ function buildSpaces(
 }
 
 /**
- * 由已规范化的快照推导完整投影：空间、文件、在用标签、有效赋标、快捷组与组成员。
+ * 由已规范化的快照推导完整投影：空间、文件、合并后的标签、文件赋标、快捷组与组成员。
  * 写入与一致性核对共用本函数，保证两处对「当前 JSON 事实应投影成什么」有同一份定义。
  * 任何身份、引用或比较键冲突都在此抛出，不产生部分结果。
  */
@@ -520,25 +652,19 @@ function buildProjectionPlan(projection: CanonicalProjection): ProjectionPlan {
   }
   const spaces = buildSpaces(manifest, files);
 
-  const activeTags = manifest.tags.filter((tag) => !tag.retired);
-  const activeTagIds = new Set(activeTags.map((tag) => tag.id));
+  const tagIds = new Set(manifest.tags.map((tag) => tag.id));
   for (const group of manifest.groups) {
     for (const tagId of group.tagIds) {
-      if (!activeTagIds.has(tagId)) {
+      if (!tagIds.has(tagId)) {
         throw new ProjectIndexError(
           'INVALID_SNAPSHOT',
-          `快捷组引用了非在用标签：${group.name}`,
+          `快捷组引用了不存在的标签：${group.name}`,
         );
       }
     }
   }
 
-  const tags: ProjectionTagPlan[] = activeTags.map((tag) => ({
-    id: tag.id,
-    projectId: manifest.projectId,
-    name: tag.name,
-    nameKey: normalizeName(tag.name),
-  }));
+  const { tags, tagIdByKey } = buildTagProjection(manifest, files);
 
   const fileRows: ProjectionFilePlan[] = files.map((file) => ({
     id: file.fileId,
@@ -562,13 +688,10 @@ function buildProjectionPlan(projection: CanonicalProjection): ProjectionPlan {
   const fileTagRows: ProjectionFileTagPlan[] = [];
   const fileTagPairs = new Set<string>();
   for (const file of files) {
-    for (const tagId of file.tagIds) {
-      if (!activeTagIds.has(tagId)) {
-        // 指向不存在标签的引用属于数据异常，直接拒绝；指向已停用标签的旧引用不进入投影。
-        if (!manifest.tags.some((tag) => tag.id === tagId)) {
-          throw new ProjectIndexError('INVALID_SNAPSHOT', `文件引用了未知标签：${file.fileId}`);
-        }
-        continue;
+    for (const name of file.tags) {
+      const tagId = tagIdByKey.get(normalizeName(name));
+      if (tagId === undefined) {
+        throw new ProjectIndexError('INVALID_SNAPSHOT', `文件标签无法解析：${file.fileId}`);
       }
       const pairKey = `${file.fileId}:${tagId}`;
       if (fileTagPairs.has(pairKey)) {
@@ -772,7 +895,6 @@ function toSearchSnapshot(snapshot: ProjectIndexSnapshot): ProjectIndexSearchSna
       projectId: tag.projectId,
       id: tag.tagId,
       name: tag.name,
-      retired: false,
     })),
     files: snapshot.files.map((file) => {
       const record: ProjectIndexSearchFileRecord = {
@@ -782,6 +904,8 @@ function toSearchSnapshot(snapshot: ProjectIndexSnapshot): ProjectIndexSearchSna
         tagIds: [...file.tagIds],
         updatedAt: file.updatedAt,
         present: file.present,
+        sizeBytes: file.sizeBytes,
+        modifiedAt: file.modifiedAt,
       };
       if (file.sourceTitle !== null) {
         record.sourceTitle = file.sourceTitle;
@@ -1023,7 +1147,7 @@ export class ProjectIndex {
 
   /**
    * 按项目读取检索服务直接消费的快照形状：顶层给出 projectId 与 indexGeneration，
-   * 文件显式携带 present 与有效 tagIds，标签只包含在用项。
+   * 文件显式携带 present 与解析后的 tagIds，标签为清单预设与文件实际标签合并后的可用项。
    * 项目没有投影时返回 null。
    */
   async readSearchSnapshot(projectId: string): Promise<ProjectIndexSearchSnapshot | null> {

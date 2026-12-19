@@ -7,8 +7,7 @@
  *
  * 规则依据见 docs/设计/元数据模型.md 与 docs/设计/写入与恢复.md：
  * - 标签与快捷组名按 `normalizeName` 的比较键判重，保留显示写法；显式改名遇到同名直接拒绝。
- * - 标签停用保留词典项、移出所有快捷组；文件中指向已停用标签的旧引用读取时不可见，
- *   在该文件下次实际保存时剔除。指向不存在标识的引用属于数据异常，直接拒绝。
+ * - 清单标签是预设，删除时从清单物理移除并移出快捷组。文件拥有独立的标签文本，不随预设变化。
  * - 每个变更都核对调用者所见修订；没有语义变化时返回原对象与 `changed: false`，不推进修订。
  */
 
@@ -17,12 +16,15 @@ import { randomUUID } from 'node:crypto';
 import {
   MetadataValidationError,
   normalizeDisplayName,
+  normalizeFileTags,
   normalizeName,
   parseFileMetadata,
   parseProjectManifest,
+  parseTagColor,
   type FileMetadata,
   type ProjectManifest,
   type Tag,
+  type TagColor,
   type TagGroup,
 } from '../lib/metadata.js';
 
@@ -31,14 +33,15 @@ const HTTP_BAD_REQUEST = 400;
 const HTTP_NOT_FOUND = 404;
 const HTTP_CONFLICT = 409;
 
+/** 备注中禁止的控制字符：除制表、换行与回车外的全部 C0/C1 控制字符。 */
+const NOTE_FORBIDDEN_CONTROL_PATTERN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+
 /** 标签与快捷组领域操作的可预期错误类别。 */
 export type TagOperationErrorCode =
   | 'INVALID_INPUT'
   | 'REVISION_CONFLICT'
   | 'TAG_NOT_FOUND'
   | 'TAG_NAME_CONFLICT'
-  | 'TAG_RETIRED'
-  | 'UNKNOWN_TAG_REFERENCE'
   | 'PROJECT_MISMATCH'
   | 'GROUP_NOT_FOUND'
   | 'GROUP_NAME_CONFLICT';
@@ -49,8 +52,6 @@ const ERROR_STATUS_CODES: Readonly<Record<TagOperationErrorCode, number>> = {
   REVISION_CONFLICT: HTTP_CONFLICT,
   TAG_NOT_FOUND: HTTP_NOT_FOUND,
   TAG_NAME_CONFLICT: HTTP_CONFLICT,
-  TAG_RETIRED: HTTP_CONFLICT,
-  UNKNOWN_TAG_REFERENCE: HTTP_CONFLICT,
   PROJECT_MISMATCH: HTTP_CONFLICT,
   GROUP_NOT_FOUND: HTTP_NOT_FOUND,
   GROUP_NAME_CONFLICT: HTTP_CONFLICT,
@@ -78,9 +79,15 @@ export interface ManifestMutationResult {
   changed: boolean;
 }
 
-/** 新增、改名或停用标签的结果。 */
+/** 新增或改名标签的结果。 */
 export interface TagMutationResult extends ManifestMutationResult {
   /** 操作涉及的标签；未变更时为当前清单中的该标签。 */
+  tag: Tag;
+}
+
+/** 删除标签的结果。 */
+export interface TagRemovalResult extends ManifestMutationResult {
+  /** 被删除的预设标签。 */
   tag: Tag;
 }
 
@@ -106,6 +113,8 @@ export interface FileMutationResult {
 export interface CreateTagInput {
   /** 标签显示名；去首尾空白并拒绝空值与控制字符。 */
   name: string;
+  /** 可选的标签配色；省略时不设置颜色。 */
+  color?: TagColor;
   /** 调用者所见的项目清单修订，必须与当前一致。 */
   expectedRevision: number;
   /** 本次变更的 UTC 时间，缺省取当前时间。 */
@@ -115,13 +124,16 @@ export interface CreateTagInput {
 /** 标签改名的入参。 */
 export interface RenameTagInput {
   tagId: string;
-  name: string;
+  /** 新的显示名；省略时只改颜色，保持原名称。 */
+  name?: string;
+  /** 新的标签配色；省略时保持原颜色。 */
+  color?: TagColor;
   expectedRevision: number;
   now?: Date;
 }
 
-/** 标签停用的入参。 */
-export interface RetireTagInput {
+/** 删除标签的入参。 */
+export interface DeleteTagInput {
   tagId: string;
   expectedRevision: number;
   now?: Date;
@@ -173,24 +185,38 @@ export interface FileMutationRevisions {
   now?: Date;
 }
 
+/** 修改文件备注的入参；备注只核对文件修订，不涉及清单修订。 */
+export interface SetFileNoteInput {
+  /** 新的备注文本；去首尾空白后为空表示清除备注。 */
+  note: string;
+  expectedFileRevision: number;
+  now?: Date;
+}
+
 /** 向文件追加标签的入参。 */
 export interface AssignTagsToFileInput extends FileMutationRevisions {
-  tagIds: readonly string[];
+  tags: readonly string[];
 }
 
 /** 从文件移除标签的入参。 */
 export interface RemoveTagsFromFileInput extends FileMutationRevisions {
-  tagIds: readonly string[];
+  tags: readonly string[];
 }
 
-/** 替换文件全部在用标签的入参。 */
+/** 替换文件全部标签的入参。 */
 export interface SetFileTagsInput extends FileMutationRevisions {
-  tagIds: readonly string[];
+  tags: readonly string[];
+}
+
+/** 重排文件标签顺序的入参：必须恰好是当前文件标签集合的一个排列。 */
+export interface ReorderFileTagsInput extends FileMutationRevisions {
+  /** 新顺序；必须恰好是当前文件标签集合的一个排列。 */
+  tags: readonly string[];
 }
 
 /** 按标签名给文件赋标的入参。 */
 export interface AssignTagNamesToFileInput extends FileMutationRevisions {
-  /** 手动输入的标签名；不存在的名称会新建标签，重复名称只处理一次。 */
+  /** 手动输入的标签名；不要求对应预设，也不会新建预设。 */
   names: readonly string[];
 }
 
@@ -199,23 +225,10 @@ export interface AssignGroupToFileInput extends FileMutationRevisions {
   groupId: string;
 }
 
-/** 按标签名赋标的结果；清单与文件分别报告是否变化。 */
-export interface AssignTagNamesResult {
-  /** 变更后的清单；清单未变化时为传入的原对象。 */
-  manifest: ProjectManifest;
-  /** 变更后的文件；文件未变化时为传入的原对象。 */
-  file: FileMetadata;
-  /** 本次赋标涉及的在用标签，按输入名称去重后的顺序排列。 */
-  tags: Tag[];
-  manifestChanged: boolean;
-  fileChanged: boolean;
-}
-
 /** 逐文件操作的内部上下文：已规范化的清单、文件以及原始入参。 */
 interface FileContext {
   manifest: ProjectManifest;
   file: FileMetadata;
-  originalManifest: ProjectManifest;
   originalFile: FileMetadata;
 }
 
@@ -267,6 +280,29 @@ function readDisplayName(raw: unknown, label: string): string {
   }
 }
 
+/** 校验并规范化标签颜色，不修改入参；非法时抛出 INVALID_INPUT。 */
+function readTagColor(raw: unknown): TagColor {
+  try {
+    return parseTagColor(raw);
+  } catch (error) {
+    throw wrapMetadataError(error, '标签颜色');
+  }
+}
+
+/** 判断两份标签颜色是否逐字段相同；均未设置视为相同。 */
+function sameTagColor(left: TagColor | undefined, right: TagColor | undefined): boolean {
+  if (left === undefined || right === undefined) {
+    return left === right;
+  }
+  return (
+    left.base === right.base &&
+    left.light.bg === right.light.bg &&
+    left.light.fg === right.light.fg &&
+    left.dark.bg === right.dark.bg &&
+    left.dark.fg === right.dark.fg
+  );
+}
+
 /** 把标识文本转为小写规范形式，用于与清单中的标识比较。 */
 function canonicalId(raw: unknown, label: string): string {
   if (typeof raw !== 'string' || raw.trim() === '') {
@@ -275,24 +311,8 @@ function canonicalId(raw: unknown, label: string): string {
   return raw.trim().toLowerCase();
 }
 
-/** 按 UTF-16 码元比较标识，与 metadata 中 tagIds 的排序口径一致。 */
-function compareIds(left: string, right: string): number {
-  if (left < right) {
-    return -1;
-  }
-  if (left > right) {
-    return 1;
-  }
-  return 0;
-}
-
-/** 返回去重并按标识升序排列的标签标识数组。 */
-function sortUniqueTagIds(tagIds: readonly string[]): string[] {
-  return [...new Set(tagIds)].sort(compareIds);
-}
-
-/** 判断两个标识数组是否逐项相同。 */
-function sameIdSequence(left: readonly string[], right: readonly string[]): boolean {
+/** 判断两个标识或显示名序列是否逐项相同。 */
+function sameSequence(left: readonly string[], right: readonly string[]): boolean {
   if (left.length !== right.length) {
     return false;
   }
@@ -328,15 +348,6 @@ function requireTag(manifest: ProjectManifest, tagId: unknown): Tag {
   return tag;
 }
 
-/** 按标识查找在用标签，不存在或已停用时分别抛出错误。 */
-function requireActiveTag(manifest: ProjectManifest, tagId: unknown): Tag {
-  const tag = requireTag(manifest, tagId);
-  if (tag.retired) {
-    throw new TagOperationError('TAG_RETIRED', `标签「${tag.name}」已停用，不能用于新的操作`);
-  }
-  return tag;
-}
-
 /** 在清单中按标识查找快捷组，不存在时抛出 GROUP_NOT_FOUND。 */
 function requireGroup(manifest: ProjectManifest, groupId: unknown): TagGroup {
   const id = canonicalId(groupId, '快捷组标识');
@@ -347,9 +358,9 @@ function requireGroup(manifest: ProjectManifest, groupId: unknown): TagGroup {
   return group;
 }
 
-/** 检查清单中是否已有同比较键的在用标签。 */
-function findActiveTagByKey(manifest: ProjectManifest, nameKey: string): Tag | undefined {
-  return manifest.tags.find((tag) => !tag.retired && normalizeName(tag.name) === nameKey);
+/** 检查清单中是否已有同比较键的预设标签。 */
+function findTagByKey(manifest: ProjectManifest, nameKey: string): Tag | undefined {
+  return manifest.tags.find((tag) => normalizeName(tag.name) === nameKey);
 }
 
 /** 检查清单中是否已有同比较键的快捷组。 */
@@ -358,30 +369,20 @@ function findGroupByKey(manifest: ProjectManifest, nameKey: string): TagGroup | 
 }
 
 /**
- * 按显示名查找在用标签；输入按原样计算比较键，不裁剪空白。
+ * 按显示名查找预设标签；输入按原样计算比较键，不裁剪空白。
  * 未找到时返回 undefined，不新建标签。
  */
-export function findActiveTagByName(manifest: ProjectManifest, name: string): Tag | undefined {
-  return findActiveTagByKey(manifest, normalizeName(name));
+export function findTagByName(manifest: ProjectManifest, name: string): Tag | undefined {
+  return findTagByKey(manifest, normalizeName(name));
 }
 
-/** 返回快捷组内的在用标签标识，按组内顺序排列；停用项不返回。 */
+/** 返回快捷组内的标签标识，按组内顺序排列。 */
 export function getGroupTagIds(manifest: ProjectManifest, groupId: string): string[] {
   const group = requireGroup(manifest, groupId);
-  const activeIds = new Set(manifest.tags.filter((tag) => !tag.retired).map((tag) => tag.id));
-  return group.tagIds.filter((id) => activeIds.has(id));
+  return [...group.tagIds];
 }
 
-/**
- * 返回文件上当前可见的在用标签标识：去重、按标识升序、隐藏已停用项的旧引用。
- * 只计算结果，不改文件、不剔除旧引用。
- */
-export function getFileActiveTagIds(manifest: ProjectManifest, file: FileMetadata): string[] {
-  const activeIds = new Set(manifest.tags.filter((tag) => !tag.retired).map((tag) => tag.id));
-  return sortUniqueTagIds(file.tagIds.filter((id) => activeIds.has(id)));
-}
-
-/** 校验快捷组成员的合法性：数组、元素为非空字符串、无重复、引用在用标签。 */
+/** 校验快捷组成员的合法性：数组、元素为非空字符串、无重复、引用清单中的预设标签。 */
 function readGroupTagIds(manifest: ProjectManifest, rawTagIds: unknown): string[] {
   if (!Array.isArray(rawTagIds)) {
     throw invalidInput('快捷组成员必须为字符串数组');
@@ -389,7 +390,7 @@ function readGroupTagIds(manifest: ProjectManifest, rawTagIds: unknown): string[
   const seen = new Set<string>();
   const tagIds: string[] = [];
   for (const rawTagId of rawTagIds) {
-    const tag = requireActiveTag(manifest, rawTagId);
+    const tag = requireTag(manifest, rawTagId);
     if (seen.has(tag.id)) {
       throw invalidInput(`快捷组内的标签标识重复：${tag.id}`);
     }
@@ -399,20 +400,24 @@ function readGroupTagIds(manifest: ProjectManifest, rawTagIds: unknown): string[
   return tagIds;
 }
 
-/** 在清单中新增一个标签；同名在用标签已存在时拒绝，已停用标签不阻止复用名称。 */
+/** 在清单中新增一个标签；同名标签已存在时拒绝。 */
 export function createTag(manifest: ProjectManifest, input: CreateTagInput): TagMutationResult {
   const current = readManifest(manifest);
   assertExpectedRevision(input.expectedRevision, current.revision, '项目清单');
   const name = readDisplayName(input.name, '标签名');
   const nameKey = normalizeName(name);
-  const duplicate = findActiveTagByKey(current, nameKey);
+  const duplicate = findTagByKey(current, nameKey);
   if (duplicate !== undefined) {
     throw new TagOperationError(
       'TAG_NAME_CONFLICT',
       `标签「${duplicate.name}」已存在，请直接使用该标签`,
     );
   }
-  const tag: Tag = { id: randomUUID(), name, retired: false };
+  const color = input.color === undefined ? undefined : readTagColor(input.color);
+  const tag: Tag = { id: randomUUID(), name };
+  if (color !== undefined) {
+    tag.color = color;
+  }
   const next: ProjectManifest = {
     ...current,
     revision: current.revision + 1,
@@ -422,27 +427,38 @@ export function createTag(manifest: ProjectManifest, input: CreateTagInput): Tag
   return { manifest: next, tag, changed: true };
 }
 
-/** 修改在用标签的显示名；遇到其他在用标签同名时拒绝，不合并标签。 */
+/**
+ * 修改标签：名称与颜色都可选，但至少要提供一项；只给颜色时保持原名称。
+ * 改名遇到其他标签同名时拒绝，不合并标签；名称与颜色都未变化时不推进修订。
+ */
 export function renameTag(manifest: ProjectManifest, input: RenameTagInput): TagMutationResult {
   const current = readManifest(manifest);
   assertExpectedRevision(input.expectedRevision, current.revision, '项目清单');
   const target = requireTag(current, input.tagId);
-  if (target.retired) {
-    throw new TagOperationError('TAG_RETIRED', `标签「${target.name}」已停用，不能改名`);
+  const providesName = input.name !== undefined;
+  const providesColor = input.color !== undefined;
+  if (!providesName && !providesColor) {
+    throw invalidInput('至少提供标签名称或颜色');
   }
-  const name = readDisplayName(input.name, '标签名');
-  if (name === target.name) {
+  const name = providesName ? readDisplayName(input.name, '标签名') : target.name;
+  const color = providesColor ? readTagColor(input.color) : target.color;
+  if (name === target.name && sameTagColor(target.color, color)) {
     return { manifest, tag: target, changed: false };
   }
   const nameKey = normalizeName(name);
-  const duplicate = findActiveTagByKey(current, nameKey);
-  if (duplicate !== undefined && duplicate.id !== target.id) {
-    throw new TagOperationError(
-      'TAG_NAME_CONFLICT',
-      `标签「${duplicate.name}」已存在，不能重名`,
-    );
+  if (name !== target.name) {
+    const duplicate = findTagByKey(current, nameKey);
+    if (duplicate !== undefined && duplicate.id !== target.id) {
+      throw new TagOperationError(
+        'TAG_NAME_CONFLICT',
+        `标签「${duplicate.name}」已存在，不能重名`,
+      );
+    }
   }
   const updatedTag: Tag = { ...target, name };
+  if (color !== undefined) {
+    updatedTag.color = color;
+  }
   const next: ProjectManifest = {
     ...current,
     revision: current.revision + 1,
@@ -453,17 +469,53 @@ export function renameTag(manifest: ProjectManifest, input: RenameTagInput): Tag
 }
 
 /**
- * 停用标签：保留词典项并标记停用，同时移出所有快捷组。
- * 已停用的标签再次停用不改变任何内容、不推进修订。
+ * 修改文件备注：备注去首尾空白，空文本表示清除备注字段；内容未变化时不推进修订。
+ * 只核对文件修订与项目归属，不要求调用方提供清单修订；保留标签、观察值与来源。
  */
-export function retireTag(manifest: ProjectManifest, input: RetireTagInput): TagMutationResult {
+export function setFileNote(
+  manifest: ProjectManifest,
+  file: FileMetadata,
+  input: SetFileNoteInput,
+): FileMutationResult {
+  const currentManifest = readManifest(manifest);
+  const currentFile = readFileMetadata(file);
+  assertExpectedRevision(input.expectedFileRevision, currentFile.revision, '文件');
+  if (currentFile.projectId !== currentManifest.projectId) {
+    throw new TagOperationError('PROJECT_MISMATCH', '文件与项目清单不属于同一项目');
+  }
+  if (typeof input.note !== 'string') {
+    throw invalidInput('备注必须为字符串');
+  }
+  const trimmedNote = input.note.trim();
+  if (NOTE_FORBIDDEN_CONTROL_PATTERN.test(trimmedNote)) {
+    throw invalidInput('备注不能包含控制字符');
+  }
+  const nextNote = trimmedNote.length === 0 ? undefined : trimmedNote;
+  if (nextNote === currentFile.note) {
+    return { file, changed: false };
+  }
+  const nextFile: FileMetadata = {
+    ...currentFile,
+    revision: currentFile.revision + 1,
+    updatedAt: resolveTimestamp(input.now),
+    tags: [...currentFile.tags],
+  };
+  if (nextNote === undefined) {
+    delete nextFile.note;
+  } else {
+    nextFile.note = nextNote;
+  }
+  return { file: nextFile, changed: true };
+}
+
+/**
+ * 删除标签：从清单中物理移除该预设，同时移出所有快捷组。
+ * 只改清单与快捷组，不改动任何文件上的标签；标签不存在时报 TAG_NOT_FOUND。
+ */
+export function deleteTag(manifest: ProjectManifest, input: DeleteTagInput): TagRemovalResult {
   const current = readManifest(manifest);
   assertExpectedRevision(input.expectedRevision, current.revision, '项目清单');
   const target = requireTag(current, input.tagId);
-  if (target.retired) {
-    return { manifest, tag: target, changed: false };
-  }
-  const retiredTag: Tag = { ...target, retired: true };
   const nextGroups = current.groups.map((group) => {
     if (!group.tagIds.includes(target.id)) {
       return group;
@@ -474,10 +526,10 @@ export function retireTag(manifest: ProjectManifest, input: RetireTagInput): Tag
     ...current,
     revision: current.revision + 1,
     updatedAt: resolveTimestamp(input.now),
-    tags: current.tags.map((tag) => (tag.id === target.id ? retiredTag : tag)),
+    tags: current.tags.filter((tag) => tag.id !== target.id),
     groups: nextGroups,
   };
-  return { manifest: next, tag: retiredTag, changed: true };
+  return { manifest: next, tag: target, changed: true };
 }
 
 /** 新增快捷组，成员可为空；组名在所有快捷组中唯一。 */
@@ -531,13 +583,13 @@ export function renameGroup(manifest: ProjectManifest, input: RenameGroupInput):
   return { manifest: next, group: updatedGroup, changed: true };
 }
 
-/** 整体替换快捷组成员并保持给定顺序；只能引用在用标签，组内标识不重复。 */
+/** 整体替换快捷组成员并保持给定顺序；只能引用清单中的预设标签，组内标识不重复。 */
 export function setGroupTags(manifest: ProjectManifest, input: SetGroupTagsInput): GroupMutationResult {
   const current = readManifest(manifest);
   assertExpectedRevision(input.expectedRevision, current.revision, '项目清单');
   const target = requireGroup(current, input.groupId);
   const tagIds = readGroupTagIds(current, input.tagIds);
-  if (sameIdSequence(target.tagIds, tagIds)) {
+  if (sameSequence(target.tagIds, tagIds)) {
     return { manifest, group: target, changed: false };
   }
   const updatedGroup: TagGroup = { ...target, tagIds };
@@ -570,7 +622,7 @@ export function reorderGroups(manifest: ProjectManifest, input: ReorderGroupsInp
     }
     orderedGroups.push(group);
   }
-  if (sameIdSequence(current.groups.map((group) => group.id), orderedIds)) {
+  if (sameSequence(current.groups.map((group) => group.id), orderedIds)) {
     return { manifest, changed: false };
   }
   const next: ProjectManifest = {
@@ -596,10 +648,7 @@ export function deleteGroup(manifest: ProjectManifest, input: DeleteGroupInput):
   return { manifest: next, group: target, changed: true };
 }
 
-/**
- * 校验逐文件操作的上下文：清单与文件结构、项目归属、清单修订、文件修订与标签引用。
- * 文件上指向不存在标签的引用属于数据异常，拒绝操作；已停用标签的旧引用允许存在。
- */
+/** 校验项目归属、清单与文件修订。文件上的标签无需匹配预设。 */
 function readFileContext(
   manifest: ProjectManifest,
   file: FileMetadata,
@@ -612,148 +661,116 @@ function readFileContext(
   if (currentFile.projectId !== currentManifest.projectId) {
     throw new TagOperationError('PROJECT_MISMATCH', '文件与项目清单不属于同一项目');
   }
-  const knownTagIds = new Set(currentManifest.tags.map((tag) => tag.id));
-  for (const tagId of currentFile.tagIds) {
-    if (!knownTagIds.has(tagId)) {
-      throw new TagOperationError(
-        'UNKNOWN_TAG_REFERENCE',
-        `文件引用了清单中不存在的标签：${tagId}`,
-      );
-    }
-  }
-  return { manifest: currentManifest, file: currentFile, originalManifest: manifest, originalFile: file };
+  return { manifest: currentManifest, file: currentFile, originalFile: file };
 }
 
-/**
- * 生成新的文件元数据：若文件上的标签标识已等于目标在用标签集合（规范结果），
- * 返回原文件且不推进修订；否则以目标集合替换 tagIds 并推进修订，同时剔除旧停用引用。
- * 这里只比较存储的标识数组，因此停用项旧引用即使不改变在用集合，也会在下一次赋标保存时被清理。
- */
-function commitFileTagIds(
+/** 复用存储层的名称规则，先保留文件已有写法，再按输入顺序补充新标签。 */
+function readFileTags(tags: readonly string[], existing: readonly string[] = []): string[] {
+  if (!Array.isArray(tags)) {
+    throw invalidInput('文件标签必须为字符串数组');
+  }
+  try {
+    return normalizeFileTags([...existing, ...tags]);
+  } catch (error) {
+    throw wrapMetadataError(error, '文件标签');
+  }
+}
+
+/** 仅在显示名或展示顺序变化时生成新文件，保留原有文件身份及其他属性。 */
+function commitFileTags(
   context: FileContext,
-  nextActiveTagIds: readonly string[],
+  tags: string[],
   now: Date | undefined,
 ): FileMutationResult {
-  if (sameIdSequence(context.file.tagIds, nextActiveTagIds)) {
+  if (sameSequence(context.file.tags, tags)) {
     return { file: context.originalFile, changed: false };
   }
   const nextFile: FileMetadata = {
     ...context.file,
     revision: context.file.revision + 1,
     updatedAt: resolveTimestamp(now),
-    tagIds: [...nextActiveTagIds],
+    tags,
   };
   return { file: nextFile, changed: true };
 }
 
-/** 向文件追加标签；已在文件上的标签不重复添加，新标签只能为在用标签。 */
+/** 向文件追加标签文本，不对清单中的预设做增删改。 */
 export function assignTagsToFile(
   manifest: ProjectManifest,
   file: FileMetadata,
   input: AssignTagsToFileInput,
 ): FileMutationResult {
   const context = readFileContext(manifest, file, input);
-  if (!Array.isArray(input.tagIds)) {
-    throw invalidInput('tagIds 必须为字符串数组');
-  }
-  const added = input.tagIds.map((rawId) => requireActiveTag(context.manifest, rawId).id);
-  const currentActive = getFileActiveTagIds(context.manifest, context.file);
-  const nextActive = sortUniqueTagIds([...currentActive, ...added]);
-  return commitFileTagIds(context, nextActive, input.now);
+  return commitFileTags(context, readFileTags(input.tags, context.file.tags), input.now);
 }
 
-/** 从文件移除标签；要移除的标签不在文件上或已停用时为幂等操作。 */
+/** 按规范化名称移除标签，忽略文件上不存在的名称。 */
 export function removeTagsFromFile(
   manifest: ProjectManifest,
   file: FileMetadata,
   input: RemoveTagsFromFileInput,
 ): FileMutationResult {
   const context = readFileContext(manifest, file, input);
-  if (!Array.isArray(input.tagIds)) {
-    throw invalidInput('tagIds 必须为字符串数组');
-  }
-  const removals = new Set(input.tagIds.map((rawId) => requireTag(context.manifest, rawId).id));
-  const currentActive = getFileActiveTagIds(context.manifest, context.file);
-  const nextActive = currentActive.filter((id) => !removals.has(id));
-  return commitFileTagIds(context, nextActive, input.now);
+  const removals = new Set(readFileTags(input.tags).map(normalizeName));
+  const tags = context.file.tags.filter((name) => !removals.has(normalizeName(name)));
+  return commitFileTags(context, tags, input.now);
 }
 
-/** 用给定的在用标签集合整体替换文件标签；相同集合不推进修订。 */
+/** 用指定顺序和显示写法整体替换文件标签，空数组表示清空。 */
 export function setFileTags(
   manifest: ProjectManifest,
   file: FileMetadata,
   input: SetFileTagsInput,
 ): FileMutationResult {
   const context = readFileContext(manifest, file, input);
-  if (!Array.isArray(input.tagIds)) {
-    throw invalidInput('tagIds 必须为字符串数组');
-  }
-  const nextActive = sortUniqueTagIds(
-    input.tagIds.map((rawId) => requireActiveTag(context.manifest, rawId).id),
-  );
-  return commitFileTagIds(context, nextActive, input.now);
+  return commitFileTags(context, readFileTags(input.tags), input.now);
 }
 
 /**
- * 按标签名给文件赋标：已有同比较键的在用标签直接复用，否则新建标签；
- * 名称按显示名规则裁剪并拒绝空值与控制字符。清单与文件各自只在有变化时推进修订。
+ * 只调整文件已有标签的先后顺序：输入必须恰好是当前标签集合的一个排列，
+ * 不允许新增、缺失、重复或改写显示写法；顺序未变化时不推进修订。
  */
+export function reorderFileTags(
+  manifest: ProjectManifest,
+  file: FileMetadata,
+  input: ReorderFileTagsInput,
+): FileMutationResult {
+  const context = readFileContext(manifest, file, input);
+  const currentFile = context.file;
+  if (!Array.isArray(input.tags)) {
+    throw invalidInput('文件标签必须为字符串数组');
+  }
+  const currentNames = new Set(currentFile.tags);
+  if (input.tags.length !== currentFile.tags.length) {
+    throw invalidInput('重排标签必须恰好包含当前文件的全部标签，不能新增、移除或重复');
+  }
+  const orderedTags: string[] = [];
+  const seenNames = new Set<string>();
+  for (const rawTag of input.tags) {
+    if (typeof rawTag !== 'string') {
+      throw invalidInput('文件标签必须为字符串数组');
+    }
+    if (!currentNames.has(rawTag) || seenNames.has(rawTag)) {
+      throw invalidInput('重排标签只能精确重排当前文件标签，不能新增、移除、改名或重复');
+    }
+    seenNames.add(rawTag);
+    orderedTags.push(rawTag);
+  }
+  return commitFileTags(context, orderedTags, input.now);
+}
+
+/** 手输名称与直接赋标共用规则，不创建、复活或改写清单中的预设。 */
 export function assignTagNamesToFile(
   manifest: ProjectManifest,
   file: FileMetadata,
   input: AssignTagNamesToFileInput,
-): AssignTagNamesResult {
-  const context = readFileContext(manifest, file, input);
-  if (!Array.isArray(input.names)) {
-    throw invalidInput('标签名列表必须为字符串数组');
-  }
-  const timestamp = resolveTimestamp(input.now);
-  const seenKeys = new Set<string>();
-  const resolvedTags: Tag[] = [];
-  const createdTags: Tag[] = [];
-  for (const rawName of input.names) {
-    const displayName = readDisplayName(rawName, '标签名');
-    const nameKey = normalizeName(displayName);
-    if (seenKeys.has(nameKey)) {
-      continue;
-    }
-    seenKeys.add(nameKey);
-    const existing = findActiveTagByKey(context.manifest, nameKey);
-    if (existing !== undefined) {
-      resolvedTags.push(existing);
-      continue;
-    }
-    const created: Tag = { id: randomUUID(), name: displayName, retired: false };
-    createdTags.push(created);
-    resolvedTags.push(created);
-  }
-
-  const manifestChanged = createdTags.length > 0;
-  const nextManifest: ProjectManifest = manifestChanged
-    ? {
-        ...context.manifest,
-        revision: context.manifest.revision + 1,
-        updatedAt: timestamp,
-        tags: [...context.manifest.tags, ...createdTags],
-      }
-    : context.originalManifest;
-
-  const currentActive = getFileActiveTagIds(context.manifest, context.file);
-  const nextActive = sortUniqueTagIds([...currentActive, ...resolvedTags.map((tag) => tag.id)]);
-  const fileResult = commitFileTagIds(context, nextActive, input.now);
-
-  return {
-    manifest: nextManifest,
-    file: fileResult.file,
-    tags: resolvedTags,
-    manifestChanged,
-    fileChanged: fileResult.changed,
-  };
+): FileMutationResult {
+  return assignTagsToFile(manifest, file, { ...input, tags: input.names });
 }
 
 /**
  * 按快捷组给文件赋标：把组内标签展开成独立标签写入文件，组的后续变化不影响历史赋标。
- * 已停用或不在组内的引用不参与；组不存在时报 GROUP_NOT_FOUND。
+ * 按组内顺序解析当前预设名称；组不存在时报 GROUP_NOT_FOUND。
  */
 export function assignGroupToFile(
   manifest: ProjectManifest,
@@ -762,7 +779,6 @@ export function assignGroupToFile(
 ): FileMutationResult {
   const context = readFileContext(manifest, file, input);
   const group = requireGroup(context.manifest, input.groupId);
-  const currentActive = getFileActiveTagIds(context.manifest, context.file);
-  const nextActive = sortUniqueTagIds([...currentActive, ...group.tagIds]);
-  return commitFileTagIds(context, nextActive, input.now);
+  const names = group.tagIds.map((id) => requireTag(context.manifest, id).name);
+  return commitFileTags(context, readFileTags(names, context.file.tags), input.now);
 }

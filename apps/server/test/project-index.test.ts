@@ -29,7 +29,7 @@ const TAG_IMPORTANT = 'aaaaaaaa-0000-4000-8000-000000000001';
 /** 测试用固定 UUID：另一标签。 */
 const TAG_REPORT = 'aaaaaaaa-0000-4000-8000-000000000002';
 
-/** 测试用固定 UUID：已停用标签。 */
+/** 测试用固定 UUID：已从清单删除的旧标签。 */
 const TAG_RETIRED = 'aaaaaaaa-0000-4000-8000-000000000003';
 
 /** 测试用固定 UUID：快捷组。 */
@@ -50,12 +50,22 @@ const TIME = '2025-01-02T03:04:05.000Z';
 /** 测试使用的 SHA-256 摘要。 */
 const SHA256_SAMPLE = 'a'.repeat(64);
 
+/** UUID 规范文本格式，用于校验生成的内部标签标识。 */
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 /** 一次隔离测试的环境：临时目录、临时 SQLite 库与已生成的 Prisma Client。 */
 interface TestDatabase {
   /** 临时目录根，测试结束后清理。 */
   root: string;
   /** Prisma Client，测试结束时断开。 */
   prisma: PrismaClient;
+}
+
+/** 标签投影记录的最小形状，供按名称查找测试辅助函数使用。 */
+interface TagLike {
+  tagId: string;
+  name: string;
+  nameKey: string;
 }
 
 /** Prisma CLI 入口，用于在临时数据库上执行迁移。 */
@@ -109,7 +119,7 @@ async function createTestDatabase(t: { after: (fn: () => Promise<void> | void) =
   return { root, prisma };
 }
 
-/** 构造清单输入。 */
+/** 构造清单输入；标签与快捷组是预设，文件标签独立保存在逐文件文档中。 */
 function manifestInput(projectId: string, overrides: Partial<ProjectManifest> = {}): ProjectManifest {
   return {
     formatVersion: METADATA_FORMAT_VERSION,
@@ -119,16 +129,15 @@ function manifestInput(projectId: string, overrides: Partial<ProjectManifest> = 
     updatedAt: TIME,
     name: '示例项目',
     tags: [
-      { id: TAG_IMPORTANT, name: '重要', retired: false },
-      { id: TAG_REPORT, name: '报告', retired: false },
-      { id: TAG_RETIRED, name: '旧标签', retired: true },
+      { id: TAG_IMPORTANT, name: '重要' },
+      { id: TAG_REPORT, name: '报告' },
     ],
     groups: [{ id: GROUP_ID, name: '常用', tagIds: [TAG_REPORT, TAG_IMPORTANT] }],
     ...overrides,
   };
 }
 
-/** 构造逐文件文档输入。 */
+/** 构造逐文件文档输入；标签是文件自身持有的名称文本。 */
 function fileInput(
   projectId: string,
   fileId: string,
@@ -143,7 +152,7 @@ function fileInput(
     updatedAt: TIME,
     fileId,
     relativePath,
-    tagIds: [],
+    tags: [],
     ...overrides,
   };
 }
@@ -160,12 +169,42 @@ async function captureIndexError(promise: Promise<unknown>): Promise<{ code: str
   return { code: caught.code, message: caught.message };
 }
 
+/** 按显示名查找投影标签；找不到时让断言失败。 */
+function requireTagByName(snapshot: { tags: readonly TagLike[] }, name: string): TagLike {
+  const tag = snapshot.tags.find((item) => item.name === name);
+  if (tag === undefined) {
+    throw new Error(`投影中缺少标签：${name}`);
+  }
+  return tag;
+}
+
+/** 断言给定文本是规范 UUID。 */
+function assertUuid(value: string): void {
+  assert.match(value, UUID_PATTERN);
+}
+
+/** 把文件赋标行按文件聚合为文件标识到标签标识列表的映射。 */
+function collectTagIdsByFile(
+  rows: readonly { fileId: string; tagId: string }[],
+): Map<string, string[]> {
+  const result = new Map<string, string[]>();
+  for (const row of rows) {
+    const list = result.get(row.fileId);
+    if (list === undefined) {
+      result.set(row.fileId, [row.tagId]);
+    } else {
+      list.push(row.tagId);
+    }
+  }
+  return result;
+}
+
 test('replace 写入七类投影并按项目读取规范形状', async (t) => {
   const database = await createTestDatabase(t);
   const index = new ProjectIndex(database.prisma);
   const manifest = manifestInput(PROJECT_ID);
   const fileA = fileInput(PROJECT_ID, FILE_A, 'note.txt', {
-    tagIds: [TAG_IMPORTANT, TAG_RETIRED],
+    tags: ['重要', '旧标签'],
     observation: { sizeBytes: '1024', modifiedAt: TIME, sha256: SHA256_SAMPLE },
     source: {
       captureId: 'cap-0001',
@@ -176,7 +215,7 @@ test('replace 写入七类投影并按项目读取规范形状', async (t) => {
     updatedAt: '2025-01-05T00:00:00.000Z',
   });
   const fileB = fileInput(PROJECT_ID, FILE_B, 'docs/报告/年度.pdf', {
-    tagIds: [TAG_REPORT],
+    tags: ['报告'],
     updatedAt: '2025-01-04T00:00:00.000Z',
   });
   const fileC = fileInput(PROJECT_ID, FILE_C, 'docs/其他.pdf', {
@@ -192,7 +231,7 @@ test('replace 写入七类投影并按项目读取规范形状', async (t) => {
   assert.equal(result.manifestRevision, 1);
   assert.equal(result.indexGeneration, 1);
   assert.equal(result.fileCount, 3);
-  assert.equal(result.tagCount, 2, '停用标签不进入标签投影');
+  assert.equal(result.tagCount, 3, '两个预设与一个非预设文件标签合并后共 3 条标签');
   assert.equal(result.spaceCount, 3, '根目录、docs、docs/报告各一行');
   assert.equal(result.groupCount, 1);
 
@@ -223,6 +262,11 @@ test('replace 写入七类投影并按项目读取规范形状', async (t) => {
       [FILE_C, '2025-01-03T00:00:00.000Z', false],
     ],
   );
+  const oldNameTag = requireTagByName(snapshot, '旧标签');
+  assertUuid(oldNameTag.tagId);
+  assert.notEqual(oldNameTag.tagId, TAG_RETIRED, '不在清单中的旧预设标识不参与投影');
+  assert.equal(oldNameTag.nameKey, '旧标签');
+
   const readA = snapshot.files[0];
   assert.ok(readA !== undefined);
   assert.equal(readA.relativePath, 'note.txt');
@@ -234,7 +278,11 @@ test('replace 写入七类投影并按项目读取规范形状', async (t) => {
   assert.equal(readA.modifiedAt, TIME);
   assert.equal(readA.sourceTitle, '采集标题');
   assert.equal(readA.captureId, 'cap-0001');
-  assert.deepEqual(readA.tagIds, [TAG_IMPORTANT], '停用标签引用不进入有效赋标');
+  assert.deepEqual(
+    [...readA.tagIds].sort(),
+    [TAG_IMPORTANT, oldNameTag.tagId].sort(),
+    '命中的预设复用预设标识，未登记为预设的同名文件标签使用内部标识',
+  );
   const readB = snapshot.files[1];
   assert.ok(readB !== undefined);
   assert.equal(readB.directoryKey, 'docs/报告');
@@ -244,19 +292,24 @@ test('replace 写入七类投影并按项目读取规范形状', async (t) => {
   assert.equal(readB.sourceTitle, null);
 
   assert.deepEqual(
-    snapshot.tags.map((tag) => [tag.tagId, tag.name, tag.nameKey]),
+    snapshot.tags.map((tag) => [tag.name, tag.nameKey]),
     [
-      [TAG_REPORT, '报告', '报告'],
-      [TAG_IMPORTANT, '重要', '重要'],
+      ['报告', '报告'],
+      ['旧标签', '旧标签'],
+      ['重要', '重要'],
     ],
   );
+  assert.equal(snapshot.tags.find((tag) => tag.name === '重要')?.tagId, TAG_IMPORTANT);
+  assert.equal(snapshot.tags.find((tag) => tag.name === '报告')?.tagId, TAG_REPORT);
+  assert.ok(!snapshot.tags.some((tag) => tag.tagId === TAG_RETIRED), '不在清单中的旧预设不单独投影');
+
+  const tagIdsByFile = collectTagIdsByFile(snapshot.fileTags);
   assert.deepEqual(
-    snapshot.fileTags.map((row) => [row.fileId, row.tagId]),
-    [
-      [FILE_A, TAG_IMPORTANT],
-      [FILE_B, TAG_REPORT],
-    ],
+    [...(tagIdsByFile.get(FILE_A) ?? [])].sort(),
+    [TAG_IMPORTANT, oldNameTag.tagId].sort(),
   );
+  assert.deepEqual(tagIdsByFile.get(FILE_B), [TAG_REPORT]);
+  assert.equal(tagIdsByFile.get(FILE_C), undefined);
   assert.deepEqual(snapshot.groups, [
     {
       groupId: GROUP_ID,
@@ -278,7 +331,7 @@ test('replace 推进索引代次并整体替换旧投影', async (t) => {
   await index.replace({
     manifest,
     files: [
-      fileInput(PROJECT_ID, FILE_A, 'a.txt', { tagIds: [TAG_IMPORTANT] }),
+      fileInput(PROJECT_ID, FILE_A, 'a.txt', { tags: ['重要'] }),
       fileInput(PROJECT_ID, FILE_B, 'b.txt'),
     ],
     missingIds: [],
@@ -288,18 +341,18 @@ test('replace 推进索引代次并整体替换旧投影', async (t) => {
     revision: 2,
     updatedAt: '2025-02-01T00:00:00.000Z',
     tags: [
-      { id: TAG_IMPORTANT, name: '重要', retired: true },
-      { id: TAG_REPORT, name: '报告', retired: false },
+      { id: TAG_REPORT, name: '报告' },
     ],
     groups: [],
   });
   const result = await index.replace({
     manifest: nextManifest,
-    files: [fileInput(PROJECT_ID, FILE_B, 'c/d.txt', { tagIds: [TAG_REPORT], revision: 2 })],
+    files: [fileInput(PROJECT_ID, FILE_B, 'c/d.txt', { tags: ['报告'], revision: 2 })],
     missingIds: [FILE_B],
   });
   assert.equal(result.indexGeneration, 2);
   assert.equal(result.manifestRevision, 2);
+  assert.equal(result.tagCount, 1, '从清单删除的预设不再投影');
 
   const snapshot = await index.readProject(PROJECT_ID);
   assert.ok(snapshot !== null);
@@ -312,13 +365,15 @@ test('replace 推进索引代次并整体替换旧投影', async (t) => {
   assert.deepEqual(snapshot.fileTags, [{ fileId: FILE_B, tagId: TAG_REPORT }]);
   assert.deepEqual(snapshot.spaces.map((space) => space.path), ['', 'c']);
 
-  // 空文件集合也保留根目录与项目行。
+  // 空文件集合也保留根目录、项目行与预设标签。
   const empty = await index.replace({ manifest: nextManifest, files: [], missingIds: [] });
   assert.equal(empty.indexGeneration, 3);
+  assert.equal(empty.tagCount, 1);
   const emptySnapshot = await index.readProject(PROJECT_ID);
   assert.ok(emptySnapshot !== null);
   assert.deepEqual(emptySnapshot.files, []);
   assert.deepEqual(emptySnapshot.fileTags, []);
+  assert.deepEqual(emptySnapshot.tags.map((tag) => tag.tagId), [TAG_REPORT]);
   assert.deepEqual(emptySnapshot.spaces.map((space) => space.path), ['']);
 });
 
@@ -327,15 +382,15 @@ test('按项目隔离：替换一个项目不影响另一个项目的投影', as
   const index = new ProjectIndex(database.prisma);
   await index.replace({
     manifest: manifestInput(PROJECT_ID),
-    files: [fileInput(PROJECT_ID, FILE_A, 'shared.txt', { tagIds: [TAG_IMPORTANT] })],
+    files: [fileInput(PROJECT_ID, FILE_A, 'shared.txt', { tags: ['重要'] })],
     missingIds: [],
   });
   await index.replace({
     manifest: manifestInput(OTHER_PROJECT_ID, {
-      tags: [{ id: TAG_IMPORTANT, name: '重要', retired: false }],
+      tags: [{ id: TAG_IMPORTANT, name: '重要' }],
       groups: [],
     }),
-    files: [fileInput(OTHER_PROJECT_ID, FILE_B, 'shared.txt', { tagIds: [TAG_IMPORTANT] })],
+    files: [fileInput(OTHER_PROJECT_ID, FILE_B, 'shared.txt', { tags: ['重要'] })],
     missingIds: [],
   });
 
@@ -360,23 +415,162 @@ test('按项目隔离：替换一个项目不影响另一个项目的投影', as
   assert.equal(await database.prisma.fileIndex.count({ where: { projectId: PROJECT_ID } }), 0);
 });
 
+test('按名称比较键合并预设与文件标签，非预设生成稳定内部标识', async (t) => {
+  const database = await createTestDatabase(t);
+  const index = new ProjectIndex(database.prisma);
+  const manifest = manifestInput(PROJECT_ID, {
+    tags: [
+      { id: TAG_IMPORTANT, name: 'Report' },
+    ],
+    groups: [],
+  });
+  const fileA = fileInput(PROJECT_ID, FILE_A, 'a.txt', {
+    tags: ['report', 'Style', '旧标签'],
+  });
+  const fileB = fileInput(PROJECT_ID, FILE_B, 'b.txt', {
+    tags: ['REPORT', 'style'],
+  });
+  await index.replace({ manifest, files: [fileA, fileB], missingIds: [] });
+
+  const snapshot = await index.readProject(PROJECT_ID);
+  assert.ok(snapshot !== null);
+  assert.deepEqual(
+    snapshot.tags.map((tag) => [tag.name, tag.nameKey]),
+    [
+      ['Report', 'report'],
+      ['Style', 'style'],
+      ['旧标签', '旧标签'],
+    ],
+    '大小写等写法差异按名称比较键合并，非预设显示名取码元最小的写法',
+  );
+  assert.equal(snapshot.tags.length, 3, '未登记为预设的名称按非预设标签建行');
+  const reportTag = requireTagByName(snapshot, 'Report');
+  assert.equal(reportTag.tagId, TAG_IMPORTANT, '命中预设复用预设标识与显示名');
+  const styleTag = requireTagByName(snapshot, 'Style');
+  assertUuid(styleTag.tagId);
+  assert.notEqual(styleTag.tagId, TAG_IMPORTANT);
+  assert.notEqual(styleTag.tagId, TAG_REPORT);
+  assert.notEqual(styleTag.tagId, TAG_RETIRED);
+  const oldNameTag = requireTagByName(snapshot, '旧标签');
+  assertUuid(oldNameTag.tagId);
+  assert.notEqual(oldNameTag.tagId, TAG_RETIRED);
+  assert.notEqual(oldNameTag.tagId, styleTag.tagId);
+
+  const tagIdsByFile = collectTagIdsByFile(snapshot.fileTags);
+  assert.deepEqual(
+    [...(tagIdsByFile.get(FILE_A) ?? [])].sort(),
+    [TAG_IMPORTANT, styleTag.tagId, oldNameTag.tagId].sort(),
+  );
+  assert.deepEqual(
+    [...(tagIdsByFile.get(FILE_B) ?? [])].sort(),
+    [TAG_IMPORTANT, styleTag.tagId].sort(),
+  );
+  assert.deepEqual(
+    snapshot.files.map((file) => [file.fileId, [...file.tagIds].sort()]),
+    [
+      [FILE_A, [TAG_IMPORTANT, styleTag.tagId, oldNameTag.tagId].sort()],
+      [FILE_B, [TAG_IMPORTANT, styleTag.tagId].sort()],
+    ],
+  );
+
+  // 再次整体替换后，同一非预设标签仍得到相同的内部标识与显示名。
+  const second = await index.replace({ manifest, files: [fileA, fileB], missingIds: [] });
+  assert.equal(second.indexGeneration, 2);
+  const again = await index.readProject(PROJECT_ID);
+  assert.ok(again !== null);
+  assert.deepEqual(again.tags, snapshot.tags);
+  assert.deepEqual(again.fileTags, snapshot.fileTags);
+});
+
+test('物理删除预设前后，文件同名标签始终按名称投影并可检索', async (t) => {
+  const database = await createTestDatabase(t);
+  const index = new ProjectIndex(database.prisma);
+  const file = fileInput(PROJECT_ID, FILE_A, 'a.txt', { tags: ['旧标签'] });
+
+  // 预设存在时，文件同名标签按名称比较键并入该预设标识。
+  await index.replace({
+    manifest: manifestInput(PROJECT_ID, {
+      tags: [{ id: TAG_REPORT, name: '旧标签' }],
+      groups: [],
+    }),
+    files: [file],
+    missingIds: [],
+  });
+  let searchSnapshot = await index.readSearchSnapshot(PROJECT_ID);
+  assert.ok(searchSnapshot !== null);
+  assert.deepEqual(
+    searchSnapshot.tags.map((tag) => [tag.id, tag.name]),
+    [[TAG_REPORT, '旧标签']],
+  );
+  assert.deepEqual(searchSnapshot.files[0]?.tagIds, [TAG_REPORT]);
+  const byPresetName = searchFiles(searchSnapshot, {
+    projectId: PROJECT_ID,
+    query: { kind: 'tag', value: '旧标签' },
+  });
+  assert.deepEqual(byPresetName.items.map((item) => item.fileId), [FILE_A]);
+
+  // 从清单物理删除预设后，文件标签不变，按非预设内部标识投影且仍可检索。
+  await index.replace({
+    manifest: manifestInput(PROJECT_ID, {
+      revision: 2,
+      tags: [],
+      groups: [],
+    }),
+    files: [file],
+    missingIds: [],
+  });
+  searchSnapshot = await index.readSearchSnapshot(PROJECT_ID);
+  assert.ok(searchSnapshot !== null);
+  const internalOld = searchSnapshot.tags.find((tag) => tag.name === '旧标签');
+  assert.ok(internalOld !== undefined);
+  assert.notEqual(internalOld.id, TAG_REPORT);
+  assert.notEqual(internalOld.id, TAG_RETIRED);
+  assert.deepEqual(searchSnapshot.files[0]?.tagIds, [internalOld.id]);
+  const byInternalName = searchFiles(searchSnapshot, {
+    projectId: PROJECT_ID,
+    query: { kind: 'tag', value: '旧标签' },
+  });
+  assert.deepEqual(byInternalName.items.map((item) => item.fileId), [FILE_A]);
+
+  // 同名新建预设后可再次复用预设标识，检索结果不变。
+  await index.replace({
+    manifest: manifestInput(PROJECT_ID, {
+      revision: 3,
+      tags: [{ id: TAG_IMPORTANT, name: '旧标签' }],
+      groups: [],
+    }),
+    files: [file],
+    missingIds: [],
+  });
+  searchSnapshot = await index.readSearchSnapshot(PROJECT_ID);
+  assert.ok(searchSnapshot !== null);
+  assert.deepEqual(
+    searchSnapshot.tags.map((tag) => [tag.id, tag.name]),
+    [[TAG_IMPORTANT, '旧标签']],
+  );
+  assert.deepEqual(searchSnapshot.files[0]?.tagIds, [TAG_IMPORTANT]);
+  const byNewPresetName = searchFiles(searchSnapshot, {
+    projectId: PROJECT_ID,
+    query: { kind: 'tag', value: '旧标签' },
+  });
+  assert.deepEqual(byNewPresetName.items.map((item) => item.fileId), [FILE_A]);
+});
+
 test('拒绝不一致快照且失败时旧投影保持不变', async (t) => {
   const database = await createTestDatabase(t);
   const index = new ProjectIndex(database.prisma);
   const manifest = manifestInput(PROJECT_ID);
   await index.replace({
     manifest,
-    files: [fileInput(PROJECT_ID, FILE_A, 'a.txt', { tagIds: [TAG_IMPORTANT] })],
+    files: [fileInput(PROJECT_ID, FILE_A, 'a.txt', { tags: ['重要'] })],
     missingIds: [],
   });
 
-  const unknownTag = fileInput(PROJECT_ID, FILE_B, 'b.txt', {
-    tagIds: ['dddddddd-0000-4000-8000-000000000001'],
-  });
-  const unknownRef = await captureIndexError(
-    index.replace({ manifest: manifestInput(PROJECT_ID, { revision: 2 }), files: [unknownTag], missingIds: [] }),
+  const invalidTag = fileInput(PROJECT_ID, FILE_B, 'b.txt', { tags: ['   '] });
+  const invalidTagError = await captureIndexError(
+    index.replace({ manifest: manifestInput(PROJECT_ID, { revision: 2 }), files: [invalidTag], missingIds: [] }),
   );
-  assert.equal(unknownRef.code, 'INVALID_SNAPSHOT');
+  assert.equal(invalidTagError.code, 'INVALID_SNAPSHOT');
 
   const wrongProject = fileInput(OTHER_PROJECT_ID, FILE_B, 'b.txt');
   const wrongProjectError = await captureIndexError(
@@ -442,7 +636,7 @@ test('事务失败时回滚：旧投影与索引代次不变', async (t) => {
   const database = await createTestDatabase(t);
   const index = new ProjectIndex(database.prisma);
   const manifest = manifestInput(PROJECT_ID);
-  const fileA = fileInput(PROJECT_ID, FILE_A, 'a.txt', { tagIds: [TAG_IMPORTANT] });
+  const fileA = fileInput(PROJECT_ID, FILE_A, 'a.txt', { tags: ['重要'] });
   await index.replace({ manifest, files: [fileA], missingIds: [] });
 
   // 注入一个在写入末尾（项目行更新）才失败的客户端，验证前面的删除与插入全部随事务回滚。
@@ -475,7 +669,7 @@ test('事务失败时回滚：旧投影与索引代次不变', async (t) => {
     },
   }) as PrismaClient;
   const failingIndex = new ProjectIndex(failingPrisma);
-  const updated = fileInput(PROJECT_ID, FILE_A, 'a.txt', { tagIds: [TAG_IMPORTANT], revision: 2 });
+  const updated = fileInput(PROJECT_ID, FILE_A, 'a.txt', { tags: ['重要'], revision: 2 });
   const failure = await captureIndexError(
     failingIndex.replace({
       manifest: manifestInput(PROJECT_ID, { revision: 2 }),
@@ -520,23 +714,33 @@ test('与 ProjectFiles 快照衔接：JSON 提交后可重建投影', async (t) 
   const project = await ProjectFiles.initialize(root, {
     name: '示例项目',
     projectId: PROJECT_ID,
-    tags: [{ id: TAG_IMPORTANT, name: '重要', retired: false }],
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
   });
   t.after(async () => {
     await project.close();
   });
   await fs.mkdir(path.join(root, 'files', 'docs'), { recursive: true });
   await fs.writeFile(path.join(root, 'files', 'docs', 'a.txt'), 'hello');
-  const adopted = await project.adoptFile('docs/a.txt', { confirm: true, tagIds: [TAG_IMPORTANT] });
+  const adopted = await project.adoptFile('docs/a.txt', {
+    confirm: true,
+    tags: ['重要', '未预设'],
+  });
   const snapshot = await project.read();
 
   const result = await index.replace(snapshot);
   assert.equal(result.fileCount, 1);
+  assert.equal(result.tagCount, 2, '预设「重要」与文件自带的「未预设」合并为两条标签');
   const read = await index.readProject(PROJECT_ID);
   assert.ok(read !== null);
   assert.equal(read.files[0]?.fileId, adopted.fileId);
   assert.equal(read.files[0]?.relativePath, 'docs/a.txt');
-  assert.deepEqual(read.files[0]?.tagIds, [TAG_IMPORTANT]);
+  const internalTag = requireTagByName(read, '未预设');
+  assertUuid(internalTag.tagId);
+  assert.notEqual(internalTag.tagId, TAG_IMPORTANT);
+  assert.deepEqual(
+    [...(read.files[0]?.tagIds ?? [])].sort(),
+    [TAG_IMPORTANT, internalTag.tagId].sort(),
+  );
   assert.equal(read.files[0]?.sizeBytes, '5');
   assert.equal(read.files[0]?.present, true);
   assert.deepEqual(read.spaces.map((space) => space.path), ['', 'docs']);
@@ -547,8 +751,8 @@ test('readSearchSnapshot 与检索服务输入对齐，可直接执行查询与�
   const index = new ProjectIndex(database.prisma);
   const manifest = manifestInput(PROJECT_ID, {
     tags: [
-      { id: TAG_IMPORTANT, name: '重要', retired: false },
-      { id: TAG_REPORT, name: '报告', retired: false },
+      { id: TAG_IMPORTANT, name: '重要' },
+      { id: TAG_REPORT, name: '报告' },
     ],
     groups: [],
   });
@@ -556,7 +760,7 @@ test('readSearchSnapshot 与检索服务输入对齐，可直接执行查询与�
     manifest,
     files: [
       fileInput(PROJECT_ID, FILE_A, '报告/年度.pdf', {
-        tagIds: [TAG_IMPORTANT],
+        tags: ['重要', '项目专属'],
         updatedAt: '2025-01-05T00:00:00.000Z',
         source: {
           captureId: 'cap-1',
@@ -566,7 +770,7 @@ test('readSearchSnapshot 与检索服务输入对齐，可直接执行查询与�
         },
       }),
       fileInput(PROJECT_ID, FILE_B, 'docs/报告.txt', {
-        tagIds: [TAG_REPORT],
+        tags: ['报告'],
         updatedAt: '2025-01-04T00:00:00.000Z',
       }),
       fileInput(PROJECT_ID, FILE_C, 'old.txt', {
@@ -580,12 +784,16 @@ test('readSearchSnapshot 与检索服务输入对齐，可直接执行查询与�
   assert.equal(snapshot.projectId, PROJECT_ID);
   assert.equal(snapshot.indexGeneration, 1);
   assert.deepEqual(
-    snapshot.tags.map((tag) => [tag.id, tag.name, tag.retired]),
-    [
-      [TAG_REPORT, '报告', false],
-      [TAG_IMPORTANT, '重要', false],
-    ],
+    [...snapshot.tags.map((tag) => tag.name)].sort(),
+    ['报告', '重要', '项目专属'].sort(),
   );
+  const ownTag = snapshot.tags.find((tag) => tag.name === '项目专属');
+  assert.ok(ownTag !== undefined);
+  assertUuid(ownTag.id);
+  assert.notEqual(ownTag.id, TAG_IMPORTANT);
+  assert.notEqual(ownTag.id, TAG_REPORT);
+  assert.equal(snapshot.tags.find((tag) => tag.name === '重要')?.id, TAG_IMPORTANT);
+  assert.equal(snapshot.tags.find((tag) => tag.name === '报告')?.id, TAG_REPORT);
   assert.ok(snapshot.files.every((file) => file.projectId === PROJECT_ID));
   assert.deepEqual(
     snapshot.files.map((file) => [file.fileId, file.present, file.sourceTitle]),
@@ -603,6 +811,22 @@ test('readSearchSnapshot 与检索服务输入对齐，可直接执行查询与�
     },
   });
   assert.deepEqual(page.items.map((item) => item.fileId), [FILE_A]);
+  const ownTagPage = searchFiles(snapshot, {
+    projectId: PROJECT_ID,
+    query: {
+      kind: 'tag',
+      value: '项目专属',
+    },
+  });
+  assert.deepEqual(ownTagPage.items.map((item) => item.fileId), [FILE_A]);
+  const reportPage = searchFiles(snapshot, {
+    projectId: PROJECT_ID,
+    query: {
+      kind: 'tag',
+      value: '报告',
+    },
+  });
+  assert.deepEqual(reportPage.items.map((item) => item.fileId), [FILE_B]);
   const all = searchFiles(snapshot, { projectId: PROJECT_ID, query: null, limit: 10 });
   const uniqueIds = new Set(all.items.map((item) => item.fileId));
   assert.equal(uniqueIds.size, 3);
@@ -614,7 +838,7 @@ test('readSearchSnapshot 与检索服务输入对齐，可直接执行查询与�
 });
 
 /**
- * 构造一致性核对用的基线快照：含两个文件、标签、文件观察值与来源标题、快捷组及有序成员，
+ * 构造一致性核对用的基线快照：含两个文件、在用预设、非预设文件标签、快捷组及有序成员，
  * 覆盖检索与展示依赖的全部投影字段。
  */
 function consistencySnapshot(): ProjectSnapshot {
@@ -626,7 +850,7 @@ function consistencySnapshot(): ProjectSnapshot {
   const fileA = fileInput(PROJECT_ID, FILE_A, 'note.txt', {
     revision: 2,
     updatedAt: '2025-01-05T00:00:00.000Z',
-    tagIds: [TAG_IMPORTANT, TAG_REPORT, TAG_RETIRED],
+    tags: ['重要', '报告', '旧标签'],
     observation: { sizeBytes: '1024', modifiedAt: TIME, sha256: SHA256_SAMPLE },
     source: {
       captureId: 'cap-0001',
@@ -638,7 +862,7 @@ function consistencySnapshot(): ProjectSnapshot {
   const fileB = fileInput(PROJECT_ID, FILE_B, 'docs/报告/年度.pdf', {
     revision: 1,
     updatedAt: '2025-01-04T00:00:00.000Z',
-    tagIds: [TAG_REPORT],
+    tags: ['报告'],
   });
   return { manifest, files: [fileA, fileB], missingIds: [FILE_B] };
 }
@@ -656,10 +880,13 @@ test('inspect 在投影一致时返回检索快照与代次，无投影时返回
   assert.equal(inspection.indexGeneration, 1);
   const direct = await index.readSearchSnapshot(PROJECT_ID);
   assert.deepEqual(inspection.searchSnapshot, direct);
+  const internalOld = inspection.searchSnapshot.tags.find((tag) => tag.name === '旧标签');
+  assert.ok(internalOld !== undefined);
+  assert.notEqual(internalOld.id, TAG_RETIRED);
   assert.deepEqual(
-    inspection.searchSnapshot.files.map((file) => [file.fileId, file.present, file.tagIds]),
+    inspection.searchSnapshot.files.map((file) => [file.fileId, file.present, [...file.tagIds].sort()]),
     [
-      [FILE_A, true, [TAG_IMPORTANT, TAG_REPORT]],
+      [FILE_A, true, [TAG_IMPORTANT, TAG_REPORT, internalOld.id].sort()],
       [FILE_B, false, [TAG_REPORT]],
     ],
   );
@@ -720,7 +947,7 @@ test('inspect 识别同修订下的标签改名、成员次序变化与快照自
   assert.equal(inspected?.consistent, false, '组序变化应判定为不一致');
   await index.replace(twoGroups);
 
-  // 4) 仅 JSON 快照内容变化（同索引不变）：修订未变但标签改名，旧索引必须判为不一致。
+  // 4) 仅 JSON 快照内容变化（同索引不变）：修订未变但预设改名，旧索引必须判为不一致。
   const renamedManifest = parseProjectManifest({
     ...twoGroups.manifest,
     tags: twoGroups.manifest.tags.map((tag) =>
@@ -729,8 +956,9 @@ test('inspect 识别同修订下的标签改名、成员次序变化与快照自
   });
   const renamedSnapshot: ProjectSnapshot = { ...twoGroups, manifest: renamedManifest };
   inspected = await index.inspect(renamedSnapshot);
-  assert.equal(inspected?.consistent, false, '同修订的 JSON 改名应被识别');
+  assert.equal(inspected?.consistent, false, '同修订的 JSON 预设改名应被识别');
   await index.replace(twoGroups);
+  assert.equal((await index.inspect(twoGroups))?.consistent, true);
 });
 
 test('inspect 识别检索字段变化、缺失关联与孤立关联', async (t) => {
@@ -763,14 +991,14 @@ test('inspect 识别检索字段变化、缺失关联与孤立关联', async (t)
   assert.equal((await index.inspect(snapshot))?.consistent, false);
   await index.replace(snapshot);
 
-  // 4) 有效赋标被遗漏：删除一条文件赋标行（修订不变）。
+  // 4) 文件赋标被遗漏：删除一条文件赋标行（修订不变）。
   await database.prisma.fileTag.deleteMany({
     where: { projectId: PROJECT_ID, fileId: FILE_A, tagId: TAG_REPORT },
   });
-  assert.equal((await index.inspect(snapshot))?.consistent, false, '缺少有效赋标应判定为不一致');
+  assert.equal((await index.inspect(snapshot))?.consistent, false, '缺少文件赋标应判定为不一致');
   await index.replace(snapshot);
 
-  // 5) 孤立关联：多出一条不存在的文件赋标（指向已停用标签），必须判为不一致。
+  // 5) 孤立关联：多出一条指向不存在标签的文件赋标，必须判为不一致。
   const orphanTagPair = await database.prisma.fileTag.create({
     data: {
       id: 'eeeeeeee-0000-4000-8000-000000000001',
@@ -796,7 +1024,7 @@ test('inspect 识别检索字段变化、缺失关联与孤立关联', async (t)
   assert.equal((await index.inspect(snapshot))?.consistent, false, '孤立组成员应判定为不一致');
   await index.replace(snapshot);
 
-  // 7) 多出一个不在清单中的空间行（孤立行）。
+  // 7) 多出一个不在计划中的空间行（孤立行）。
   await database.prisma.space.create({
     data: {
       id: 'eeeeeeee-0000-4000-8000-000000000003',
@@ -810,4 +1038,30 @@ test('inspect 识别检索字段变化、缺失关联与孤立关联', async (t)
   assert.equal((await index.inspect(snapshot))?.consistent, false, '多余空间行应判定为不一致');
   await index.replace(snapshot);
   assert.equal((await index.inspect(snapshot))?.consistent, true, '重建后恢复一致');
+
+  // 8) 同修订下文件标签变化：计划会新增非预设标签或改关联，旧索引必须判为不一致。
+  const changedTagSnapshot: ProjectSnapshot = {
+    ...snapshot,
+    files: snapshot.files.map((file) =>
+      file.fileId === FILE_B ? { ...file, tags: ['报告', '新增标签'] } : file,
+    ),
+  };
+  assert.equal(
+    (await index.inspect(changedTagSnapshot))?.consistent,
+    false,
+    '同修订的文件标签变化应判定为不一致',
+  );
+  // 9) 同修订下移除非预设文件标签：旧标签行与关联都需重建。
+  const removedTagSnapshot: ProjectSnapshot = {
+    ...snapshot,
+    files: snapshot.files.map((file) =>
+      file.fileId === FILE_A ? { ...file, tags: ['重要', '报告'] } : file,
+    ),
+  };
+  assert.equal(
+    (await index.inspect(removedTagSnapshot))?.consistent,
+    false,
+    '同修订移除文件标签应判定为不一致',
+  );
+  assert.equal((await index.inspect(snapshot))?.consistent, true);
 });

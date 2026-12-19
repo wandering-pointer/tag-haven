@@ -12,11 +12,10 @@ import { fileURLToPath } from 'node:url';
 import { PrismaClient } from '@prisma/client';
 import type { LightMyRequestResponse } from 'fastify';
 
-import { createApp } from '../src/app.js';
+import { createApp, type RegisterProjectRoutes } from '../src/app.js';
 import { registerProjectRoutes } from '../src/routes/project.js';
-
-/** 测试用项目访问密钥（占位，不是真实密钥）。 */
-const TEST_TOKEN = 'test-project-token-123456';
+import { MAX_IMAGE_PREVIEW_MAX_BYTES, MAX_PREVIEW_MAX_BYTES } from '../src/services/preview.js';
+import { ProjectService } from '../src/services/project.js';
 
 /** 测试用固定 UUID：项目。 */
 const PROJECT_ID = '11111111-2222-4333-8444-555555555555';
@@ -30,8 +29,6 @@ const TAG_REPORT = 'aaaaaaaa-0000-4000-8000-000000000002';
 /** 测试用固定 UUID：快捷组。 */
 const GROUP_ID = 'bbbbbbbb-0000-4000-8000-000000000001';
 
-/** 项目访问密钥对应的请求头。 */
-const AUTH_HEADERS = { authorization: `Bearer ${TEST_TOKEN}` };
 
 /** 仓库根目录，用于定位 schema 与迁移。 */
 const REPOSITORY_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
@@ -50,11 +47,12 @@ interface TestContext {
   projectRoot: string;
   /** 临时 Prisma Client。 */
   prisma: PrismaClient;
-  /** 发起带密钥的本机请求。 */
+  /** 发起本机请求。 */
   request: (
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     url: string,
     payload?: unknown,
+    root?: string,
   ) => Promise<LightMyRequestResponse>;
   /**
    * 关闭当前应用、执行可选的离线编辑，再重新打开同一项目根与数据库。
@@ -81,6 +79,7 @@ async function removeDirectoryWithRetry(target: string): Promise<void> {
 /** 创建隔离测试环境：临时项目根、临时 SQLite 库与应用实例。 */
 async function createTestContext(
   t: { after: (fn: () => Promise<void> | void) => void },
+  options: { openFile?: (absolutePath: string) => Promise<void> } = {},
 ): Promise<TestContext> {
   const tempBase = path.join(WORKSPACE_ROOT, '.temp');
   await fs.mkdir(tempBase, { recursive: true });
@@ -101,11 +100,16 @@ async function createTestContext(
     `临时库迁移失败：${migrationResult.stdout}\n${migrationResult.stderr}`,
   );
   const prisma = new PrismaClient({ datasourceUrl: databaseUrl });
+  /** 注入系统打开替身，避免测试真正调起外部程序。 */
+  const registerRoutes: RegisterProjectRoutes =
+    options.openFile === undefined
+      ? registerProjectRoutes
+      : (instance, deps) =>
+          registerProjectRoutes(instance, { ...deps, openFile: options.openFile });
   const { app } = await createApp({
     prisma,
     projectRoot,
-    projectToken: TEST_TOKEN,
-    registerProjectRoutes,
+    registerProjectRoutes: registerRoutes,
     logger: false,
   });
 
@@ -119,14 +123,15 @@ async function createTestContext(
     closed = true;
     await currentApp.close();
   };
-  /** 按当前应用发起带密钥的本机请求。 */
-  const request: TestContext['request'] = (method, url, payload) =>
+  /** 按当前应用发起本机请求。 */
+  const request: TestContext['request'] = (method, url, payload, root) =>
     currentApp.inject({
       method,
       url: `/api/project${url}`,
       headers: {
         host: '127.0.0.1:3000',
-        ...AUTH_HEADERS,
+        'x-taghaven-client': '1',
+        ...(root === undefined ? {} : { 'x-taghaven-root': encodeURIComponent(root) }),
         ...(payload === undefined ? {} : { 'content-type': 'application/json' }),
       },
       remoteAddress: '127.0.0.1',
@@ -142,8 +147,7 @@ async function createTestContext(
     const created = await createApp({
       prisma,
       projectRoot,
-      projectToken: TEST_TOKEN,
-      registerProjectRoutes,
+      registerProjectRoutes: registerRoutes,
       logger: false,
     });
     currentApp = created.app;
@@ -179,15 +183,15 @@ async function writeOriginal(
 function initialLexicon(): {
   name: string;
   projectId: string;
-  tags: Array<{ id: string; name: string; retired: boolean }>;
+  tags: Array<{ id: string; name: string }>;
   groups: Array<{ id: string; name: string; tagIds: string[] }>;
 } {
   return {
     name: '测试项目',
     projectId: PROJECT_ID,
     tags: [
-      { id: TAG_IMPORTANT, name: '重要', retired: false },
-      { id: TAG_REPORT, name: '报告', retired: false },
+      { id: TAG_IMPORTANT, name: '重要' },
+      { id: TAG_REPORT, name: '报告' },
     ],
     groups: [{ id: GROUP_ID, name: '常用', tagIds: [TAG_REPORT, TAG_IMPORTANT] }],
   };
@@ -216,14 +220,14 @@ interface StateBody {
   manifest?: {
     revision: number;
     name: string;
-    tags: Array<{ id: string; name: string; retired: boolean }>;
+    tags: Array<{ id: string; name: string; color?: unknown }>;
     groups: Array<{ id: string; name: string; tagIds: string[] }>;
   };
   files?: Array<{
     fileId: string;
     relativePath: string;
     revision: number;
-    tagIds: string[];
+    tags: string[];
     present: boolean;
     updatedAt: string;
   }>;
@@ -236,18 +240,30 @@ interface FileBody {
   fileId: string;
   relativePath: string;
   revision: number;
-  tagIds: string[];
+  tags: string[];
   present: boolean;
   updatedAt: string;
 }
 
 /** 文件赋标响应形状。 */
 interface FileMutationBody {
-  manifest: { revision: number; tags: Array<{ id: string; name: string; retired: boolean }> };
+  manifest: {
+    revision: number;
+    tags: Array<{ id: string; name: string; color?: unknown }>;
+  };
   manifestChanged: boolean;
   file: FileBody;
   changed: boolean;
-  tags?: Array<{ id: string; name: string }>;
+  indexReady: boolean;
+  indexGeneration: number | null;
+}
+
+/** 文件永久删除响应形状。 */
+interface FileDeleteBody {
+  manifest: { revision: number };
+  manifestChanged: boolean;
+  fileId: string;
+  deleted: boolean;
   indexReady: boolean;
   indexGeneration: number | null;
 }
@@ -257,7 +273,7 @@ async function initializeAndAdoptFile(
   context: TestContext,
   relativePath: string,
   content: string,
-  tagIds?: string[],
+  tags?: string[],
 ): Promise<{ fileId: string; manifestRevision: number; fileRevision: number; text: string }> {
   const init = await context.request('POST', '/initialize', initialLexicon());
   const state = expectJson<StateBody>(init);
@@ -266,8 +282,8 @@ async function initializeAndAdoptFile(
   const candidates = expectJson<{ newPaths: string[] }>(await context.request('GET', '/candidates'));
   assert.deepEqual(candidates.newPaths, [relativePath]);
   const adoptBody: Record<string, unknown> = { relativePath, confirm: true };
-  if (tagIds !== undefined) {
-    adoptBody.tagIds = tagIds;
+  if (tags !== undefined) {
+    adoptBody.tags = tags;
   }
   const adopted = expectJson<{ state: StateBody; file: FileBody }>(
     await context.request('POST', '/adopt', adoptBody),
@@ -314,7 +330,7 @@ test('初始化、候选扫描、显式纳管与状态视图', async (t) => {
     await context.request('POST', '/adopt', { relativePath: 'docs/报告.md', confirm: true }),
   );
   assert.equal(adopt.file.relativePath, 'docs/报告.md');
-  assert.equal(adopt.file.tagIds.length, 0);
+  assert.equal(adopt.file.tags.length, 0);
   assert.equal(adopt.file.present, true);
   assert.equal(adopt.file.revision, 1);
   assert.match(adopt.file.fileId, /^[0-9a-f-]{36}$/);
@@ -347,21 +363,41 @@ test('初始化、候选扫描、显式纳管与状态视图', async (t) => {
   assert.equal(online.files?.[0]?.present, true);
 });
 
-test('标签与快捷组 CRUD：重名、修订冲突与停用', async (t) => {
+test('按请求切换真实项目目录，释放旧锁，交错写入只作用于目标目录', async (t) => {
+  const { projectRoot, request } = await createTestContext(t);
+  const other = path.join(path.dirname(projectRoot), '项目 B #1');
+  await fs.mkdir(other);
+  expectJson(await request('POST', '/initialize', { name: '甲' }));
+  expectJson(await request('POST', '/initialize', { name: '乙' }, other));
+  const lock = (root: string) => path.join(root, 'config', 'project.lock');
+  await assert.rejects(fs.stat(lock(projectRoot)), { code: 'ENOENT' });
+  assert.ok((await fs.stat(lock(other))).isFile());
+  const writes = await Promise.all([projectRoot, other].map((root, index) =>
+    request('POST', '/tags', { name: `预设${index}`, expectedRevision: 1 }, root),
+  ));
+  for (const result of writes) expectJson(result);
+  for (const [index, root] of [projectRoot, other].entries()) {
+    const state = expectJson<StateBody>(await request('GET', '/state', undefined, root));
+    assert.deepEqual(state.manifest?.tags.map((tag) => tag.name), [`预设${index}`]);
+    await assert.rejects(fs.stat(lock(index === 0 ? other : projectRoot)), { code: 'ENOENT' });
+  }
+});
+
+test('标签与快捷组 CRUD：重名、修订冲突与物理删除', async (t) => {
   const context = await createTestContext(t);
   const { manifestRevision } = await initializeAndAdoptFile(
     context,
     'note.txt',
     '内容',
-    [TAG_IMPORTANT, TAG_REPORT],
+    ['重要', '报告'],
   );
   assert.equal(manifestRevision, 1);
 
   // 新增标签
   const createdTag = expectJson<{
-    manifest: { revision: number; tags: Array<{ id: string; name: string; retired: boolean }> };
+    manifest: { revision: number; tags: Array<{ id: string; name: string }> };
     changed: boolean;
-    tag: { id: string; name: string; retired: boolean };
+    tag: { id: string; name: string };
     indexReady: boolean;
   }>(await context.request('POST', '/tags', { name: '  新标签  ', expectedRevision: 1 }));
   assert.equal(createdTag.changed, true);
@@ -466,32 +502,33 @@ test('标签与快捷组 CRUD：重名、修订冲突与停用', async (t) => {
   );
   revision = order.manifest.revision;
 
-  // 停用标签：保留词典项、移出所有快捷组、清单修订推进
-  const retired = expectJson<{
+  // 删除预设：从清单物理移除、移出所有快捷组、清单修订推进
+  const deletedTag = expectJson<{
     manifest: {
       revision: number;
-      tags: Array<{ id: string; name: string; retired: boolean }>;
+      tags: Array<{ id: string; name: string }>;
       groups: Array<{ id: string; tagIds: string[] }>;
     };
     changed: boolean;
-    tag: { retired: boolean };
+    tag: { id: string; name: string };
   }>(
-    await context.request('POST', `/tags/${TAG_REPORT}/retire`, {
+    await context.request('DELETE', `/tags/${TAG_REPORT}`, {
       expectedRevision: revision,
     }),
   );
-  assert.equal(retired.changed, true);
-  assert.equal(retired.tag.retired, true);
-  assert.equal(retired.manifest.revision, revision + 1);
-  revision = retired.manifest.revision;
-  assert.ok(retired.manifest.tags.some((tag) => tag.id === TAG_REPORT && tag.retired === true));
-  assert.ok(retired.manifest.groups.every((item) => !item.tagIds.includes(TAG_REPORT)));
+  assert.equal(deletedTag.changed, true);
+  assert.equal(deletedTag.tag.id, TAG_REPORT);
+  assert.equal(deletedTag.tag.name, '报告');
+  assert.equal(deletedTag.manifest.revision, revision + 1);
+  revision = deletedTag.manifest.revision;
+  assert.ok(deletedTag.manifest.tags.every((tag) => tag.id !== TAG_REPORT));
+  assert.ok(deletedTag.manifest.groups.every((item) => !item.tagIds.includes(TAG_REPORT)));
 
-  // 停用后文件的在读视图中隐藏旧引用，但文档修订不变
+  // 删除预设不改变文件标签和修订号。
   const state = expectJson<StateBody>(await context.request('GET', '/state'));
   const file = state.files?.[0];
   assert.ok(file !== undefined);
-  assert.deepEqual(file.tagIds, [TAG_IMPORTANT]);
+  assert.deepEqual(file.tags, ['重要', '报告']);
   assert.equal(file.revision, 1);
 
   // 删除新组
@@ -508,7 +545,7 @@ test('标签与快捷组 CRUD：重名、修订冲突与停用', async (t) => {
 
   // 不存在的标签与快捷组返回 404
   expectError(
-    await context.request('POST', `/tags/${'ffffffff-0000-4000-8000-000000000001'}/retire`, {
+    await context.request('DELETE', `/tags/${'ffffffff-0000-4000-8000-000000000001'}`, {
       expectedRevision: removed.manifest.revision,
     }),
     404,
@@ -521,7 +558,7 @@ test('标签与快捷组 CRUD：重名、修订冲突与停用', async (t) => {
   );
 });
 
-test('文件赋标：按 id、按名称、按快捷组、移除与修订冲突', async (t) => {
+test('文件赋标：直接追加、按名称、按快捷组、移除与修订冲突', async (t) => {
   const context = await createTestContext(t);
   const adopted = await initializeAndAdoptFile(context, 'docs/报告.md', '# 报告\n正文\n');
   const fileId = adopted.fileId;
@@ -531,13 +568,13 @@ test('文件赋标：按 id、按名称、按快捷组、移除与修订冲突',
   // 追加标签
   const appended = expectJson<FileMutationBody>(
     await context.request('POST', `/files/${fileId}/tags`, {
-      tagIds: [TAG_IMPORTANT, TAG_REPORT, TAG_IMPORTANT],
+      tags: ['重要', '报告', '重要'],
       expectedManifestRevision: manifestRevision,
       expectedFileRevision: fileRevision,
     }),
   );
   assert.equal(appended.changed, true);
-  assert.deepEqual(appended.file.tagIds, [TAG_IMPORTANT, TAG_REPORT]);
+  assert.deepEqual(appended.file.tags, ['重要', '报告']);
   assert.equal(appended.file.revision, fileRevision + 1);
   assert.equal(appended.manifestChanged, false);
   fileRevision = appended.file.revision;
@@ -545,7 +582,7 @@ test('文件赋标：按 id、按名称、按快捷组、移除与修订冲突',
   // 相同集合重复赋标：幂等，不推进文件修订
   const repeated = expectJson<FileMutationBody>(
     await context.request('POST', `/files/${fileId}/tags`, {
-      tagIds: [TAG_REPORT, TAG_IMPORTANT],
+      tags: ['报告', '重要'],
       expectedManifestRevision: manifestRevision,
       expectedFileRevision: fileRevision,
     }),
@@ -556,7 +593,7 @@ test('文件赋标：按 id、按名称、按快捷组、移除与修订冲突',
   // 过期文件修订返回 409
   expectError(
     await context.request('POST', `/files/${fileId}/tags`, {
-      tagIds: [TAG_REPORT],
+      tags: ['报告'],
       expectedManifestRevision: manifestRevision,
       expectedFileRevision: fileRevision - 1,
     }),
@@ -565,13 +602,13 @@ test('文件赋标：按 id、按名称、按快捷组、移除与修订冲突',
   // 过期清单修订返回 409
   expectError(
     await context.request('POST', `/files/${fileId}/tags`, {
-      tagIds: [TAG_REPORT],
+      tags: ['报告'],
       expectedManifestRevision: manifestRevision + 5,
       expectedFileRevision: fileRevision,
     }),
     409,
   );
-  // 按标签名赋标：同名复用，缺失新建；清单与文件各自推进修订
+  // 按标签名赋标只推进文件修订。
   const byNames = expectJson<FileMutationBody>(
     await context.request('POST', `/files/${fileId}/tag-names`, {
       names: [' 报告 ', '新标签', '新标签'],
@@ -579,30 +616,25 @@ test('文件赋标：按 id、按名称、按快捷组、移除与修订冲突',
       expectedFileRevision: fileRevision,
     }),
   );
-  assert.equal(byNames.manifestChanged, true);
+  assert.equal(byNames.manifestChanged, false);
   assert.equal(byNames.changed, true);
-  assert.equal(byNames.manifest.revision, manifestRevision + 1);
+  assert.equal(byNames.manifest.revision, manifestRevision);
   assert.equal(byNames.file.revision, fileRevision + 1);
-  assert.equal(byNames.tags?.length, 2);
-  assert.equal(byNames.tags?.[0]?.id, TAG_REPORT);
-  assert.match(byNames.tags?.[1]?.id ?? '', /^[0-9a-f-]{36}$/);
-  assert.deepEqual(
-    [...byNames.file.tagIds].sort(),
-    [TAG_IMPORTANT, TAG_REPORT, byNames.tags?.[1]?.id ?? ''].sort(),
-  );
+  assert.equal(byNames.manifest.tags.length, 2);
+  assert.deepEqual(byNames.file.tags, ['重要', '报告', '新标签']);
   manifestRevision = byNames.manifest.revision;
   fileRevision = byNames.file.revision;
 
   // 按快捷组赋标：展开组内标签
   const byGroup = expectJson<FileMutationBody>(
     await context.request('PUT', `/files/${fileId}/tags`, {
-      tagIds: [byNames.tags?.[1]?.id],
+      tags: ['新标签'],
       expectedManifestRevision: manifestRevision,
       expectedFileRevision: fileRevision,
     }),
   );
   assert.equal(byGroup.changed, true);
-  assert.equal(byGroup.file.tagIds.length, 1);
+  assert.equal(byGroup.file.tags.length, 1);
   fileRevision = byGroup.file.revision;
 
   const fromGroup = expectJson<FileMutationBody>(
@@ -613,21 +645,21 @@ test('文件赋标：按 id、按名称、按快捷组、移除与修订冲突',
     }),
   );
   assert.equal(fromGroup.changed, true);
-  assert.ok(fromGroup.file.tagIds.includes(TAG_IMPORTANT));
-  assert.ok(fromGroup.file.tagIds.includes(TAG_REPORT));
-  assert.ok(fromGroup.file.tagIds.includes(byNames.tags?.[1]?.id ?? ''));
+  assert.ok(fromGroup.file.tags.includes('重要'));
+  assert.ok(fromGroup.file.tags.includes('报告'));
+  assert.ok(fromGroup.file.tags.includes('新标签'));
   fileRevision = fromGroup.file.revision;
 
   // 移除标签
   const removed = expectJson<FileMutationBody>(
     await context.request('DELETE', `/files/${fileId}/tags`, {
-      tagIds: [TAG_IMPORTANT],
+      tags: ['重要'],
       expectedManifestRevision: manifestRevision,
       expectedFileRevision: fileRevision,
     }),
   );
   assert.equal(removed.changed, true);
-  assert.ok(!removed.file.tagIds.includes(TAG_IMPORTANT));
+  assert.ok(!removed.file.tags.includes('重要'));
   fileRevision = removed.file.revision;
 
   // 组赋标后组被改名、清空成员，文件上的标签不受影响
@@ -645,13 +677,13 @@ test('文件赋标：按 id、按名称、按快捷组、移除与修订冲突',
   const afterGroupChange = expectJson<StateBody>(await context.request('GET', '/state'));
   const unchangedFile = afterGroupChange.files?.[0];
   assert.ok(unchangedFile !== undefined);
-  assert.ok(unchangedFile.tagIds.includes(TAG_REPORT));
+  assert.ok(unchangedFile.tags.includes('报告'));
   assert.equal(unchangedFile.revision, fileRevision);
 
   // 未知文件返回 404
   expectError(
     await context.request('POST', `/files/${'ffffffff-0000-4000-8000-000000000001'}/tags`, {
-      tagIds: [TAG_REPORT],
+      tags: ['报告'],
       expectedManifestRevision: manifestRevision,
       expectedFileRevision: 1,
     }),
@@ -661,7 +693,7 @@ test('文件赋标：按 id、按名称、按快捷组、移除与修订冲突',
   // 请求体未知字段与类型错误返回 400
   expectError(
     await context.request('POST', `/files/${fileId}/tags`, {
-      tagIds: [TAG_REPORT],
+      tags: ['报告'],
       expectedManifestRevision: manifestRevision,
       expectedFileRevision: fileRevision,
       extra: true,
@@ -678,73 +710,35 @@ test('文件赋标：按 id、按名称、按快捷组、移除与修订冲突',
   );
 });
 
-test('停用标签后旧引用不展示、不检索，下次赋标保存时剔除', async (t) => {
+test('预设重命名、移除与项目重开不改变文件标签及其可检索性', async (t) => {
   const context = await createTestContext(t);
-  const adopted = await initializeAndAdoptFile(context, 'docs/报告.md', '# 报告\n', [
-    TAG_IMPORTANT,
-    TAG_REPORT,
-  ]);
-  const fileId = adopted.fileId;
-  assert.deepEqual(
-    expectJson<StateBody>(await context.request('GET', '/state')).files?.[0]?.tagIds,
-    [TAG_IMPORTANT, TAG_REPORT],
-  );
-
-  const retired = expectJson<{ manifest: { revision: number } }>(
-    await context.request('POST', `/tags/${TAG_REPORT}/retire`, { expectedRevision: 1 }),
-  );
-  const manifestRevision = retired.manifest.revision;
-  assert.equal(manifestRevision, 2);
-
-  // 读视图隐藏停用旧引用，存储文档未变
+  const { fileId } = await initializeAndAdoptFile(context, 'a.txt', 'A', ['重要', '报告', '自定义']);
+  const docPath = path.join(context.projectRoot, 'data', fileId + '.json');
+  const before = await fs.readFile(docPath, 'utf8');
+  const doc = JSON.parse(before);
+  assert.equal(doc.formatVersion, 2);
+  assert.deepEqual(doc.tags, ['重要', '报告', '自定义']);
+  assert.equal('tagIds' in doc, false);
+  expectJson(await context.request('PATCH', '/tags/' + TAG_IMPORTANT, {
+    name: '紧急', expectedRevision: 1,
+  }));
+  expectJson(await context.request('DELETE', '/tags/' + TAG_REPORT, { expectedRevision: 2 }));
+  await context.reopen();
+  expectJson(await context.request('POST', '/rebuild-index'));
   const state = expectJson<StateBody>(await context.request('GET', '/state'));
-  assert.deepEqual(state.files?.[0]?.tagIds, [TAG_IMPORTANT]);
-  assert.equal(state.files?.[0]?.revision, 1);
-  assert.equal(state.indexReady, true);
-
-  // 新赋标保存：顺带剔除停用引用并推进修订
-  const saved = expectJson<FileMutationBody>(
-    await context.request('POST', `/files/${fileId}/tags`, {
-      tagIds: [TAG_IMPORTANT],
-      expectedManifestRevision: manifestRevision,
-      expectedFileRevision: 1,
-    }),
-  );
-  assert.equal(saved.changed, true);
-  assert.deepEqual(saved.file.tagIds, [TAG_IMPORTANT]);
-  assert.equal(saved.file.revision, 2);
-
-  // 清理后的文件再次同一赋标：幂等
-  const again = expectJson<FileMutationBody>(
-    await context.request('POST', `/files/${fileId}/tags`, {
-      tagIds: [TAG_IMPORTANT],
-      expectedManifestRevision: manifestRevision,
-      expectedFileRevision: 2,
-    }),
-  );
-  assert.equal(again.changed, false);
-  assert.equal(again.file.revision, 2);
-
-  // 已停用标签不能再次用于新赋标
-  const retiredAssign = await context.request('POST', `/files/${fileId}/tags`, {
-    tagIds: [TAG_REPORT],
-    expectedManifestRevision: manifestRevision,
-    expectedFileRevision: 2,
-  });
-  expectError(retiredAssign, 409);
-
-  // 使用同名新建标签：生成新标识，不复用停用项
-  const byNames = expectJson<FileMutationBody>(
-    await context.request('POST', `/files/${fileId}/tag-names`, {
-      names: ['报告'],
-      expectedManifestRevision: manifestRevision,
-      expectedFileRevision: 2,
-    }),
-  );
-  assert.equal(byNames.manifestChanged, true);
-  assert.notEqual(byNames.tags?.[0]?.id, TAG_REPORT);
-  assert.ok(byNames.file.tagIds.includes(byNames.tags?.[0]?.id ?? ''));
-  assert.ok(!byNames.file.tagIds.includes(TAG_REPORT));
+  assert.deepEqual(state.files?.[0]?.tags, doc.tags);
+  assert.equal(await fs.readFile(docPath, 'utf8'), before);
+  for (const value of ['重要', '报告', '自定义', '紧急']) {
+    const page = expectJson<{ total: number }>(await context.request('POST', '/query', {
+      query: { kind: 'tag', value },
+    }));
+    assert.equal(page.total, value === '紧急' ? 0 : 1);
+  }
+  const saved = expectJson<FileMutationBody>(await context.request('POST', '/files/' + fileId + '/tags', {
+    tags: ['报告', '手写'], expectedManifestRevision: 3, expectedFileRevision: 1,
+  }));
+  assert.deepEqual(saved.file.tags, [...doc.tags, '手写']);
+  assert.equal(saved.manifest.revision, 3);
 });
 
 test('批量赋标按文件区分完成、冲突与未处理', async (t) => {
@@ -783,8 +777,8 @@ test('批量赋标按文件区分完成、冲突与未处理', async (t) => {
       ],
     }),
   );
-  assert.equal(batch.manifestChanged, true);
-  assert.equal(batch.manifest.revision, manifestRevision + 1);
+  assert.equal(batch.manifestChanged, false);
+  assert.equal(batch.manifest.revision, manifestRevision);
   assert.equal(batch.indexReady, true);
   manifestRevision = batch.manifest.revision;
   const [resultA, resultB, resultMissing] = batch.results;
@@ -792,7 +786,7 @@ test('批量赋标按文件区分完成、冲突与未处理', async (t) => {
   assert.equal(resultA?.status, 'completed');
   assert.equal(resultA?.changed, true);
   assert.equal(resultA?.file?.revision, 2);
-  assert.ok(resultA?.file?.tagIds.includes(batch.manifest.tags.find((tag) => tag.name === '批量标签')?.id ?? ''));
+  assert.deepEqual(resultA?.file?.tags, ['批量标签']);
   assert.equal(resultB?.fileId, fileBId);
   assert.equal(resultB?.status, 'conflict');
   assert.equal(resultB?.code, 'REVISION_CONFLICT');
@@ -805,38 +799,38 @@ test('批量赋标按文件区分完成、冲突与未处理', async (t) => {
   const storedB = state.files?.find((file) => file.fileId === fileBId);
   const storedA = state.files?.find((file) => file.fileId === fileAId);
   assert.equal(storedB?.revision, 1);
-  assert.deepEqual(storedB?.tagIds, []);
+  assert.deepEqual(storedB?.tags, []);
   assert.equal(storedA?.revision, 2);
 
   // 过期清单修订：整批拒绝
   expectError(
     await context.request('POST', '/assign', {
-      expectedManifestRevision: manifestRevision - 1,
-      target: { kind: 'tags', tagIds: [TAG_REPORT] },
+      expectedManifestRevision: manifestRevision + 1,
+      target: { kind: 'names', names: ['报告'] },
       files: [{ fileId: fileAId, expectedFileRevision: 2 }],
     }),
     409,
   );
 
-  // 按标签 id 批量：两个文件都成功
-  const byIds = expectJson<{
+  // 按名称批量追加：两个文件都成功。
+  const byNames = expectJson<{
     manifestChanged: boolean;
     results: Array<{ fileId: string; status: string; changed?: boolean; file?: FileBody }>;
   }>(
     await context.request('POST', '/assign', {
       expectedManifestRevision: manifestRevision,
-      target: { kind: 'tags', tagIds: [TAG_REPORT] },
+      target: { kind: 'names', names: ['报告'] },
       files: [
         { fileId: fileAId, expectedFileRevision: 2 },
         { fileId: fileBId, expectedFileRevision: 1 },
       ],
     }),
   );
-  assert.equal(byIds.manifestChanged, false);
-  assert.equal(byIds.results.every((result) => result.status === 'completed' && result.changed === true), true);
-  assert.ok(byIds.results[0]?.file?.tagIds.includes(TAG_REPORT));
-  assert.ok(byIds.results[1]?.file?.tagIds.includes(TAG_REPORT));
-  assert.deepEqual(byIds.results[0]?.file?.tagIds, [...(byIds.results[0]?.file?.tagIds ?? [])].sort());
+  assert.equal(byNames.manifestChanged, false);
+  assert.equal(byNames.results.every((result) => result.status === 'completed' && result.changed === true), true);
+  assert.ok(byNames.results[0]?.file?.tags.includes('报告'));
+  assert.ok(byNames.results[1]?.file?.tags.includes('报告'));
+  assert.deepEqual(byNames.results[0]?.file?.tags, ['批量标签', '报告']);
 
   // 按快捷组批量：展开组内标签
   const byGroup = expectJson<{
@@ -849,7 +843,28 @@ test('批量赋标按文件区分完成、冲突与未处理', async (t) => {
     }),
   );
   assert.equal(byGroup.results[0]?.status, 'completed');
-  assert.ok(byGroup.results[0]?.file?.tagIds.includes(TAG_IMPORTANT));
+  assert.ok(byGroup.results[0]?.file?.tags.includes('重要'));
+
+  // 对同一批文件做替换、按比较键移除及清空，每批只推进一次索引代次。
+  let current = expectJson<StateBody>(await context.request('GET', '/state'));
+  for (const [mode, names, expected] of [
+    ['replace', ['ABC', '保留'], ['ABC', '保留']],
+    ['remove', ['ａｂｃ'], ['保留']],
+    ['replace', [], []],
+  ] as const) {
+    const response = expectJson<{ indexGeneration: number; results: Array<{ file: FileBody }> }>(
+      await context.request('POST', '/assign', {
+        expectedManifestRevision: manifestRevision,
+        mode,
+        target: { kind: 'names', names },
+        files: current.files?.map((file) => ({ fileId: file.fileId, expectedFileRevision: file.revision })),
+      }),
+    );
+    assert.equal(response.indexGeneration, (current.indexGeneration ?? 0) + 1);
+    assert.equal(response.results.length, 2);
+    for (const item of response.results) assert.deepEqual(item.file.tags, expected);
+    current = expectJson<StateBody>(await context.request('GET', '/state'));
+  }
 });
 
 test('检索与受限文本预览', async (t) => {
@@ -862,7 +877,7 @@ test('检索与受限文本预览', async (t) => {
   // 给文件赋标
   const assigned = expectJson<FileMutationBody>(
     await context.request('POST', `/files/${fileId}/tags`, {
-      tagIds: [TAG_IMPORTANT],
+      tags: ['重要'],
       expectedManifestRevision: manifestRevision,
       expectedFileRevision: fileRevision,
     }),
@@ -884,8 +899,7 @@ test('检索与受限文本预览', async (t) => {
       sizeBytes: string | null;
       present: boolean;
       previewable: boolean;
-      tagIds: string[];
-      tags: Array<{ id: string; name: string }>;
+      tags: string[];
     }>;
     total: number;
     limit: number;
@@ -900,8 +914,7 @@ test('检索与受限文本预览', async (t) => {
   assert.equal(all.items[0]?.sizeBytes, String(Buffer.byteLength(adopted.text, 'utf8')));
   assert.equal(all.items[0]?.present, true);
   assert.equal(all.items[0]?.previewable, true);
-  assert.deepEqual(all.items[0]?.tagIds, [TAG_IMPORTANT]);
-  assert.deepEqual(all.items[0]?.tags, [{ id: TAG_IMPORTANT, name: '重要' }]);
+  assert.deepEqual(all.items[0]?.tags, ['重要']);
 
   // 标签条件：按在用标签名精确解析
   const byTag = expectJson<{ total: number; items: Array<{ fileId: string }> }>(
@@ -963,6 +976,16 @@ test('检索与受限文本预览', async (t) => {
   assert.equal(truncated.maxBytes, 4);
   assert.equal(Buffer.byteLength(truncated.text, 'utf8') <= 4, true);
   expectError(await context.request('GET', `/files/${fileId}/preview?maxBytes=abc`), 400);
+  // 文本预览上限保持 1 MiB，超过上限按参数错误拒绝。
+  const atTextLimit = await context.request(
+    'GET',
+    `/files/${fileId}/preview?maxBytes=${MAX_PREVIEW_MAX_BYTES}`,
+  );
+  assert.equal(atTextLimit.statusCode, 200);
+  expectError(
+    await context.request('GET', `/files/${fileId}/preview?maxBytes=${MAX_PREVIEW_MAX_BYTES + 1}`),
+    400,
+  );
   expectError(
     await context.request('GET', `/files/${'ffffffff-0000-4000-8000-000000000001'}/preview`),
     404,
@@ -990,7 +1013,7 @@ test('图片预览返回原始字节与文件头识别的 MIME，并拒绝非图
       await context.request('POST', '/adopt', {
         relativePath,
         confirm: true,
-        ...(relativePath === imageRelativePath ? { tagIds: [TAG_IMPORTANT] } : {}),
+        ...(relativePath === imageRelativePath ? { tags: ['重要'] } : {}),
       }),
     );
     adopted.set(relativePath, result.file.fileId);
@@ -1028,6 +1051,19 @@ test('图片预览返回原始字节与文件头识别的 MIME，并拒绝非图
   // 非法的 maxBytes 写法返回 400。
   expectError(await context.request('GET', `/files/${fileId}/image?maxBytes=abc`), 400);
   expectError(await context.request('GET', `/files/${fileId}/image?maxBytes=0`), 400);
+  // 图片字节上限为 32 MiB，允许请求到上限，超过上限按参数错误拒绝。
+  const atImageLimit = await context.request(
+    'GET',
+    `/files/${fileId}/image?maxBytes=${MAX_IMAGE_PREVIEW_MAX_BYTES}`,
+  );
+  assert.equal(atImageLimit.statusCode, 200);
+  expectError(
+    await context.request(
+      'GET',
+      `/files/${fileId}/image?maxBytes=${MAX_IMAGE_PREVIEW_MAX_BYTES + 1}`,
+    ),
+    400,
+  );
 
   // 缺失原件的文件：404；不存在的文件标识：404。
   await fs.rm(imageTarget);
@@ -1083,7 +1119,7 @@ test('索引不可用时暂停读写，重建索引后恢复', async (t) => {
 
 test('关闭期间同修订离线编辑标签、赋标与成员顺序：旧索引判为不可用，显式重建后恢复', async (t) => {
   const context = await createTestContext(t);
-  const adopted = await initializeAndAdoptFile(context, 'docs/报告.md', '# 报告\n', [TAG_IMPORTANT]);
+  const adopted = await initializeAndAdoptFile(context, 'docs/报告.md', '# 报告\n', ['重要']);
   assert.equal(adopted.manifestRevision, 1);
   assert.equal(adopted.fileRevision, 1);
 
@@ -1092,7 +1128,7 @@ test('关闭期间同修订离线编辑标签、赋标与成员顺序：旧索�
     const manifestPath = path.join(context.projectRoot, 'config', 'manifest.json');
     const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8')) as {
       revision: number;
-      tags: Array<{ id: string; name: string; retired: boolean }>;
+      tags: Array<{ id: string; name: string }>;
     };
     for (const tag of manifest.tags) {
       if (tag.id === TAG_IMPORTANT) {
@@ -1105,10 +1141,10 @@ test('关闭期间同修订离线编辑标签、赋标与成员顺序：旧索�
     const doc = JSON.parse(await fs.readFile(docPath, 'utf8')) as {
       revision: number;
       updatedAt: string;
-      tagIds: string[];
+      tags: string[];
     };
     assert.equal(doc.revision, 1);
-    doc.tagIds = [TAG_REPORT, TAG_IMPORTANT];
+    doc.tags = ['报告', '重要'];
     doc.updatedAt = '2025-03-01T00:00:00.000Z';
     await fs.writeFile(docPath, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
   });
@@ -1120,7 +1156,7 @@ test('关闭期间同修订离线编辑标签、赋标与成员顺序：旧索�
   assert.equal(afterOfflineEdit.manifest?.revision, 1);
   assert.equal(afterOfflineEdit.files?.[0]?.revision, 1);
   assert.equal(afterOfflineEdit.files?.[0]?.updatedAt, '2025-03-01T00:00:00.000Z');
-  assert.deepEqual(afterOfflineEdit.files?.[0]?.tagIds, [TAG_IMPORTANT, TAG_REPORT]);
+  assert.deepEqual(afterOfflineEdit.files?.[0]?.tags, ['报告', '重要']);
   const tagName = afterOfflineEdit.manifest?.tags.find((tag) => tag.id === TAG_IMPORTANT)?.name;
   assert.equal(tagName, '重要（离线改名）');
 
@@ -1142,25 +1178,20 @@ test('关闭期间同修订离线编辑标签、赋标与成员顺序：旧索�
     items: Array<{
       fileId: string;
       updatedAt: string;
-      tagIds: string[];
-      tags: Array<{ id: string; name: string }>;
+      tags: string[];
     }>;
   }>(await context.request('POST', '/query', { query: null }));
   assert.equal(page.total, 1);
   assert.equal(page.items[0]?.updatedAt, '2025-03-01T00:00:00.000Z');
-  assert.deepEqual(page.items[0]?.tagIds, [TAG_IMPORTANT, TAG_REPORT]);
-  assert.deepEqual(page.items[0]?.tags, [
-    { id: TAG_IMPORTANT, name: '重要（离线改名）' },
-    { id: TAG_REPORT, name: '报告' },
-  ]);
+  assert.deepEqual(page.items[0]?.tags, ['报告', '重要']);
   const byNewName = expectJson<{ total: number }>(
     await context.request('POST', '/query', { query: { kind: 'tag', value: '重要（离线改名）' } }),
   );
-  assert.equal(byNewName.total, 1);
+  assert.equal(byNewName.total, 0);
   const byOldName = expectJson<{ total: number }>(
     await context.request('POST', '/query', { query: { kind: 'tag', value: '重要' } }),
   );
-  assert.equal(byOldName.total, 0, '旧标签名不应继续命中');
+  assert.equal(byOldName.total, 1, '文件中的原始标签名仍应命中');
 
   // 2) 再次关闭并只交换快捷组成员的顺序，修订号仍不变：同样必须识别为不一致。
   await context.reopen(async () => {
@@ -1189,7 +1220,7 @@ test('关闭期间同修订离线编辑标签、赋标与成员顺序：旧索�
 
 test('关系表中存在孤立关联时旧索引不可继续使用，重建后清理', async (t) => {
   const context = await createTestContext(t);
-  await initializeAndAdoptFile(context, 'note.txt', '内容', [TAG_IMPORTANT]);
+  await initializeAndAdoptFile(context, 'note.txt', '内容', ['重要']);
 
   // 在关系表中插入一条不属于当前 JSON 事实的关联：旧核对只看修订、路径与在线状态，会漏检。
   await context.prisma.fileTag.create({
@@ -1218,7 +1249,7 @@ test('关系表中存在孤立关联时旧索引不可继续使用，重建后�
 
 test('外部移动确认：POST /rebind 保留身份与标签、只改元数据并返回最新完整状态', async (t) => {
   const context = await createTestContext(t);
-  const adopted = await initializeAndAdoptFile(context, 'docs/报告.md', '# 报告\n内容', [TAG_IMPORTANT]);
+  const adopted = await initializeAndAdoptFile(context, 'docs/报告.md', '# 报告\n内容', ['重要']);
   const fileId = adopted.fileId;
   const oldRelativePath = 'docs/报告.md';
   const newRelativePath = 'archive/2025/报告-归档.md';
@@ -1283,13 +1314,13 @@ test('外部移动确认：POST /rebind 保留身份与标签、只改元数据�
   assert.equal(file.fileId, fileId, '文件标识保持不变');
   assert.equal(file.relativePath, newRelativePath);
   assert.equal(file.revision, 2);
-  assert.deepEqual(file.tagIds, [TAG_IMPORTANT], '已有标签保留');
+  assert.deepEqual(file.tags, ['重要'], '已有标签保留');
   assert.equal(file.present, true);
   assert.deepEqual(rebound.missingIds, []);
   assert.deepEqual(
     [...(rebound.spaces ?? [])].map((space) => space.path),
-    ['', 'archive', 'archive/2025'],
-    '空间树随新路径重建，旧空间与缺失残留被清理',
+    ['', 'archive', 'archive/2025', 'docs'],
+    '空间来自真实目录：原目录仍真实存在但已空，继续保留',
   );
   assert.equal(
     rebound.files?.[0]?.updatedAt !== undefined && rebound.files[0].updatedAt.length > 0,
@@ -1354,7 +1385,7 @@ test('外部移动确认：POST /rebind 保留身份与标签、只改元数据�
   const reboundFile = reboundAgain.files?.find((item) => item.fileId === fileId);
   assert.equal(reboundFile?.relativePath, anotherRelativePath);
   assert.equal(reboundFile?.revision, 3);
-  assert.deepEqual(reboundFile?.tagIds, [TAG_IMPORTANT]);
+  assert.deepEqual(reboundFile?.tags, ['重要']);
   assert.equal(reboundAgain.indexReady, true);
 });
 
@@ -1465,4 +1496,1064 @@ test('外部移动确认的边界：未初始化、文件不存在、目标已�
   assert.equal(moved?.revision, 2);
   assert.equal(moved?.present, true);
   assert.equal(rebound.indexReady, true);
+});
+
+test('标签颜色接口：创建带颜色、仅改颜色、改名保色与非法颜色拒绝', async (t) => {
+  const context = await createTestContext(t);
+  expectJson(await context.request('POST', '/initialize', { name: '颜色项目' }));
+  const color = {
+    base: '#1A2B3C',
+    light: { bg: '#f4f8fd', fg: '#1e3550' },
+    dark: { bg: '#0f1d2e', fg: '#d8e8fa' },
+  };
+  const nextColor = {
+    ...color,
+    base: '#445566',
+    dark: { bg: '#101010', fg: '#ffffff' },
+  };
+
+  const created = expectJson<{
+    manifest: { revision: number };
+    changed: boolean;
+    tag: { id: string; name: string; color?: unknown };
+  }>(
+    await context.request('POST', '/tags', {
+      name: '彩色标签',
+      color,
+      expectedRevision: 1,
+    }),
+  );
+  assert.equal(created.changed, true);
+  assert.equal(created.manifest.revision, 2);
+  assert.deepEqual(created.tag.color, color);
+  const tagId = created.tag.id;
+
+  // 只改颜色：名称保留、修订推进
+  const recolored = expectJson<{
+    manifest: { revision: number };
+    changed: boolean;
+    tag: { name: string; color?: { base: string } };
+  }>(
+    await context.request('PATCH', `/tags/${tagId}`, {
+      color: nextColor,
+      expectedRevision: 2,
+    }),
+  );
+  assert.equal(recolored.changed, true);
+  assert.equal(recolored.tag.name, '彩色标签');
+  assert.equal(recolored.tag.color?.base, '#445566');
+  assert.equal(recolored.manifest.revision, 3);
+
+  // 只改名：原颜色保留
+  const renamed = expectJson<{
+    changed: boolean;
+    tag: { name: string; color?: { base: string } };
+  }>(
+    await context.request('PATCH', `/tags/${tagId}`, {
+      name: '改名后的标签',
+      expectedRevision: 3,
+    }),
+  );
+  assert.equal(renamed.changed, true);
+  assert.equal(renamed.tag.name, '改名后的标签');
+  assert.equal(renamed.tag.color?.base, '#445566');
+
+  // 同名称同颜色幂等
+  const noop = expectJson<{ changed: boolean }>(
+    await context.request('PATCH', `/tags/${tagId}`, {
+      name: '改名后的标签',
+      color: nextColor,
+      expectedRevision: 4,
+    }),
+  );
+  assert.equal(noop.changed, false);
+
+  // 两者都不给、非法颜色、未知字段与非法新增颜色均拒绝
+  expectError(
+    await context.request('PATCH', `/tags/${tagId}`, { expectedRevision: 4 }),
+    400,
+  );
+  expectError(
+    await context.request('PATCH', `/tags/${tagId}`, {
+      color: { ...color, base: '#12345' },
+      expectedRevision: 4,
+    }),
+    400,
+  );
+  expectError(
+    await context.request('POST', '/tags', {
+      name: '坏颜色',
+      color: { ...color, light: { bg: '#fff', fg: '#000' } },
+      expectedRevision: 4,
+    }),
+    400,
+  );
+  expectError(
+    await context.request('POST', '/tags', {
+      name: '未知字段',
+      color,
+      extra: true,
+      expectedRevision: 4,
+    }),
+    400,
+  );
+});
+
+test('备注接口：设置、修改、清除与修订核对，保留标签、颜色与清单', async (t) => {
+  const context = await createTestContext(t);
+  const color = {
+    base: '#112233',
+    light: { bg: '#eeeeee', fg: '#111111' },
+    dark: { bg: '#222222', fg: '#ffffff' },
+  };
+  const initialized = expectJson<StateBody>(
+    await context.request('POST', '/initialize', {
+      name: '备注项目',
+      tags: [{ id: TAG_IMPORTANT, name: '重要', color }],
+      groups: [],
+    }),
+  );
+  assert.equal(initialized.manifest?.revision, 1);
+  await writeOriginal(context.projectRoot, 'docs/report.md', '内容');
+  const adopted = expectJson<{ state: StateBody; file: FileBody }>(
+    await context.request('POST', '/adopt', { relativePath: 'docs/report.md', confirm: true }),
+  );
+  const fileId = adopted.file.fileId;
+
+  const noted = expectJson<FileMutationBody & { file: FileBody & { note?: string } }>(
+    await context.request('PATCH', `/files/${fileId}/note`, {
+      note: '  第一行\n第二行  ',
+      expectedFileRevision: 1,
+    }),
+  );
+  assert.equal(noted.manifestChanged, false);
+  assert.equal(noted.changed, true);
+  assert.equal(noted.file.note, '第一行\n第二行');
+  assert.equal(noted.file.revision, 2);
+  assert.equal(noted.manifest.revision, 1, '修改备注不改变清单修订');
+  assert.deepEqual(noted.manifest.tags[0]?.color, color, '清单标签颜色保留');
+  assert.equal(noted.indexReady, true);
+
+  // 状态与重启后均保留备注
+  const state = expectJson<StateBody>(await context.request('GET', '/state'));
+  const stateFile = state.files?.find((item) => item.fileId === fileId) as
+    | (FileBody & { note?: string })
+    | undefined;
+  assert.equal(stateFile?.note, '第一行\n第二行');
+
+  // 相同备注不推进修订
+  const noop = expectJson<{ changed: boolean; file: { revision: number } }>(
+    await context.request('PATCH', `/files/${fileId}/note`, {
+      note: '第一行\n第二行',
+      expectedFileRevision: 2,
+    }),
+  );
+  assert.equal(noop.changed, false);
+  assert.equal(noop.file.revision, 2);
+
+  // 追标签后备注保留
+  const tagged = expectJson<FileMutationBody & { file: FileBody & { note?: string } }>(
+    await context.request('POST', `/files/${fileId}/tags`, {
+      tags: ['重要'],
+      expectedManifestRevision: 1,
+      expectedFileRevision: 2,
+    }),
+  );
+  assert.equal(tagged.file.note, '第一行\n第二行');
+  assert.equal(tagged.file.revision, 3);
+  assert.deepEqual(tagged.file.tags, ['重要']);
+
+  // 错误修订、缺失字段、未知字段、非字符串与控制字符被拒绝
+  expectError(
+    await context.request('PATCH', `/files/${fileId}/note`, {
+      note: '冲突',
+      expectedFileRevision: 2,
+    }),
+    409,
+  );
+  expectError(
+    await context.request('PATCH', `/files/${fileId}/note`, { note: '缺修订' }),
+    400,
+  );
+  expectError(
+    await context.request('PATCH', `/files/${fileId}/note`, {
+      note: '未知字段',
+      expectedFileRevision: 3,
+      expectedManifestRevision: 1,
+    }),
+    400,
+  );
+  expectError(
+    await context.request('PATCH', `/files/${fileId}/note`, {
+      note: 42,
+      expectedFileRevision: 3,
+    }),
+    400,
+  );
+  expectError(
+    await context.request('PATCH', `/files/${fileId}/note`, {
+      note: '非法\u0000字符',
+      expectedFileRevision: 3,
+    }),
+    400,
+  );
+  expectError(
+    await context.request('PATCH', `/files/${'ffffffff-0000-4000-8000-000000000001'}/note`, {
+      note: '不存在',
+      expectedFileRevision: 1,
+    }),
+    404,
+  );
+
+  // 空备注清除字段，其他属性保留
+  const cleared = expectJson<{ changed: boolean; file: FileBody & { note?: string } }>(
+    await context.request('PATCH', `/files/${fileId}/note`, {
+      note: '   ',
+      expectedFileRevision: 3,
+    }),
+  );
+  assert.equal(cleared.changed, true);
+  assert.equal(cleared.file.revision, 4);
+  assert.equal('note' in cleared.file, false);
+  assert.deepEqual(cleared.file.tags, ['重要']);
+  assert.equal(cleared.file.present, true);
+
+  await context.reopen();
+  const reopened = expectJson<StateBody>(await context.request('GET', '/state'));
+  const reopenedFile = reopened.files?.find((item) => item.fileId === fileId) as
+    | (FileBody & { note?: string })
+    | undefined;
+  assert.equal('note' in (reopenedFile ?? {}), false);
+  assert.deepEqual(reopenedFile?.tags, ['重要']);
+  assert.deepEqual(reopened.manifest?.tags[0]?.color, color);
+});
+
+test('空间接口：创建嵌套真实目录、外部目录增删可见且不写清单', async (t) => {
+  const context = await createTestContext(t);
+  expectJson(await context.request('POST', '/initialize', { name: '空间项目' }));
+
+  const created = expectJson<StateBody>(
+    await context.request('POST', '/spaces', { path: '项目/素材/空目录' }),
+  );
+  assert.equal(created.status, 'ready');
+  assert.equal(created.indexReady, true);
+  assert.equal(created.manifest?.revision, 1, '创建空间不修改清单');
+  assert.deepEqual(
+    created.spaces?.map((space) => space.path),
+    ['', '项目', '项目/素材', '项目/素材/空目录'],
+  );
+  const emptyDir = path.join(context.projectRoot, 'files', '项目', '素材', '空目录');
+  assert.ok((await fs.stat(emptyDir)).isDirectory());
+  assert.equal(created.spaces?.find((space) => space.path === '项目/素材')?.parentPath, '项目');
+  assert.equal(created.spaces?.find((space) => space.path === '项目/素材')?.name, '素材');
+
+  // 幂等与非法路径
+  const again = expectJson<StateBody>(await context.request('POST', '/spaces', { path: '项目' }));
+  assert.deepEqual(again.spaces, created.spaces);
+  const badDirectoryPath = expectError(
+    await context.request('POST', '/spaces', { path: '../越界' }),
+    400,
+  );
+  assert.match(badDirectoryPath, /目录路径/);
+  assert.equal(badDirectoryPath.includes('空间'), false);
+  expectError(await context.request('POST', '/spaces', { path: '' }), 400);
+  const badDirectoryPathType = expectError(
+    await context.request('POST', '/spaces', { path: 1 }),
+    400,
+  );
+  assert.match(badDirectoryPathType, /目录路径/);
+  expectError(await context.request('POST', '/spaces', { path: 'a', extra: true }), 400);
+
+  // 外部已有目录（含空目录）通过状态扫描出现
+  await fs.mkdir(path.join(context.projectRoot, 'files', '外部', '空层'), { recursive: true });
+  const external = expectJson<StateBody>(await context.request('GET', '/state'));
+  assert.ok(external.spaces?.some((space) => space.path === '外部'));
+  assert.ok(external.spaces?.some((space) => space.path === '外部/空层'));
+
+  // 外部删除目录后不再出现幽灵空间
+  await fs.rm(path.join(context.projectRoot, 'files', '外部'), { recursive: true, force: true });
+  const afterDelete = expectJson<StateBody>(await context.request('GET', '/state'));
+  assert.equal(afterDelete.spaces?.some((space) => space.path === '外部'), false);
+  assert.equal(afterDelete.spaces?.some((space) => space.path === '外部/空层'), false);
+
+  // 目标路径被普通文件占用时拒绝
+  await fs.writeFile(path.join(context.projectRoot, 'files', '占位.txt'), 'x');
+  expectError(await context.request('POST', '/spaces', { path: '占位.txt' }), 409);
+});
+
+test('adopt-batch 整批纳管：一次提交、全部成功才返回状态，失败不产生部分文档', async (t) => {
+  const context = await createTestContext(t);
+  expectJson(await context.request('POST', '/initialize', { name: '批量项目' }));
+  await writeOriginal(context.projectRoot, 'a.txt', 'A');
+  await writeOriginal(context.projectRoot, 'docs/b.txt', 'BB');
+
+  expectError(
+    await context.request('POST', '/adopt-batch', {
+      relativePaths: ['a.txt', 'docs/b.txt'],
+      confirm: false,
+    }),
+    400,
+  );
+  expectError(
+    await context.request('POST', '/adopt-batch', { relativePaths: ['a.txt'] }),
+    400,
+  );
+  expectError(
+    await context.request('POST', '/adopt-batch', {
+      relativePaths: 'a.txt',
+      confirm: true,
+    }),
+    400,
+  );
+  expectError(
+    await context.request('POST', '/adopt-batch', { relativePaths: [], confirm: true }),
+    400,
+  );
+  expectError(
+    await context.request('POST', '/adopt-batch', {
+      relativePaths: ['a.txt', 'a.txt'],
+      confirm: true,
+    }),
+    400,
+  );
+  expectError(
+    await context.request('POST', '/adopt-batch', {
+      relativePaths: ['a.txt', 'missing.txt'],
+      confirm: true,
+    }),
+    404,
+  );
+  expectError(
+    await context.request('POST', '/adopt-batch', {
+      relativePaths: ['a.txt'],
+      confirm: true,
+      extra: true,
+    }),
+    400,
+  );
+  // 失败批次没有写入部分文档
+  const afterFailures = expectJson<StateBody>(await context.request('GET', '/state'));
+  assert.equal(afterFailures.files?.length, 0);
+  const candidates = expectJson<{ newPaths: string[] }>(
+    await context.request('GET', '/candidates'),
+  );
+  assert.deepEqual(candidates.newPaths, ['a.txt', 'docs/b.txt']);
+
+  const before = Date.now();
+  const batch = expectJson<{ state: StateBody }>(
+    await context.request('POST', '/adopt-batch', {
+      relativePaths: ['docs/b.txt', 'a.txt'],
+      confirm: true,
+    }),
+  );
+  assert.equal('file' in batch, false, '整批纳管只返回最新状态');
+  assert.equal(batch.state.status, 'ready');
+  assert.equal(batch.state.indexReady, true);
+  assert.equal(batch.state.files?.length, 2);
+  assert.deepEqual(
+    batch.state.files?.map((file) => file.relativePath).sort(),
+    ['a.txt', 'docs/b.txt'],
+  );
+  assert.deepEqual(batch.state.missingIds, []);
+  assert.deepEqual(batch.state.spaces?.map((space) => space.path), ['', 'docs']);
+  for (const file of batch.state.files ?? []) {
+    assert.equal(file.revision, 1);
+    assert.equal(Date.parse(file.updatedAt) >= before - 1000, true);
+  }
+  const afterBatch = expectJson<{ newPaths: string[] }>(
+    await context.request('GET', '/candidates'),
+  );
+  assert.deepEqual(afterBatch.newPaths, []);
+  assert.deepEqual(await fs.readdir(path.join(context.projectRoot, 'config', 'recovery')), []);
+
+  // 已纳管原件再次出现在批次中被整批拒绝
+  await writeOriginal(context.projectRoot, 'c.txt', 'C');
+  expectError(
+    await context.request('POST', '/adopt-batch', {
+      relativePaths: ['c.txt', 'a.txt'],
+      confirm: true,
+    }),
+    409,
+  );
+  const afterConflict = expectJson<StateBody>(await context.request('GET', '/state'));
+  assert.equal(afterConflict.files?.length, 2);
+  assert.equal(afterConflict.files?.some((file) => file.relativePath === 'c.txt'), false);
+});
+
+test('查询排序、offset 跳页、目录递归筛选、无标签筛选与全局排序锚点', async (t) => {
+  const context = await createTestContext(t);
+  expectJson(await context.request('POST', '/initialize', { name: '查询项目' }));
+  const filesRoot = path.join(context.projectRoot, 'files');
+  const fixtures: Array<{
+    relativePath: string;
+    content: string;
+    modifiedAt: number;
+  }> = [
+    { relativePath: 'root.txt', content: '12345', modifiedAt: Date.parse('2025-01-03T00:00:00Z') },
+    { relativePath: 'docs/alpha.md', content: '123', modifiedAt: Date.parse('2025-01-01T00:00:00Z') },
+    { relativePath: 'docs/sub/deep.webp', content: '1234567', modifiedAt: Date.parse('2025-01-04T00:00:00Z') },
+    { relativePath: 'alpha/one.png', content: '12', modifiedAt: Date.parse('2025-01-02T00:00:00Z') },
+  ];
+  for (const fixture of fixtures) {
+    await writeOriginal(context.projectRoot, fixture.relativePath, fixture.content);
+    const target = path.join(filesRoot, ...fixture.relativePath.split('/'));
+    await fs.utimes(target, fixture.modifiedAt / 1000, fixture.modifiedAt / 1000);
+  }
+  const adopted = expectJson<{ state: StateBody }>(
+    await context.request('POST', '/adopt-batch', {
+      relativePaths: fixtures.map((fixture) => fixture.relativePath),
+      confirm: true,
+    }),
+  );
+  assert.equal(adopted.state.files?.length, 4);
+
+  interface QueryItem {
+    fileId: string;
+    relativePath: string;
+    directory: string;
+    sizeBytes: string | null;
+    modifiedAt: string | null;
+    updatedAt: string;
+  }
+  interface QueryPage {
+    items: QueryItem[];
+    total: number;
+    nextAnchor: {
+      sortBy?: string;
+      sortOrder?: string;
+      sortValue?: string | null;
+      fileId: string;
+    } | null;
+  }
+  const query = async (
+    payload: Record<string, unknown>,
+    expectedStatus = 200,
+  ): Promise<QueryPage> => expectJson<QueryPage>(await context.request('POST', '/query', payload), expectedStatus);
+  const paths = async (payload: Record<string, unknown>): Promise<string[]> =>
+    (await query(payload)).items.map((item) => item.relativePath);
+
+  // 名称排序与路径排序（按规范化比较键）
+  assert.deepEqual(
+    await paths({ query: null, sortBy: 'name', sortOrder: 'asc' }),
+    ['docs/alpha.md', 'docs/sub/deep.webp', 'alpha/one.png', 'root.txt'],
+  );
+  assert.deepEqual(
+    await paths({ query: null, sortBy: 'name', sortOrder: 'desc' }),
+    ['root.txt', 'alpha/one.png', 'docs/sub/deep.webp', 'docs/alpha.md'],
+  );
+  assert.deepEqual(
+    await paths({ query: null, sortBy: 'path', sortOrder: 'asc' }),
+    ['alpha/one.png', 'docs/alpha.md', 'docs/sub/deep.webp', 'root.txt'],
+  );
+  // 类型（扩展名）排序
+  assert.deepEqual(
+    await paths({ query: null, sortBy: 'type', sortOrder: 'asc' }),
+    ['docs/alpha.md', 'alpha/one.png', 'root.txt', 'docs/sub/deep.webp'],
+  );
+  // 大小排序：12、123、12345、1234567
+  assert.deepEqual(
+    await paths({ query: null, sortBy: 'size', sortOrder: 'asc' }),
+    ['alpha/one.png', 'docs/alpha.md', 'root.txt', 'docs/sub/deep.webp'],
+  );
+  assert.deepEqual(
+    await paths({ query: null, sortBy: 'size', sortOrder: 'desc' }),
+    ['docs/sub/deep.webp', 'root.txt', 'docs/alpha.md', 'alpha/one.png'],
+  );
+  // 修改时间排序
+  assert.deepEqual(
+    await paths({ query: null, sortBy: 'modifiedAt', sortOrder: 'asc' }),
+    ['docs/alpha.md', 'alpha/one.png', 'root.txt', 'docs/sub/deep.webp'],
+  );
+  assert.deepEqual(
+    await paths({ query: null, sortBy: 'modifiedAt', sortOrder: 'desc' }),
+    ['docs/sub/deep.webp', 'root.txt', 'alpha/one.png', 'docs/alpha.md'],
+  );
+
+  // 省略排序参数时默认按原件修改时间降序
+  const allPaths = ['docs/sub/deep.webp', 'root.txt', 'alpha/one.png', 'docs/alpha.md'];
+  assert.deepEqual(await paths({ query: null }), allPaths);
+
+  // 目录范围含自身与全部后代；省略、空串与 / 均为根目录（全部文件）；查询叶子的 space 仍含后代
+  assert.deepEqual(
+    await paths({ query: null, space: 'docs' }),
+    ['docs/sub/deep.webp', 'docs/alpha.md'],
+  );
+  assert.deepEqual(
+    await paths({ query: null, space: 'docs/' }),
+    ['docs/sub/deep.webp', 'docs/alpha.md'],
+  );
+  assert.deepEqual(await paths({ query: null, space: 'docs/sub' }), ['docs/sub/deep.webp']);
+  assert.deepEqual(await paths({ query: null, space: '' }), allPaths);
+  assert.deepEqual(await paths({ query: null, space: '/' }), allPaths);
+  assert.deepEqual(await paths({ query: null, space: 'alpha' }), ['alpha/one.png']);
+  assert.equal((await query({ query: null, space: 'docs' })).total, 2);
+  assert.deepEqual(
+    (await query({ query: { kind: 'space', value: 'docs' } })).items.map((item) => item.relativePath).sort(),
+    ['docs/alpha.md', 'docs/sub/deep.webp'],
+  );
+
+  // 无标签筛选只保留未引用标签的文件，并与目录范围、查询条件取交集
+  const manifestRevision = adopted.state.manifest?.revision ?? 0;
+  const filesByPath = new Map(
+    (adopted.state.files ?? []).map((file) => [file.relativePath, file]),
+  );
+  for (const taggedPath of ['docs/alpha.md', 'root.txt']) {
+    const file = filesByPath.get(taggedPath);
+    assert.ok(file !== undefined, `应存在原件 ${taggedPath}`);
+    expectJson<FileMutationBody>(
+      await context.request('POST', `/files/${file.fileId}/tag-names`, {
+        names: ['重要'],
+        expectedManifestRevision: manifestRevision,
+        expectedFileRevision: file.revision,
+      }),
+    );
+  }
+  assert.deepEqual(
+    await paths({ query: null, untagged: true }),
+    ['docs/sub/deep.webp', 'alpha/one.png'],
+  );
+  assert.deepEqual(await paths({ query: null, untagged: false }), allPaths);
+  assert.equal((await query({ query: null, untagged: false })).total, 4);
+  assert.deepEqual(
+    await paths({ query: null, untagged: true, space: 'docs' }),
+    ['docs/sub/deep.webp'],
+  );
+  assert.deepEqual(
+    await paths({ query: { kind: 'keyword', value: 'deep' }, untagged: true }),
+    ['docs/sub/deep.webp'],
+  );
+  assert.deepEqual(
+    await paths({ query: { kind: 'keyword', value: 'root' }, untagged: true }),
+    [],
+  );
+  assert.deepEqual(
+    await paths({ query: { kind: 'tag', value: '重要' }, untagged: true }),
+    [],
+  );
+  assert.deepEqual(
+    await paths({ query: { kind: 'tag', value: '重要' }, untagged: false }).then((list) => [...list].sort()),
+    ['docs/alpha.md', 'root.txt'],
+  );
+
+  // 全局排序锚点：逐页遍历全部结果，不重不漏
+  const first = await query({ query: null, sortBy: 'name', sortOrder: 'asc', limit: 2 });
+  assert.equal(first.total, 4);
+  assert.equal(first.items.length, 2);
+  assert.equal(first.nextAnchor?.sortBy, 'name');
+  assert.equal(first.nextAnchor?.sortOrder, 'asc');
+  assert.equal(first.nextAnchor?.sortValue, 'deep.webp');
+  const second = await query({
+    query: null,
+    sortBy: 'name',
+    sortOrder: 'asc',
+    limit: 2,
+    anchor: first.nextAnchor,
+  });
+  assert.equal(second.nextAnchor, null);
+  assert.deepEqual(
+    [...first.items, ...second.items].map((item) => item.relativePath),
+    ['docs/alpha.md', 'docs/sub/deep.webp', 'alpha/one.png', 'root.txt'],
+  );
+  // 排序方式变化时锚点失效
+  expectError(
+    await context.request('POST', '/query', {
+      query: null,
+      sortBy: 'size',
+      sortOrder: 'asc',
+      limit: 2,
+      anchor: first.nextAnchor,
+    }),
+    409,
+  );
+  // 目录范围不同的锚点也不可复用
+  expectError(
+    await context.request('POST', '/query', {
+      query: null,
+      sortBy: 'name',
+      sortOrder: 'asc',
+      space: 'docs',
+      limit: 2,
+      anchor: first.nextAnchor,
+    }),
+    409,
+  );
+  // 启用无标签筛选的锚点不可在未筛选时复用
+  const untaggedFirst = await query({ query: null, untagged: true, limit: 1 });
+  assert.ok(untaggedFirst.nextAnchor !== null);
+  expectError(
+    await context.request('POST', '/query', {
+      query: null,
+      limit: 1,
+      anchor: untaggedFirst.nextAnchor,
+    }),
+    409,
+  );
+
+  // offset 任意跳页
+  const offsetPage = await query({
+    query: null,
+    sortBy: 'size',
+    sortOrder: 'asc',
+    offset: 1,
+    limit: 2,
+  });
+  assert.deepEqual(
+    offsetPage.items.map((item) => item.relativePath),
+    ['docs/alpha.md', 'root.txt'],
+  );
+  assert.equal(offsetPage.total, 4);
+  assert.equal((await query({ query: null, offset: 10 })).items.length, 0);
+  // offset 与 anchor 互斥，非法参数均 400
+  expectError(
+    await context.request('POST', '/query', {
+      query: null,
+      offset: 1,
+      anchor: offsetPage.nextAnchor,
+    }),
+    400,
+  );
+  for (const bad of [
+    { offset: -1 },
+    { offset: 1.5 },
+    { sortBy: 'unknown' },
+    { sortOrder: 'up' },
+    { space: 1 },
+  ]) {
+    expectError(
+      await context.request('POST', '/query', { query: null, ...bad }),
+      400,
+    );
+  }
+  // 目录参数与无标签筛选的非法类型按参数错误拒绝，文案使用「目录」而不是「空间」。
+  const badDirectoryMessage = expectError(
+    await context.request('POST', '/query', { query: null, space: 1 }),
+    400,
+  );
+  assert.match(badDirectoryMessage, /目录参数/);
+  assert.equal(badDirectoryMessage.includes('空间'), false);
+  for (const badUntagged of ['yes', 1, null]) {
+    const message = expectError(
+      await context.request('POST', '/query', { query: null, untagged: badUntagged }),
+      400,
+    );
+    assert.match(message, /无标签筛选/);
+  }
+});
+
+test('系统打开拒绝非文档和媒体，即使文件名中间含有图片扩展名', async (t) => {
+  let called = false;
+  const context = await createTestContext(t, { openFile: async () => { called = true; } });
+  const { fileId } = await initializeAndAdoptFile(context, 'docs/照片.jpg.exe', '测试文本');
+  const message = expectError(await context.request('POST', `/files/${fileId}/open`), 409);
+  assert.match(message, /常用文档和媒体/);
+  assert.equal(called, false);
+});
+
+test('用系统默认程序打开原件：走安全路径核对、不泄露绝对路径、失败返回中文原因', async (t) => {
+  const openedPaths: string[] = [];
+  let failOpen = false;
+  const context = await createTestContext(t, {
+    openFile: async (absolutePath) => {
+      if (failOpen) {
+        throw new Error('spawn failed');
+      }
+      openedPaths.push(absolutePath);
+    },
+  });
+  const { fileId } = await initializeAndAdoptFile(context, 'docs/报告.md', '内容');
+
+  // 成功打开：调用系统打开程序，只返回已打开标记，不返回原件绝对路径。
+  const opened = await context.request('POST', `/files/${fileId}/open`);
+  assert.equal(opened.statusCode, 200, `响应体：${opened.body}`);
+  assert.deepEqual(opened.json(), { opened: true });
+  assert.equal(
+    openedPaths.length,
+    1,
+    '应把经核验的原件绝对路径交给系统打开程序',
+  );
+  assert.equal(
+    openedPaths[0],
+    path.join(context.projectRoot, 'files', 'docs', '报告.md'),
+  );
+  assert.equal(opened.body.includes(context.projectRoot), false, '响应不得泄露项目根');
+
+  // 未知文件标识：404，不调用系统打开程序。
+  expectError(
+    await context.request('POST', '/files/ffffffff-0000-4000-8000-000000000001/open'),
+    404,
+  );
+  assert.equal(openedPaths.length, 1);
+
+  // 原件缺失：404，不调用系统打开程序。
+  await fs.rm(path.join(context.projectRoot, 'files', 'docs', '报告.md'));
+  expectError(await context.request('POST', `/files/${fileId}/open`), 404);
+  assert.equal(openedPaths.length, 1);
+
+  // 系统打开程序失败：409 中文原因，不泄露内部错误。
+  await writeOriginal(context.projectRoot, 'docs/报告.md', '内容');
+  failOpen = true;
+  const failure = expectError(await context.request('POST', `/files/${fileId}/open`), 409);
+  assert.match(failure, /无法用系统默认程序打开/);
+  assert.equal(failure.includes('spawn failed'), false);
+});
+
+test('标签顺序接口：只重排已有标签、保留写法与修订，状态与查询同步且无需重建索引', async (t) => {
+  const context = await createTestContext(t);
+  const adopted = await initializeAndAdoptFile(context, 'docs/报告.md', '# 报告', ['重要', '报告', '甲']);
+  const fileId = adopted.fileId;
+  const fileRevision = adopted.fileRevision;
+  assert.equal(fileRevision, 1);
+
+  const reordered = expectJson<FileMutationBody>(
+    await context.request('PATCH', `/files/${fileId}/tag-order`, {
+      tags: ['甲', '报告', '重要'],
+      expectedRevision: fileRevision,
+    }),
+  );
+  assert.equal(reordered.changed, true);
+  assert.equal(reordered.manifestChanged, false);
+  assert.equal(reordered.indexReady, true);
+  assert.deepEqual(reordered.file.tags, ['甲', '报告', '重要']);
+  assert.equal(reordered.file.revision, fileRevision + 1);
+  const nextRevision = reordered.file.revision;
+
+  // 状态与查询都按新顺序返回，投影集合未变，无需重建索引。
+  const state = expectJson<StateBody>(await context.request('GET', '/state'));
+  assert.equal(state.indexReady, true);
+  assert.deepEqual(state.files?.find((file) => file.fileId === fileId)?.tags, ['甲', '报告', '重要']);
+  const queried = expectJson<{ items: Array<{ fileId: string; tags: string[] }> }>(
+    await context.request('POST', '/query', { query: null }),
+  );
+  assert.deepEqual(queried.items.find((item) => item.fileId === fileId)?.tags, ['甲', '报告', '重要']);
+
+  // 相同顺序重排：不推进修订。
+  const unchanged = expectJson<FileMutationBody>(
+    await context.request('PATCH', `/files/${fileId}/tag-order`, {
+      tags: ['甲', '报告', '重要'],
+      expectedRevision: nextRevision,
+    }),
+  );
+  assert.equal(unchanged.changed, false);
+  assert.deepEqual(unchanged.file.tags, ['甲', '报告', '重要']);
+  assert.equal(unchanged.file.revision, nextRevision);
+
+  // 过期修订 409，未知文件 404。
+  expectError(
+    await context.request('PATCH', `/files/${fileId}/tag-order`, {
+      tags: ['重要', '报告', '甲'],
+      expectedRevision: nextRevision - 1,
+    }),
+    409,
+  );
+  expectError(
+    await context.request('PATCH', '/files/ffffffff-0000-4000-8000-000000000001/tag-order', {
+      tags: [],
+      expectedRevision: nextRevision,
+    }),
+    404,
+  );
+  // 非排列、非法类型与未知字段都按参数错误拒绝，不改变现有顺序。
+  for (const badBody of [
+    { tags: ['甲', '报告'], expectedRevision: nextRevision },
+    { tags: ['甲', '报告', '重要', '新标签'], expectedRevision: nextRevision },
+    { tags: ['甲', '甲', '报告'], expectedRevision: nextRevision },
+    { tags: ['甲', '报告', 'X'], expectedRevision: nextRevision },
+    { tags: ['甲', '报告', '重要'], expectedRevision: 0 },
+    { tags: ['甲', '报告', '重要'], expectedRevision: '2' },
+    { tags: '甲', expectedRevision: nextRevision },
+    { tags: ['甲', '报告', '重要'], expectedRevision: nextRevision, extra: true },
+  ]) {
+    expectError(await context.request('PATCH', `/files/${fileId}/tag-order`, badBody), 400);
+  }
+  const after = expectJson<StateBody>(await context.request('GET', '/state'));
+  assert.deepEqual(after.files?.find((file) => file.fileId === fileId)?.tags, ['甲', '报告', '重要']);
+});
+
+test('重命名接口：保留身份、标签与备注并同步索引，拒绝冲突、越界与缺失原件', async (t) => {
+  const context = await createTestContext(t);
+  const adopted = await initializeAndAdoptFile(context, 'docs/报告.md', '# 报告\n正文\n', ['重要', '报告']);
+  const fileId = adopted.fileId;
+
+  await writeOriginal(context.projectRoot, 'docs/其他.txt', '其他');
+  expectJson<{ newPaths: string[] }>(await context.request('GET', '/candidates'));
+  const adoptedOther = expectJson<{ file: FileBody }>(
+    await context.request('POST', '/adopt', { relativePath: 'docs/其他.txt', confirm: true }),
+  );
+  const otherId = adoptedOther.file.fileId;
+
+  const noted = expectJson<FileMutationBody>(
+    await context.request('PATCH', `/files/${fileId}/note`, {
+      note: '保留备注',
+      expectedFileRevision: adopted.fileRevision,
+    }),
+  );
+  const fileRevision = noted.file.revision;
+  await fs.mkdir(path.join(context.projectRoot, 'config', 'thumbnails'), { recursive: true });
+  await fs.writeFile(
+    path.join(context.projectRoot, 'config', 'thumbnails', `${fileId}.png`),
+    'thumb',
+  );
+
+  const renamed = expectJson<FileMutationBody & { file: FileBody & { note?: string } }>(
+    await context.request('PATCH', `/files/${fileId}/name`, {
+      name: '新报告.md',
+      expectedRevision: fileRevision,
+    }),
+  );
+  assert.equal(renamed.changed, true);
+  assert.equal(renamed.manifestChanged, false);
+  assert.equal(renamed.indexReady, true);
+  assert.equal(renamed.manifest.revision, adopted.manifestRevision);
+  assert.equal(renamed.file.fileId, fileId);
+  assert.equal(renamed.file.relativePath, 'docs/新报告.md');
+  assert.equal(renamed.file.revision, fileRevision + 1);
+  assert.deepEqual(renamed.file.tags, ['重要', '报告']);
+  assert.equal(renamed.file.note, '保留备注');
+  assert.equal(renamed.file.present, true);
+
+  // 原件实际移动，缩略图与逐文件文档按文件标识保留。
+  await assert.rejects(fs.stat(path.join(context.projectRoot, 'files', 'docs', '报告.md')), {
+    code: 'ENOENT',
+  });
+  assert.equal(
+    await fs.readFile(path.join(context.projectRoot, 'files', 'docs', '新报告.md'), 'utf8'),
+    '# 报告\n正文\n',
+  );
+  assert.equal(
+    await fs.readFile(path.join(context.projectRoot, 'config', 'thumbnails', `${fileId}.png`), 'utf8'),
+    'thumb',
+  );
+  const preview = expectJson<{ text: string; relativePath: string }>(
+    await context.request('GET', `/files/${fileId}/preview`),
+  );
+  assert.equal(preview.text, '# 报告\n正文\n');
+  assert.equal(preview.relativePath, 'docs/新报告.md');
+
+  const state = expectJson<StateBody>(await context.request('GET', '/state'));
+  assert.equal(state.indexReady, true);
+  assert.equal(state.files?.find((file) => file.fileId === fileId)?.relativePath, 'docs/新报告.md');
+  assert.ok(state.spaces?.some((space) => space.path === 'docs'));
+  const queried = expectJson<{
+    items: Array<{ fileId: string; relativePath: string; fileName: string }>;
+  }>(await context.request('POST', '/query', { query: null }));
+  const queryItem = queried.items.find((item) => item.fileId === fileId);
+  assert.equal(queryItem?.relativePath, 'docs/新报告.md');
+  assert.equal(queryItem?.fileName, '新报告.md');
+
+  // 与当前名称相同：不写盘、不推进修订。
+  const unchanged = expectJson<FileMutationBody>(
+    await context.request('PATCH', `/files/${fileId}/name`, {
+      name: '新报告.md',
+      expectedRevision: renamed.file.revision,
+    }),
+  );
+  assert.equal(unchanged.changed, false);
+  assert.equal(unchanged.file.revision, renamed.file.revision);
+  assert.equal(unchanged.file.relativePath, 'docs/新报告.md');
+
+  // 过期修订 409。
+  expectError(
+    await context.request('PATCH', `/files/${fileId}/name`, {
+      name: '再改.md',
+      expectedRevision: renamed.file.revision - 1,
+    }),
+    409,
+  );
+  // 非法名称 400：不允许路径分隔、越界、设备保留名、禁用字符或空值。
+  for (const badName of ['', 'a/b.md', '..', 'x.md.', 'con', 'a?b.md', 'a:b.md']) {
+    expectError(
+      await context.request('PATCH', `/files/${fileId}/name`, {
+        name: badName,
+        expectedRevision: renamed.file.revision,
+      }),
+      400,
+    );
+  }
+  // 未知文件 404。
+  expectError(
+    await context.request('PATCH', '/files/ffffffff-0000-4000-8000-000000000001/name', {
+      name: 'x.md',
+      expectedRevision: 1,
+    }),
+    404,
+  );
+  // 目标名称被其他受管文件或未纳管原件占用：409，原有内容不动。
+  const occupiedMessage = expectError(
+    await context.request('PATCH', `/files/${fileId}/name`, {
+      name: '其他.txt',
+      expectedRevision: renamed.file.revision,
+    }),
+    409,
+  );
+  assert.match(occupiedMessage, /占用/);
+  await writeOriginal(context.projectRoot, 'docs/占位.txt', '占位');
+  const looseMessage = expectError(
+    await context.request('PATCH', `/files/${fileId}/name`, {
+      name: '占位.txt',
+      expectedRevision: renamed.file.revision,
+    }),
+    409,
+  );
+  assert.match(looseMessage, /覆盖|已存在/);
+  assert.equal(
+    await fs.readFile(path.join(context.projectRoot, 'files', 'docs', '占位.txt'), 'utf8'),
+    '占位',
+  );
+  // 缺失原件：404，保留元数据。
+  await fs.rm(path.join(context.projectRoot, 'files', 'docs', '其他.txt'));
+  expectError(
+    await context.request('PATCH', `/files/${otherId}/name`, {
+      name: '改名.txt',
+      expectedRevision: adoptedOther.file.revision,
+    }),
+    404,
+  );
+  const finalState = expectJson<StateBody>(await context.request('GET', '/state'));
+  assert.ok(finalState.files?.some((file) => file.fileId === otherId && file.relativePath === 'docs/其他.txt'));
+  assert.deepEqual(await fs.readdir(path.join(context.projectRoot, 'config', 'recovery')), []);
+});
+
+test('永久删除接口：删除在线原件、元数据与缩略图并同步索引，拒绝缺失原件与冲突', async (t) => {
+  const context = await createTestContext(t);
+  const adopted = await initializeAndAdoptFile(context, 'docs/删除.md', '删除内容', ['重要']);
+  const fileId = adopted.fileId;
+  await writeOriginal(context.projectRoot, 'docs/保留.txt', '保留');
+  expectJson<{ newPaths: string[] }>(await context.request('GET', '/candidates'));
+  const adoptedKeep = expectJson<{ file: FileBody }>(
+    await context.request('POST', '/adopt', { relativePath: 'docs/保留.txt', confirm: true }),
+  );
+  const keepId = adoptedKeep.file.fileId;
+  await fs.mkdir(path.join(context.projectRoot, 'config', 'thumbnails'), { recursive: true });
+  await fs.writeFile(
+    path.join(context.projectRoot, 'config', 'thumbnails', `${fileId}.png`),
+    'thumb',
+  );
+
+  // 缺少请求体、缺少修订或包含未知字段：400。
+  expectError(await context.request('DELETE', `/files/${fileId}`), 400);
+  expectError(
+    await context.request('DELETE', `/files/${fileId}`, { expectedRevision: 1, extra: true }),
+    400,
+  );
+  // 过期修订：409，不删除任何内容。
+  expectError(
+    await context.request('DELETE', `/files/${fileId}`, { expectedRevision: adopted.fileRevision + 5 }),
+    409,
+  );
+  assert.ok(await fs.stat(path.join(context.projectRoot, 'files', 'docs', '删除.md')));
+
+  const deleted = expectJson<FileDeleteBody>(
+    await context.request('DELETE', `/files/${fileId}`, {
+      expectedRevision: adopted.fileRevision,
+    }),
+  );
+  assert.equal(deleted.deleted, true);
+  assert.equal(deleted.fileId, fileId);
+  assert.equal(deleted.manifestChanged, false);
+  assert.equal(deleted.manifest.revision, adopted.manifestRevision);
+  assert.equal(deleted.indexReady, true);
+  assert.equal(typeof deleted.indexGeneration, 'number');
+  await assert.rejects(fs.stat(path.join(context.projectRoot, 'files', 'docs', '删除.md')), {
+    code: 'ENOENT',
+  });
+  await assert.rejects(
+    fs.stat(path.join(context.projectRoot, 'data', 'docs', `${fileId}.json`)),
+    { code: 'ENOENT' },
+  );
+  await assert.rejects(
+    fs.stat(path.join(context.projectRoot, 'config', 'thumbnails', `${fileId}.png`)),
+    { code: 'ENOENT' },
+  );
+  assert.deepEqual(await fs.readdir(path.join(context.projectRoot, 'config', 'recovery')), []);
+
+  // 状态与查询不再包含已删除文件；其他文件完整保留。
+  const state = expectJson<StateBody>(await context.request('GET', '/state'));
+  assert.equal(state.indexReady, true);
+  assert.equal(state.files?.some((file) => file.fileId === fileId), false);
+  assert.ok(state.files?.some((file) => file.fileId === keepId));
+  const queried = expectJson<{ items: Array<{ fileId: string }> }>(
+    await context.request('POST', '/query', { query: null }),
+  );
+  assert.equal(queried.items.some((item) => item.fileId === fileId), false);
+  assert.ok(queried.items.some((item) => item.fileId === keepId));
+  assert.equal(
+    await fs.readFile(path.join(context.projectRoot, 'files', 'docs', '保留.txt'), 'utf8'),
+    '保留',
+  );
+
+  // 重复删除与未知文件：404。
+  expectError(
+    await context.request('DELETE', `/files/${fileId}`, { expectedRevision: adopted.fileRevision }),
+    404,
+  );
+  expectError(
+    await context.request('DELETE', '/files/ffffffff-0000-4000-8000-000000000001', {
+      expectedRevision: 1,
+    }),
+    404,
+  );
+
+  // 原件缺失：404，不删除元数据与缩略图。
+  await writeOriginal(context.projectRoot, 'docs/离线.md', '离线');
+  expectJson<{ newPaths: string[] }>(await context.request('GET', '/candidates'));
+  const adoptedMissing = expectJson<{ file: FileBody }>(
+    await context.request('POST', '/adopt', { relativePath: 'docs/离线.md', confirm: true }),
+  );
+  const missingId = adoptedMissing.file.fileId;
+  await fs.writeFile(
+    path.join(context.projectRoot, 'config', 'thumbnails', `${missingId}.png`),
+    'thumb-missing',
+  );
+  await fs.rm(path.join(context.projectRoot, 'files', 'docs', '离线.md'));
+  const missingMessage = expectError(
+    await context.request('DELETE', `/files/${missingId}`, {
+      expectedRevision: adoptedMissing.file.revision,
+    }),
+    404,
+  );
+  assert.match(missingMessage, /原件不存在/);
+  assert.ok(await fs.stat(path.join(context.projectRoot, 'data', 'docs', `${missingId}.json`)));
+  assert.ok(await fs.stat(path.join(context.projectRoot, 'config', 'thumbnails', `${missingId}.png`)));
+  expectJson<{ missingIds: string[] }>(await context.request('POST', '/refresh'));
+  const afterMissing = expectJson<StateBody>(await context.request('GET', '/state'));
+  assert.ok(afterMissing.files?.some((file) => file.fileId === missingId));
+  assert.ok(afterMissing.missingIds?.includes(missingId));
+});
+
+test('ProjectService.resolveDesktopFile 仅内部解析原件路径并沿用预览安全校验', async (t) => {
+  const context = await createTestContext(t);
+  const { fileId } = await initializeAndAdoptFile(context, 'docs/桌面.txt', '内容');
+  expectJson(await context.request('POST', '/close'));
+
+  const service = new ProjectService({ prisma: context.prisma, root: context.projectRoot });
+  try {
+    const resolved = await service.resolveDesktopFile(fileId);
+    assert.deepEqual(resolved, {
+      absolutePath: path.join(context.projectRoot, 'files', 'docs', '桌面.txt'),
+      relativePath: 'docs/桌面.txt',
+    });
+    await assert.rejects(
+      service.resolveDesktopFile('ffffffff-0000-4000-8000-000000000001'),
+      (error: unknown) => {
+        const failure = error as { statusCode?: number; code?: string };
+        return failure.statusCode === 404 && failure.code === 'FILE_NOT_FOUND';
+      },
+    );
+    // 缺失原件时同样拒绝，不返回任何路径。
+    await fs.rm(path.join(context.projectRoot, 'files', 'docs', '桌面.txt'));
+    await assert.rejects(
+      service.resolveDesktopFile(fileId),
+      (error: unknown) => (error as { code?: string }).code === 'FILE_NOT_FOUND',
+    );
+  } finally {
+    await service.close();
+  }
+
+  // 不存在对外 HTTP 路由暴露原件绝对路径。
+  const missingRoute = await context.request('POST', `/files/${fileId}/desktop`);
+  assert.equal(missingRoute.statusCode, 404);
+  assert.equal(missingRoute.body.includes(context.projectRoot), false);
+  // 服务关闭后 HTTP 请求按需重开项目。
+  const state = expectJson<StateBody>(await context.request('GET', '/state'));
+  assert.equal(state.status, 'ready');
 });

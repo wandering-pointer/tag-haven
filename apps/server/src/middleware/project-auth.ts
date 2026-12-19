@@ -1,61 +1,111 @@
 /**
- * 项目路由的访问边界：显式配置的项目访问密钥（Bearer）与业务路由就绪状态校验。
- * 密钥只从入口的环境变量读取后注入，不写日志、不进入响应。
+ * 项目路由的访问边界：固定的本机客户端标识与按请求选择项目根目录。
+ * 免密模式不再校验启动密钥；项目接口只接受本机回环且带固定客户端请求头的访问，
+ * 根目录由请求头或启动配置提供，不写日志、不进入错误响应，避免泄漏绝对路径。
  */
+import path from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { errorBody, HTTP_STATUS } from './local-boundary.js';
 
-/** 项目访问密钥的最小长度 */
-export const MIN_PROJECT_TOKEN_LENGTH = 16;
+/** 项目请求必须携带的客户端标识头 */
+export const PROJECT_CLIENT_HEADER = 'x-taghaven-client';
 
-/** 项目访问密钥允许的可见 ASCII 字符（不含空白） */
-const PROJECT_TOKEN_PATTERN = /^[\x21-\x7e]+$/;
+/** 客户端标识头的固定值 */
+export const PROJECT_CLIENT_HEADER_VALUE = '1';
 
-/** Authorization 头的前缀 */
-const BEARER_PREFIX = 'Bearer ';
+/** 可选的请求项目根目录头；值为 encodeURIComponent 后的绝对路径 */
+export const PROJECT_ROOT_HEADER = 'x-taghaven-root';
 
-/** 编码器：把字符串转为 UTF-8 字节，用于常量时间比较 */
-const TEXT_ENCODER = new TextEncoder();
+/** 已解析的项目根目录缓存：按请求对象保存，不挂到可序列化的请求属性上 */
+const resolvedRequestRoots = new WeakMap<object, string>();
 
-/** 判断密钥是否满足显式配置要求：长度足够且仅含可见 ASCII 字符 */
-export function isValidProjectToken(token: string | null | undefined): token is string {
-  return (
-    typeof token === 'string' &&
-    token.length >= MIN_PROJECT_TOKEN_LENGTH &&
-    PROJECT_TOKEN_PATTERN.test(token)
-  );
-}
-
-/** 常量时间比较两个字符串，避免根据耗时推断密钥 */
-function safeEqual(left: string, right: string): boolean {
-  const a = TEXT_ENCODER.encode(left);
-  const b = TEXT_ENCODER.encode(right);
-  const length = Math.max(a.length, b.length);
-  let diff = a.length ^ b.length;
-  for (let index = 0; index < length; index += 1) {
-    diff |= (a[index] ?? 0) ^ (b[index] ?? 0);
-  }
-  return diff === 0;
-}
-
-/** 校验 Authorization 头是否为合法的 Bearer 密钥 */
-export function isAuthorizedProjectRequest(header: string | undefined, token: string): boolean {
-  if (!header || !header.startsWith(BEARER_PREFIX)) return false;
-  const candidate = header.slice(BEARER_PREFIX.length);
-  if (candidate.length === 0 || /\s/.test(candidate)) return false;
-  return safeEqual(candidate, token);
-}
-
-/** 项目路由访问守卫的依赖 */
-export interface ProjectGuard {
-  /** 业务路由与项目根、密钥是否都已就绪 */
-  ready: boolean;
-  /** 有效的项目访问密钥；未就绪时可为 null */
-  token: string | null;
+/**
+ * 判断 Windows 绝对路径是否可用：只接受带盘符的绝对路径或 UNC 路径，
+ * 拒绝无盘符的根相对路径（如 `\foo`）与 `\\?\`、`\\.\` 设备命名空间路径。
+ */
+function isUsableWindowsRoot(root: string): boolean {
+  if (!path.win32.isAbsolute(root)) return false;
+  if (/^[A-Za-z]:[\\/]/.test(root)) return true;
+  return /^\\\\[^\\/?.][^\\/]*\\[^\\/]+/.test(root);
 }
 
 /**
- * 在根实例上注册项目前缀守卫：未就绪返回 503，密钥缺失或不匹配返回 401。
+ * 判断项目根目录配置是否可用：按本机规则必须是绝对路径。
+ * Windows 下拒绝根相对路径与设备路径；POSIX 下不接受 Windows 盘符或 UNC 写法。
+ */
+export function isUsableProjectRoot(root: string | null | undefined): root is string {
+  if (typeof root !== 'string') return false;
+  const trimmed = root.trim();
+  if (trimmed === '') return false;
+  if (process.platform === 'win32') {
+    return isUsableWindowsRoot(trimmed);
+  }
+  return path.posix.isAbsolute(trimmed);
+}
+
+/** 项目根解析结果：可用根、未提供根或请求头无效 */
+export type ProjectRootResolution =
+  | { kind: 'root'; root: string }
+  | { kind: 'missing' }
+  | { kind: 'invalid' };
+
+/**
+ * 解析项目根请求头。省略或空串使用默认根；显式值必须是一次
+ * encodeURIComponent 编码后的绝对路径。解析失败不返回任何路径片段。
+ */
+export function resolveProjectRootHeader(
+  rawHeader: string | string[] | undefined,
+  defaultRoot: string | null,
+): ProjectRootResolution {
+  if (rawHeader === undefined || rawHeader === '') {
+    if (isUsableProjectRoot(defaultRoot)) {
+      return { kind: 'root', root: defaultRoot.trim() };
+    }
+    return { kind: 'missing' };
+  }
+  // 重复或非法形态的请求头直接拒绝，不尝试拼接
+  if (typeof rawHeader !== 'string' || rawHeader.length === 0) {
+    return { kind: 'invalid' };
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawHeader);
+  } catch {
+    return { kind: 'invalid' };
+  }
+  if (/[\u0000-\u001f]/.test(decoded)) {
+    return { kind: 'invalid' };
+  }
+  const trimmed = decoded.trim();
+  if (!isUsableProjectRoot(trimmed)) {
+    return { kind: 'invalid' };
+  }
+  return { kind: 'root', root: trimmed };
+}
+
+/** 校验项目客户端标识头：必须是固定值 1，重复头与其它值一律拒绝 */
+export function hasProjectClientHeader(
+  rawHeader: string | string[] | undefined,
+): boolean {
+  return rawHeader === PROJECT_CLIENT_HEADER_VALUE;
+}
+
+/** 读取本次请求经守卫解析出的项目根目录；未解析时为 null */
+export function getRequestProjectRoot(request: object): string | null {
+  return resolvedRequestRoots.get(request) ?? null;
+}
+
+/** 项目路由守卫的依赖 */
+export interface ProjectGuard {
+  /** 项目路由是否已接入业务回调 */
+  ready: boolean;
+  /** 启动配置的默认项目根目录；未配置时为 null */
+  defaultRoot: string | null;
+}
+
+/**
+ * 在根实例上注册项目前缀守卫：未接入路由返回 503，缺少客户端标识返回 403，
+ * 根目录无效返回 400，没有可用根目录返回 503。通过后把解析出的根目录绑定到请求上。
  * 通过路径前缀匹配，因此即使尚未注册任何业务路由也能给出稳定状态码。
  */
 export function registerProjectGuard(
@@ -75,21 +125,38 @@ export function registerProjectGuard(
         .send(errorBody(HTTP_STATUS.badRequest, '请求路径编码无效'));
     }
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return undefined;
-    if (!guard.ready || !guard.token) {
+    // 跨域预检交给 CORS 处理，且已由本机边界限制为可信回环来源
+    if (request.method === 'OPTIONS') return undefined;
+    if (!guard.ready) {
+      return reply
+        .status(HTTP_STATUS.serviceUnavailable)
+        .send(errorBody(HTTP_STATUS.serviceUnavailable, '项目服务未就绪'));
+    }
+    if (!hasProjectClientHeader(request.headers[PROJECT_CLIENT_HEADER])) {
+      return reply
+        .status(HTTP_STATUS.forbidden)
+        .send(errorBody(HTTP_STATUS.forbidden, '仅允许本机客户端访问项目接口'));
+    }
+    const resolution = resolveProjectRootHeader(
+      request.headers[PROJECT_ROOT_HEADER],
+      guard.defaultRoot,
+    );
+    if (resolution.kind === 'invalid') {
+      return reply
+        .status(HTTP_STATUS.badRequest)
+        .send(errorBody(HTTP_STATUS.badRequest, '项目目录参数无效'));
+    }
+    if (resolution.kind === 'missing') {
       return reply
         .status(HTTP_STATUS.serviceUnavailable)
         .send(
           errorBody(
             HTTP_STATUS.serviceUnavailable,
-            '项目服务未就绪，请先配置项目根目录与访问密钥',
+            '项目服务未就绪，请先选择项目目录或配置默认项目根目录',
           ),
         );
     }
-    if (!isAuthorizedProjectRequest(request.headers.authorization, guard.token)) {
-      return reply
-        .status(HTTP_STATUS.unauthorized)
-        .send(errorBody(HTTP_STATUS.unauthorized, '访问密钥无效'));
-    }
+    resolvedRequestRoots.set(request, resolution.root);
     return undefined;
   });
 }

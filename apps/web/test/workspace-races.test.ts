@@ -2,7 +2,7 @@
  * 真实项目模式的异步一致性与数据隔离回归。
  *
  * 用可手动放行的假适配器驱动 `useWorkspaceReal`，专门制造「后一个响应比前一个晚到」的局面：
- * 查询迟到、详情切换后预览迟到、连接断开后迟到、切换模式后迟到、切换项目后迟到。
+ * 查询迟到、详情切换后预览迟到、连接断开后迟到、切换模式后迟到、切换项目根后迟到。
  *
  * 这份文件同时记录当前实现的已知缺陷：断言写成「应满足的正确行为」，因此在缺陷修好之前
  * 相关用例会失败（见各用例上的说明）。本任务只测试、不改实现。
@@ -21,8 +21,11 @@ import { useWorkspaceReal } from '../src/workspace/useWorkspaceReal';
 import { useWorkspace } from '../src/workspace/useWorkspace';
 import type { PreviewState } from '../src/workspace/types';
 
-/** 测试用项目访问密钥（占位，不是真实密钥）。 */
-const TOKEN = 'race-test-project-token-123456';
+/** 项目 A 的项目根（占位绝对路径，不是真实目录）。 */
+const ROOT_A = 'C:\\Projects\\race-project-a';
+
+/** 项目 B 的项目根（占位绝对路径，不是真实目录）。 */
+const ROOT_B = 'C:\\Projects\\race-project-b';
 
 /** 项目 A 的标识。 */
 const PROJECT_A = 'aaaaaaaa-0000-4000-8000-000000000001';
@@ -68,16 +71,29 @@ interface PendingRequest {
   path: string;
   /** 请求体。 */
   body: unknown;
+  /** 请求携带的客户端标识头。 */
+  client: unknown;
+  /** 请求携带的项目根头。 */
+  root: unknown;
   /** 放行：返回成功响应。 */
   resolve: (data: unknown) => void;
   /** 放行：按 HTTP 状态码失败。 */
   reject: (status: number, message: string) => void;
 }
 
+/** 按名称不区分大小写地读取请求头。 */
+function headerOf(config: InternalAxiosRequestConfig, name: string): unknown {
+  const headers = config.headers as unknown as Record<string, unknown>;
+  const key = Object.keys(headers).find((item) => item.toLowerCase() === name);
+  return key === undefined ? undefined : headers[key];
+}
+
 /** 可手动放行的假后端。 */
 interface FakeBackend {
   /** 被拦下的请求，按到达顺序。 */
   pending: PendingRequest[];
+  /** 所有到达过的请求的路径、项目请求头与请求体。 */
+  requests: Array<{ path: string; client: unknown; root: unknown; body: unknown }>;
   /** 立即响应：下一次匹配的请求直接返回。 */
   replyNext: (path: string, data: unknown) => void;
   /** 取出最早一个被拦下的请求；没有时抛错。 */
@@ -109,11 +125,15 @@ function buildError(config: InternalAxiosRequestConfig, status: number, message:
 /** 装上假适配器：默认拦下所有请求，等待手动放行。 */
 function installFakeBackend(): FakeBackend {
   const pending: PendingRequest[] = [];
+  const requests: Array<{ path: string; client: unknown; root: unknown; body: unknown }> = [];
   const immediate = new Map<string, unknown>();
 
   const adapter: AxiosAdapter = (config: InternalAxiosRequestConfig) => {
     const path = `${config.url ?? ''}`;
     const body = config.data === undefined ? undefined : JSON.parse(String(config.data));
+    const client = headerOf(config, 'x-taghaven-client');
+    const root = headerOf(config, 'x-taghaven-root');
+    requests.push({ path, client, root, body });
     const preset = immediate.get(path);
     if (preset !== undefined) {
       immediate.delete(path);
@@ -123,6 +143,8 @@ function installFakeBackend(): FakeBackend {
       pending.push({
         path,
         body,
+        client,
+        root,
         resolve(data) {
           resolvePromise(buildResponse(config, data, 200));
         },
@@ -146,6 +168,7 @@ function installFakeBackend(): FakeBackend {
 
   return {
     pending,
+    requests,
     replyNext(path, data) {
       immediate.set(path, data);
     },
@@ -174,7 +197,7 @@ function manifestOf(projectId: string, name: string) {
     createdAt: '2025-01-01T00:00:00Z',
     updatedAt: '2025-01-01T00:00:00Z',
     name,
-    tags: [{ id: TAG_ID, name: '重要', retired: false }],
+    tags: [{ id: TAG_ID, name: '重要' }],
     groups: [],
   };
 }
@@ -189,7 +212,7 @@ function fileOf(projectId: string, fileId: string, name: string) {
     updatedAt: '2025-01-01T00:00:00Z',
     fileId,
     relativePath: name,
-    tagIds: [],
+    tags: [],
     present: true,
   };
 }
@@ -207,7 +230,6 @@ function itemOf(projectId: string, fileId: string, name: string) {
     modifiedAt: '2025-01-01T00:00:00Z',
     present: true,
     previewable: true,
-    tagIds: [],
     tags: [],
   };
 }
@@ -278,9 +300,16 @@ describe('真实模式：迟到的查询响应', () => {
       itemOf(PROJECT_A, FILE_A2, '乙.txt'),
     ]));
     backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '甲的内容'));
-    await real.connect(TOKEN);
+    await real.connect(ROOT_A);
     assert.equal(real.phase.value, 'ready');
     assert.equal(real.visibleCount.value, 2);
+    assert.equal(
+      backend.requests.every(
+        (item) => item.client === '1' && item.root === encodeURIComponent(ROOT_A),
+      ),
+      true,
+      '每个项目请求都带客户端标识与当前项目根头',
+    );
 
     // 用户先输入「甲」，再改成「乙」：两个查询都在途
     real.queryText.value = '甲';
@@ -317,7 +346,7 @@ describe('真实模式：迟到的查询响应', () => {
     backend.replyNext(STATE_PATH, stateOf(PROJECT_A, '项目 A', [fileOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [itemOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '甲的内容'));
-    await real.connect(TOKEN);
+    await real.connect(ROOT_A);
 
     real.queryText.value = '甲';
     await settle(2);
@@ -357,7 +386,7 @@ describe('真实模式：详情切换后的预览', () => {
       itemOf(PROJECT_A, FILE_A2, '乙.txt'),
     ]));
     backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '甲的内容'));
-    await real.connect(TOKEN);
+    await real.connect(ROOT_A);
     await settle();
     assert.equal(real.preview.value.kind, 'ready');
 
@@ -391,7 +420,7 @@ describe('真实模式：详情切换后的预览', () => {
       itemOf(PROJECT_A, FILE_A2, '乙.txt'),
     ]));
     backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '初始内容'));
-    await real.connect(TOKEN);
+    await real.connect(ROOT_A);
     await settle();
     assert.equal(real.activeFileId.value, FILE_A1, '详情停在第一行');
 
@@ -447,7 +476,7 @@ describe('真实模式：后端断开与迟到响应', () => {
     backend.replyNext(STATE_PATH, stateOf(PROJECT_A, '项目 A', [fileOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [itemOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '甲的内容'));
-    await real.connect(TOKEN);
+    await real.connect(ROOT_A);
     await settle();
     assert.equal(real.phase.value, 'ready');
 
@@ -474,14 +503,14 @@ describe('真实模式：后端断开与迟到响应', () => {
     assert.match(real.failure.value, /未就绪/, '断开原因不应被迟到响应清掉');
   });
 
-  it('断开后不保留已载入的列表、清单与认证信息', async () => {
+  it('断开后不保留已载入的列表、清单与项目信息', async () => {
     const backend = installFakeBackend();
     const real = useWorkspaceReal();
 
     backend.replyNext(STATE_PATH, stateOf(PROJECT_A, '项目 A', [fileOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [itemOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '甲的内容'));
-    await real.connect(TOKEN);
+    await real.connect(ROOT_A);
     await settle();
     assert.equal(real.rows.value.length, 1);
     assert.equal(real.lexicon.tags.value.length, 1);
@@ -510,7 +539,7 @@ describe('真实模式：后端断开与迟到响应', () => {
     backend.replyNext(STATE_PATH, stateOf(PROJECT_A, '项目 A', [fileOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [itemOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '甲的内容'));
-    await real.connect(TOKEN);
+    await real.connect(ROOT_A);
     await settle();
 
     // 一个批量赋标在途
@@ -543,14 +572,14 @@ describe('真实模式：后端断开与迟到响应', () => {
     assert.deepEqual(real.lexicon.tags.value, [], '旧写响应不应回写清单');
   });
 
-  it('切换项目后，旧会话的赋标响应不会写进新项目', async () => {
+  it('切换项目根后，旧会话的赋标响应不会写进新项目', async () => {
     const backend = installFakeBackend();
     const real = useWorkspaceReal();
 
     backend.replyNext(STATE_PATH, stateOf(PROJECT_A, '项目 A', [fileOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [itemOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '甲的内容'));
-    await real.connect(TOKEN);
+    await real.connect(ROOT_A);
     await settle();
 
     // 项目 A 的赋标在途
@@ -559,10 +588,13 @@ describe('真实模式：后端断开与迟到响应', () => {
     await settle(2);
     const staleAssign = backend.take('/project/assign');
 
-    // 改用项目 B 的密钥重新连接
-    const connecting = real.connect('another-project-token-123456');
+    // 改用项目 B 的绝对路径重新连接
+    const connecting = real.connect(ROOT_B);
     await settle(2);
-    backend.take(STATE_PATH).resolve(stateOf(PROJECT_B, '项目 B', [fileOf(PROJECT_B, FILE_B1, '丙.txt')]));
+    const stateB = backend.take(STATE_PATH);
+    assert.equal(stateB.client, '1');
+    assert.equal(stateB.root, encodeURIComponent(ROOT_B), '新项目请求带新的项目根头');
+    stateB.resolve(stateOf(PROJECT_B, '项目 B', [fileOf(PROJECT_B, FILE_B1, '丙.txt')]));
     await settle(2);
     backend.take(QUERY_PATH).resolve(pageOf(PROJECT_B, [itemOf(PROJECT_B, FILE_B1, '丙.txt')]));
     await connecting;
@@ -593,8 +625,7 @@ describe('真实模式：切换模式与切换项目', () => {
     backend.replyNext(STATE_PATH, stateOf(PROJECT_A, '项目 A', [fileOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [itemOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '甲的内容'));
-    switcher.tokenDraft.value = TOKEN;
-    await switcher.connectReal();
+    await switcher.openProject(ROOT_A);
     assert.equal(switcher.mode.value, 'real');
     assert.deepEqual(switcher.workspace.value.rows.value.map((row) => row.id), [FILE_A1]);
 
@@ -620,23 +651,25 @@ describe('真实模式：切换模式与切换项目', () => {
     );
   });
 
-  it('改用另一个密钥连接后，旧项目的迟到响应不会写进新项目', async () => {
+  it('改用另一个项目根连接后，旧项目的迟到响应不会写进新项目', async () => {
     const backend = installFakeBackend();
     const real = useWorkspaceReal();
 
     backend.replyNext(STATE_PATH, stateOf(PROJECT_A, '项目 A', [fileOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [itemOf(PROJECT_A, FILE_A1, '甲.txt')]));
     backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '甲的内容'));
-    await real.connect(TOKEN);
+    await real.connect(ROOT_A);
     assert.deepEqual(real.rows.value.map((row) => row.id), [FILE_A1]);
 
-    // 项目 A 的查询在途，同时用户改用项目 B 的密钥重新连接
+    // 项目 A 的查询在途，同时用户改用项目 B 的绝对路径重新连接
     real.queryText.value = '甲';
     await settle(2);
     const staleQuery = backend.take(QUERY_PATH);
-    const connecting = real.connect('another-project-token-123456');
+    const connecting = real.connect(ROOT_B);
     await settle(2);
-    backend.take(STATE_PATH).resolve(stateOf(PROJECT_B, '项目 B', [fileOf(PROJECT_B, FILE_B1, '丙.txt')]));
+    const stateBRequest = backend.take(STATE_PATH);
+    assert.equal(stateBRequest.root, encodeURIComponent(ROOT_B));
+    stateBRequest.resolve(stateOf(PROJECT_B, '项目 B', [fileOf(PROJECT_B, FILE_B1, '丙.txt')]));
     await settle(2);
     backend.take(QUERY_PATH).resolve(pageOf(PROJECT_B, [itemOf(PROJECT_B, FILE_B1, '丙.txt')]));
     await connecting;
@@ -652,5 +685,223 @@ describe('真实模式：切换模式与切换项目', () => {
       [FILE_B1],
       '项目 A 的迟到响应不应写进项目 B',
     );
+  });
+});
+
+describe('项目选择：免密打开、切换、桌面选择目录与重试', () => {
+  it('打开默认项目不发项目根头，关闭后回到未连接并清空数据', async () => {
+    const backend = installFakeBackend();
+    const switcher = useWorkspace();
+    assert.equal(switcher.phase.value, 'idle');
+    assert.equal(switcher.projectName.value, '未连接项目');
+    assert.equal(switcher.projectPath.value, '');
+
+    backend.replyNext(
+      STATE_PATH,
+      stateOf(PROJECT_A, '项目 A', [fileOf(PROJECT_A, FILE_A1, '甲.txt')]),
+    );
+    backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [itemOf(PROJECT_A, FILE_A1, '甲.txt')]));
+    backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '甲的内容'));
+
+    await switcher.openDefaultProject();
+    assert.equal(switcher.phase.value, 'ready');
+    assert.equal(switcher.projectName.value, '项目 A');
+    assert.equal(switcher.projectPath.value, '');
+    assert.equal(switcher.locationDraft.value, '');
+    assert.equal(switcher.real.value?.projectRoot.value, null);
+    assert.equal(
+      backend.requests.length > 0 &&
+        backend.requests.every((item) => item.client === '1' && item.root === undefined),
+      true,
+      '使用默认根时不带项目根头，但每个请求都带客户端标识',
+    );
+
+    switcher.closeProject();
+    assert.equal(switcher.phase.value, 'idle');
+    assert.equal(switcher.projectName.value, '未连接项目');
+    assert.equal(switcher.projectPath.value, '');
+    assert.equal(switcher.real.value?.projectRoot.value, null);
+    assert.equal(switcher.workspace.value.rows.value.length, 0);
+    assert.equal(switcher.failure.value, '');
+  });
+
+  it('桌面桥接选择目录只填入输入框，确认后按绝对路径打开；取消与浏览器返回 null', async () => {
+    const backend = installFakeBackend();
+    (globalThis as { window?: unknown }).window = {
+      tagHaven: {
+        getServerPort: () => Promise.resolve('4000'),
+        selectProjectDirectory: () => Promise.resolve(ROOT_B),
+      },
+    };
+    const switcher = useWorkspace();
+
+    backend.replyNext(
+      STATE_PATH,
+      stateOf(PROJECT_A, '项目 B 显示名', [fileOf(PROJECT_A, FILE_A1, '甲.txt')]),
+    );
+    backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [itemOf(PROJECT_A, FILE_A1, '甲.txt')]));
+    backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '甲的内容'));
+
+    const picked = await switcher.pickProjectDirectory();
+    assert.equal(picked, ROOT_B);
+    assert.equal(switcher.locationDraft.value, ROOT_B, '选择后只填入输入框，不自动打开');
+    assert.equal(switcher.phase.value, 'idle');
+
+    await switcher.openProject();
+    assert.equal(switcher.phase.value, 'ready');
+    assert.equal(switcher.projectPath.value, ROOT_B);
+    assert.equal(switcher.projectName.value, '项目 B 显示名');
+    assert.equal(switcher.real.value?.projectRoot.value, ROOT_B);
+    assert.equal(
+      backend.requests.every((item) => item.root === encodeURIComponent(ROOT_B)),
+      true,
+      '打开指定目录后所有请求带该绝对路径的项目根头',
+    );
+
+    (globalThis as { window?: unknown }).window = {
+      tagHaven: {
+        getServerPort: () => Promise.resolve('4000'),
+        selectProjectDirectory: () => Promise.resolve(null),
+      },
+    };
+    assert.equal(await switcher.pickProjectDirectory(), null, '用户取消选择返回 null');
+    assert.equal(switcher.locationDraft.value, ROOT_B, '取消不覆盖已有输入');
+
+    delete (globalThis as { window?: unknown }).window;
+    assert.equal(await switcher.pickProjectDirectory(), null, '普通浏览器没有桌面选择能力');
+  });
+
+  it('连接失败后保留所选项目根，重试使用同一根并恢复', async () => {
+    let failNextRequest = true;
+    apiClient.defaults.adapter = (config: InternalAxiosRequestConfig) => {
+      if (config.url === STATE_PATH) {
+        if (failNextRequest) {
+          return Promise.reject(buildError(config, 503, '未配置默认项目根，请选择项目目录'));
+        }
+        return Promise.resolve(
+          buildResponse(config, stateOf(PROJECT_A, '项目 A', [fileOf(PROJECT_A, FILE_A1, '甲.txt')]), 200),
+        );
+      }
+      if (config.url === QUERY_PATH) {
+        return Promise.resolve(
+          buildResponse(config, pageOf(PROJECT_A, [itemOf(PROJECT_A, FILE_A1, '甲.txt')]), 200),
+        );
+      }
+      if (config.url === previewPath(FILE_A1)) {
+        return Promise.resolve(
+          buildResponse(config, previewOf(FILE_A1, '甲.txt', '甲的内容'), 200),
+        );
+      }
+      return Promise.reject(buildError(config, 404, '接口不存在'));
+    };
+    const switcher = useWorkspace();
+
+    await switcher.openProject(ROOT_A);
+    assert.equal(switcher.phase.value, 'failed');
+    assert.match(switcher.failure.value, /未配置默认项目根/);
+    assert.equal(switcher.real.value?.projectRoot.value, ROOT_A, '失败后保留尝试的项目根');
+    assert.equal(switcher.workspace.value.rows.value.length, 0);
+
+    failNextRequest = false;
+    await switcher.retry();
+    assert.equal(switcher.phase.value, 'ready', switcher.failure.value);
+    assert.deepEqual(
+      switcher.workspace.value.rows.value.map((row) => row.id),
+      [FILE_A1],
+      '重试使用同一项目根并恢复数据',
+    );
+  });
+});
+
+describe('真实模式：目录、无标签与默认排序的查询参数', () => {
+  it('默认根目录与原件修改时间降序；切换目录、无标签后重跑查询并回到第一页', async () => {
+    const backend = installFakeBackend();
+    const real = useWorkspaceReal();
+
+    backend.replyNext(
+      STATE_PATH,
+      stateOf(PROJECT_A, '项目 A', [
+        fileOf(PROJECT_A, FILE_A1, '报告/甲.txt'),
+        fileOf(PROJECT_A, FILE_A2, '报告/2025/乙.txt'),
+      ]),
+    );
+    backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, []));
+    await real.connect(ROOT_A);
+    await settle();
+
+    const queryBodies = (): Array<Record<string, unknown>> =>
+      backend.requests
+        .filter((item) => item.path === QUERY_PATH)
+        .map((item) => item.body as Record<string, unknown>);
+
+    const initial = queryBodies()[0];
+    assert.equal(initial?.space, '', '默认传根目录空串');
+    assert.equal(initial?.sortBy, 'modifiedAt', '默认按原件修改时间排序');
+    assert.equal(initial?.sortOrder, 'desc');
+    assert.equal(initial?.untagged, undefined, '默认不带无标签筛选');
+    assert.equal(real.selectedSpace.value, '');
+    assert.equal(real.untagged.value, false);
+
+    // 选中目录：请求带该目录路径，返回结果按当前目录截去前缀。
+    real.selectedSpace.value = '报告';
+    await settle(2);
+    const directoryQuery = backend.take(QUERY_PATH);
+    const directoryBody = directoryQuery.body as Record<string, unknown>;
+    assert.equal(directoryBody.space, '报告');
+    assert.equal(directoryBody.untagged, undefined);
+    const directItem = {
+      ...itemOf(PROJECT_A, FILE_A1, '甲.txt'),
+      relativePath: '报告/甲.txt',
+      directory: '报告',
+      previewable: false,
+    };
+    const nestedItem = {
+      ...itemOf(PROJECT_A, FILE_A2, '乙.txt'),
+      relativePath: '报告/2025/乙.txt',
+      directory: '报告/2025',
+      previewable: false,
+    };
+    directoryQuery.resolve(pageOf(PROJECT_A, [directItem, nestedItem]));
+    await settle();
+    const directRow = real.rows.value.find((row) => row.id === FILE_A1);
+    const nestedRow = real.rows.value.find((row) => row.id === FILE_A2);
+    assert.equal(directRow?.spaceText, '当前目录', '所选目录直属文件显示当前目录');
+    assert.equal(directRow?.relativePath, '报告/甲.txt', '保留完整相对路径');
+    assert.equal(nestedRow?.spaceText, '2025', '后代文件显示相对所选目录的剩余路径');
+    assert.equal(nestedRow?.relativePath, '报告/2025/乙.txt');
+
+    // 翻到第 2 页后再开无标签：页码回到 1，并带上 untagged: true。
+    real.browse({ mode: 'pages', pageSize: 1, page: 2 });
+    await settle(2);
+    const pagedQuery = backend.take(QUERY_PATH);
+    assert.equal((pagedQuery.body as Record<string, unknown>).offset, 1);
+    pagedQuery.resolve(pageOf(PROJECT_A, [directItem, nestedItem]));
+    await settle();
+
+    real.setUntagged(true);
+    await settle(2);
+    const untaggedQuery = backend.take(QUERY_PATH);
+    const untaggedBody = untaggedQuery.body as Record<string, unknown>;
+    assert.equal(untaggedBody.untagged, true);
+    assert.equal(untaggedBody.space, '报告');
+    assert.equal(untaggedBody.offset, 0, '切换无标签筛选后回到第一页');
+    untaggedQuery.resolve(pageOf(PROJECT_A, []));
+    await settle();
+    assert.equal(real.untagged.value, true);
+    assert.equal(real.visibleCount.value, 0);
+
+    // 换项目根：目录回到根目录，无标签筛选关闭。
+    backend.replyNext(
+      STATE_PATH,
+      stateOf(PROJECT_B, '项目 B', [fileOf(PROJECT_B, FILE_B1, '丙.txt')]),
+    );
+    backend.replyNext(QUERY_PATH, pageOf(PROJECT_B, []));
+    await real.connect(ROOT_B);
+    await settle();
+    assert.equal(real.selectedSpace.value, '', '换项目后回到根目录');
+    assert.equal(real.untagged.value, false, '换项目后关闭无标签筛选');
+    const lastBody = queryBodies().at(-1);
+    assert.equal(lastBody?.space, '');
+    assert.equal(lastBody?.untagged, undefined);
   });
 });

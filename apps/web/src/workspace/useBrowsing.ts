@@ -1,0 +1,96 @@
+/**
+ * 文件列表的浏览状态：排序、分页与无限滚动。
+ * WorkspaceView 持有实际状态并传给 FileList；FileList 只读取 `browsing`，
+ * 通过 `browse` 事件提交要改动的字段，不直接修改状态。
+ */
+
+/** 排序字段：名称、大小、原件修改时间、业务更新时间、路径与文件类型。 */
+export type BrowsingSortBy = 'name' | 'size' | 'modifiedAt' | 'updatedAt' | 'path' | 'type';
+
+/** 排序方向：升序或降序。 */
+export type BrowsingSortOrder = 'asc' | 'desc';
+
+/** 浏览方式：无限滚动或分页。 */
+export type BrowsingMode = 'infinite' | 'pages';
+
+/** 文件列表的浏览状态；页码从 1 开始。 */
+export interface BrowsingState {
+  /** 排序字段。 */
+  sortBy: BrowsingSortBy;
+  /** 排序方向。 */
+  sortOrder: BrowsingSortOrder;
+  /** 浏览方式。 */
+  mode: BrowsingMode;
+  /** 当前页码，从 1 开始。 */
+  page: number;
+  /** 满足条件的文件总数。 */
+  total: number;
+  /** 每页条数。 */
+  pageSize: number;
+}
+
+/** 排序字段选项与中文标签。 */
+export const BROWSING_SORT_OPTIONS: ReadonlyArray<{ value: BrowsingSortBy; label: string }> = [
+  { value: 'updatedAt', label: '更新时间' },
+  { value: 'modifiedAt', label: '修改时间' },
+  { value: 'name', label: '名称' },
+  { value: 'size', label: '大小' },
+  { value: 'path', label: '路径' },
+  { value: 'type', label: '类型' },
+];
+
+/** 默认每页条数，与列表默认载入条数保持一致。 */
+export const DEFAULT_BROWSING_PAGE_SIZE = 50;
+
+/** 分页可选每页条数。 */
+export const BROWSING_PAGE_SIZE_OPTIONS: readonly number[] = [20, DEFAULT_BROWSING_PAGE_SIZE, 100];
+
+/** 排序方向的中文文案。 */
+export const BROWSING_SORT_ORDER_LABELS: Readonly<Record<BrowsingSortOrder, string>> = {
+  asc: '升序',
+  desc: '降序',
+};
+
+/** 默认浏览状态：按原件修改时间降序、无限滚动、第一页、每页 50 条。 */
+export const DEFAULT_BROWSING_STATE: Readonly<BrowsingState> = Object.freeze({
+  sortBy: 'modifiedAt',
+  sortOrder: 'desc',
+  mode: 'infinite',
+  page: 1,
+  total: 0,
+  pageSize: DEFAULT_BROWSING_PAGE_SIZE,
+});
+
+/** 判断字符串是否是受支持的排序字段，用于表单值的收窄。 */
+export function isBrowsingSortBy(value: string): value is BrowsingSortBy {
+  return BROWSING_SORT_OPTIONS.some((option) => option.value === value);
+}
+
+/** 按总数与每页条数计算总页数；没有数据时仍算第 1 页，每页条数无效时回退默认值。 */
+export function pageCountOf(total: number, pageSize: number): number {
+  const safeTotal = Number.isFinite(total) && total > 0 ? total : 0;
+  const safeSize =
+    Number.isFinite(pageSize) && pageSize > 0
+      ? Math.floor(pageSize)
+      : DEFAULT_BROWSING_PAGE_SIZE;
+  return Math.max(1, Math.ceil(safeTotal / safeSize));
+}
+
+/** 把页码收窄到 1 到总页数之间；无效页码按第 1 页处理。 */
+export function clampPage(page: number, totalPages: number): number {
+  const safePages = Number.isFinite(totalPages) ? Math.max(1, Math.floor(totalPages)) : 1;
+  const safePage = Number.isFinite(page) ? Math.floor(page) : 1;
+  return Math.min(Math.max(1, safePage), safePages);
+}
+
+/** 分页下拉可选的每页条数；当前值不在默认档位里时补进列表，避免下拉显示为空。 */
+export function pageSizeOptionsOf(currentPageSize: number): number[] {
+  const size =
+    Number.isFinite(currentPageSize) && currentPageSize > 0
+      ? Math.floor(currentPageSize)
+      : DEFAULT_BROWSING_PAGE_SIZE;
+  if (BROWSING_PAGE_SIZE_OPTIONS.includes(size)) {
+    return [...BROWSING_PAGE_SIZE_OPTIONS];
+  }
+  return [...BROWSING_PAGE_SIZE_OPTIONS, size].sort((left, right) => left - right);
+}

@@ -4,6 +4,21 @@
  */
 export const APP_NAME = 'TagHaven';
 
+/** 只将常见文档与媒体交给系统关联程序，不开放脚本、快捷方式和宏文档。 */
+const SYSTEM_OPEN_EXTENSIONS = new Set([
+  'txt', 'md', 'log', 'csv', 'pdf', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp',
+  'png', 'apng', 'jpg', 'jpeg', 'jpe', 'jfif', 'gif', 'webp', 'bmp', 'avif', 'ico',
+  'tif', 'tiff', 'heic', 'heif', 'mp3', 'wav', 'flac', 'aac', 'm4a', 'ogg', 'opus',
+  'mp4', 'm4v', 'mkv', 'avi', 'mov', 'webm', 'wmv', 'mpeg', 'mpg',
+]);
+
+/** 界面与服务共用末尾扩展名规则；服务只检查核验后的项目相对路径。 */
+export function canOpenDocument(relativePath: string): boolean {
+  const name = relativePath.split(/[\\/]/).pop() ?? '';
+  const dot = name.lastIndexOf('.');
+  return dot > 0 && !name.includes(':') && SYSTEM_OPEN_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
+}
+
 export interface HealthInfo {
   status: 'ok';
   app: string;

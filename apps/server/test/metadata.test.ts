@@ -5,9 +5,11 @@ import {
   METADATA_FORMAT_VERSION,
   MetadataValidationError,
   normalizeDisplayName,
+  normalizeFileTags,
   normalizeName,
   parseFileMetadata,
   parseProjectManifest,
+  parseTagColor,
   serializeFileMetadata,
   serializeProjectManifest,
   deserializeFileMetadata,
@@ -29,7 +31,7 @@ const TAG_IMPORTANT = 'aaaaaaaa-0000-4000-8000-000000000001';
 /** 测试用标签标识：报告（在用）。 */
 const TAG_REPORT = 'aaaaaaaa-0000-4000-8000-000000000002';
 
-/** 测试用标签标识：旧标签（已停用）。 */
+/** 测试用标签标识：旧标签（已从清单删除，仅见于旧清单兼容测试）。 */
 const TAG_RETIRED = 'aaaaaaaa-0000-4000-8000-000000000003';
 
 /** 测试用快捷组标识。 */
@@ -60,9 +62,8 @@ function createManifest(overrides: Partial<ProjectManifest> = {}): ProjectManife
     updatedAt: CANONICAL_TIME,
     name: '示例项目',
     tags: [
-      { id: TAG_IMPORTANT, name: '重要', retired: false },
-      { id: TAG_REPORT, name: '报告', retired: false },
-      { id: TAG_RETIRED, name: '旧标签', retired: true },
+      { id: TAG_IMPORTANT, name: '重要' },
+      { id: TAG_REPORT, name: '报告' },
     ],
     groups: [{ id: GROUP_ID, name: '常用', tagIds: [TAG_REPORT, TAG_IMPORTANT] }],
     ...overrides,
@@ -79,7 +80,7 @@ function createFile(overrides: Partial<FileMetadata> = {}): FileMetadata {
     updatedAt: CANONICAL_TIME,
     fileId: FILE_ID_A,
     relativePath: 'docs/报告.pdf',
-    tagIds: [TAG_IMPORTANT],
+    tags: ['重要'],
     observation: {
       sizeBytes: '1024',
       modifiedAt: CANONICAL_TIME,
@@ -153,7 +154,7 @@ test('parseProjectManifest 规范化有效清单且不修改入参', () => {
   assert.equal(parsed.groups[0]?.name, '常用');
   assert.deepEqual(parsed.groups[0]?.tagIds, [TAG_REPORT, TAG_IMPORTANT], '组内顺序应保持展示顺序');
   assert.equal(parsed.formatVersion, METADATA_FORMAT_VERSION);
-  assert.deepEqual(parsed.tags[2], { id: TAG_RETIRED, name: '旧标签', retired: true });
+  assert.deepEqual(parsed.tags[1], { id: TAG_REPORT, name: '报告' });
   assert.deepEqual(validateProjectManifest(parsed), []);
 });
 
@@ -167,7 +168,9 @@ test('serializeProjectManifest 输出可读缩进 JSON 并可往返', () => {
   const manifest = parseProjectManifest(createManifest());
   const text = serializeProjectManifest(manifest);
 
-  assert.ok(text.startsWith('{\n  "formatVersion": 1,\n'), '应使用 2 空格缩进');
+  assert.ok(text.startsWith('{\n  "formatVersion": 2,\n'), '应使用 2 空格缩进');
+  assert.ok(text.includes('"tagIds": ['), '清单快捷组仍以标签标识引用预设');
+  assert.equal(text.includes('"retired"'), false, '新写出的清单不再包含停用标记');
   assert.ok(text.endsWith('\n'));
   assert.deepEqual(JSON.parse(text), manifest);
   assert.deepEqual(deserializeProjectManifest(text), manifest);
@@ -184,7 +187,7 @@ test('deserializeProjectManifest 对非法 JSON 与非法结构抛出 MetadataVa
   assert.ok(captureIssues(() => deserializeProjectManifest('{')).length > 0);
   assert.ok(captureIssues(() => deserializeProjectManifest('[]')).length > 0);
   assert.ok(captureIssues(() => deserializeProjectManifest('null')).length > 0);
-  const wrongVersion = createManifest({ formatVersion: 2 });
+  const wrongVersion = createManifest({ formatVersion: 1 });
   assert.ok(captureIssues(() => deserializeProjectManifest(JSON.stringify(wrongVersion))).length > 0);
 });
 
@@ -204,7 +207,7 @@ test('parseProjectManifest 拒绝缺失字段、未知字段与错误类型，�
 });
 
 test('parseProjectManifest 校验格式代次、修订号与 UUID', () => {
-  assert.ok(captureIssues(() => parseProjectManifest(createManifest({ formatVersion: 2 }))).length > 0);
+  assert.ok(captureIssues(() => parseProjectManifest(createManifest({ formatVersion: 3 }))).length > 0);
   for (const revision of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
     const issues = captureIssues(() => parseProjectManifest(createManifest({ revision })));
     assert.ok(hasIssueAt(issues, '$.revision'));
@@ -242,11 +245,11 @@ test('parseProjectManifest 拒绝空项目名与控制字符', () => {
   assert.ok(captureIssues(() => parseProjectManifest(createManifest({ name: 1 as unknown as string }))).length > 0);
 });
 
-test('parseProjectManifest 检查标签标识唯一与在用标签名唯一', () => {
+test('parseProjectManifest 检查标签标识唯一与标签名唯一', () => {
   const duplicateId = createManifest({
     tags: [
-      { id: TAG_IMPORTANT, name: '重要', retired: false },
-      { id: TAG_IMPORTANT.toUpperCase(), name: '报告', retired: false },
+      { id: TAG_IMPORTANT, name: '重要' },
+      { id: TAG_IMPORTANT.toUpperCase(), name: '报告' },
     ],
   });
   const idIssues = captureIssues(() => parseProjectManifest(duplicateId));
@@ -254,55 +257,50 @@ test('parseProjectManifest 检查标签标识唯一与在用标签名唯一', ()
 
   const duplicateName = createManifest({
     tags: [
-      { id: TAG_IMPORTANT, name: '重要', retired: false },
-      { id: TAG_REPORT, name: ' 重要 ', retired: false },
+      { id: TAG_IMPORTANT, name: '重要' },
+      { id: TAG_REPORT, name: ' 重要 ' },
     ],
   });
   assert.ok(hasIssueAt(captureIssues(() => parseProjectManifest(duplicateName)), '$.tags[1].name'));
 
   const fullWidthDuplicate = createManifest({
     tags: [
-      { id: TAG_IMPORTANT, name: 'abc', retired: false },
-      { id: TAG_REPORT, name: 'ＡＢＣ', retired: false },
+      { id: TAG_IMPORTANT, name: 'abc' },
+      { id: TAG_REPORT, name: 'ＡＢＣ' },
     ],
   });
   assert.ok(hasIssueAt(captureIssues(() => parseProjectManifest(fullWidthDuplicate)), '$.tags[1].name'));
 });
 
-test('parseProjectManifest 允许已停用标签与在用标签同名，停用项之间也可同名', () => {
-  const manifest = createManifest({
+test('parseProjectManifest 兼容读取旧清单的 retired 字段并剔除已停用标签', () => {
+  const legacy = createManifest({
     tags: [
       { id: TAG_IMPORTANT, name: '重要', retired: false },
       { id: TAG_REPORT, name: '重要', retired: true },
-      { id: TAG_RETIRED, name: '重要', retired: true },
-    ],
+      { id: TAG_RETIRED, name: '旧标签', retired: true },
+    ] as unknown as ProjectManifest['tags'],
     groups: [],
   });
-  const parsed = parseProjectManifest(manifest);
-  assert.equal(parsed.tags.length, 3);
+  const parsed = parseProjectManifest(legacy);
+  assert.deepEqual(parsed.tags, [{ id: TAG_IMPORTANT, name: '重要' }]);
+  assert.equal(serializeProjectManifest(parsed).includes('"retired"'), false);
 });
 
 test('parseProjectManifest 要求标签名去空白后非空并拒绝控制字符', () => {
   const emptyName = createManifest({
-    tags: [{ id: TAG_IMPORTANT, name: '  ', retired: false }],
+    tags: [{ id: TAG_IMPORTANT, name: '  ' }],
     groups: [],
   });
   assert.ok(hasIssueAt(captureIssues(() => parseProjectManifest(emptyName)), '$.tags[0].name'));
 
   const controlName = createManifest({
-    tags: [{ id: TAG_IMPORTANT, name: '重\t要', retired: false }],
+    tags: [{ id: TAG_IMPORTANT, name: '重\t要' }],
     groups: [],
   });
   assert.ok(hasIssueAt(captureIssues(() => parseProjectManifest(controlName)), '$.tags[0].name'));
 });
 
-test('parseProjectManifest 要求标签必填 retired 布尔值且拒绝未知字段', () => {
-  const missingRetired = createManifest({
-    tags: [{ id: TAG_IMPORTANT, name: '重要' } as unknown as ProjectManifest['tags'][number]],
-    groups: [],
-  });
-  assert.ok(hasIssueAt(captureIssues(() => parseProjectManifest(missingRetired)), '$.tags[0].retired'));
-
+test('parseProjectManifest 要求旧 retired 字段为布尔值且拒绝未知字段', () => {
   const wrongRetired = createManifest({
     tags: [{ id: TAG_IMPORTANT, name: '重要', retired: 'false' } as unknown as ProjectManifest['tags'][number]],
     groups: [],
@@ -310,7 +308,7 @@ test('parseProjectManifest 要求标签必填 retired 布尔值且拒绝未知�
   assert.ok(hasIssueAt(captureIssues(() => parseProjectManifest(wrongRetired)), '$.tags[0].retired'));
 
   const extraField = createManifest({
-    tags: [{ id: TAG_IMPORTANT, name: '重要', retired: false, color: 'red' } as unknown as ProjectManifest['tags'][number]],
+    tags: [{ id: TAG_IMPORTANT, name: '重要', color: 'red' } as unknown as ProjectManifest['tags'][number]],
     groups: [],
   });
   assert.ok(hasIssueAt(captureIssues(() => parseProjectManifest(extraField)), '$.tags[0].color'));
@@ -349,10 +347,10 @@ test('parseProjectManifest 检查快捷组标识、组名与组内标签引用',
   });
   assert.ok(hasIssueAt(captureIssues(() => parseProjectManifest(missingTag)), '$.groups[0].tagIds[0]'));
 
-  const retiredTag = createManifest({
+  const removedTag = createManifest({
     groups: [{ id: GROUP_ID, name: '常用', tagIds: [TAG_RETIRED] }],
   });
-  assert.ok(hasIssueAt(captureIssues(() => parseProjectManifest(retiredTag)), '$.groups[0].tagIds[0]'));
+  assert.ok(hasIssueAt(captureIssues(() => parseProjectManifest(removedTag)), '$.groups[0].tagIds[0]'));
 
   const badTagId = createManifest({
     groups: [{ id: GROUP_ID, name: '常用', tagIds: ['not-a-uuid'] }],
@@ -370,7 +368,7 @@ test('parseProjectManifest 检查快捷组标识、组名与组内标签引用',
 test('parseFileMetadata 规范化有效文档且不修改入参', () => {
   const input = structuredClone(createFile());
   input.fileId = FILE_ID_A.toUpperCase();
-  input.tagIds = [TAG_REPORT.toUpperCase(), TAG_IMPORTANT.toUpperCase()];
+  input.tags = [' 报告 ', 'ＡＢＣ', '重要', 'abc', '报告'];
   input.createdAt = UTC_TIME;
   input.observation!.sha256 = SHA256_SAMPLE;
   const snapshot = structuredClone(input);
@@ -379,7 +377,8 @@ test('parseFileMetadata 规范化有效文档且不修改入参', () => {
 
   assert.deepEqual(input, snapshot, '入参不应被修改');
   assert.equal(parsed.fileId, FILE_ID_A);
-  assert.deepEqual(parsed.tagIds, [TAG_IMPORTANT, TAG_REPORT], '标签标识应去重并按标识排序');
+  assert.deepEqual(parsed.tags, ['报告', 'ＡＢＣ', '重要'], '保留首个显示写法及录入顺序');
+  assert.deepEqual(normalizeFileTags(input.tags), parsed.tags);
   assert.equal(parsed.createdAt, CANONICAL_TIME);
   assert.deepEqual(parsed.observation, {
     sizeBytes: '1024',
@@ -390,7 +389,7 @@ test('parseFileMetadata 规范化有效文档且不修改入参', () => {
   assert.deepEqual(validateFileMetadata(parsed), []);
 });
 
-test('parseFileMetadata 允许省略 observation 与 source，并允许停用标签的旧引用', () => {
+test('parseFileMetadata 允许省略 observation 与 source，标签不依赖预设', () => {
   const minimal: unknown = {
     formatVersion: METADATA_FORMAT_VERSION,
     projectId: PROJECT_ID,
@@ -399,34 +398,74 @@ test('parseFileMetadata 允许省略 observation 与 source，并允许停用标
     updatedAt: UTC_TIME,
     fileId: FILE_ID_A,
     relativePath: 'note.txt',
-    tagIds: [TAG_RETIRED],
+    tags: ['旧标签', '从未预设'],
   };
   const parsed = parseFileMetadata(minimal);
   assert.equal(parsed.observation, undefined);
   assert.equal(parsed.source, undefined);
   assert.ok(!('observation' in parsed));
   assert.ok(!('source' in parsed));
-  assert.deepEqual(parsed.tagIds, [TAG_RETIRED]);
+  assert.deepEqual(parsed.tags, ['旧标签', '从未预设']);
   assert.equal(parsed.createdAt, CANONICAL_TIME);
 });
 
-test('parseFileMetadata 拒绝缺失字段、未知字段与重复或非法标签标识', () => {
+test('normalizeFileTags 裁剪并按 NFKC 小写键去重，保留首次显示顺序', () => {
+  const input = [' 重要 ', 'ＡＢＣ', '重要', 'abc', 'Ｃat', '未收录'];
+  const snapshot = structuredClone(input);
+  assert.deepEqual(normalizeFileTags(input), ['重要', 'ＡＢＣ', 'Ｃat', '未收录']);
+  assert.deepEqual(input, snapshot, '入参不应被修改');
+  assert.deepEqual(normalizeFileTags([]), []);
+  assert.throws(() => normalizeFileTags('非数组' as unknown as string[]), MetadataValidationError);
+  assert.throws(() => normalizeFileTags(['重要', '  ']), MetadataValidationError);
+});
+
+test('逐文件标签顺序在解析、校验与序列化中保持用户顺序', () => {
+  const first = createFile({ tags: ['重要', '报告', '手写标签'] });
+  const second = createFile({
+    fileId: FILE_ID_B,
+    relativePath: 'docs/other.md',
+    tags: ['手写标签', '重要', '报告'],
+    source: {
+      captureId: 'cap-0002',
+      title: '另一页面',
+      url: 'https://example.com/other',
+      capturedAt: CANONICAL_TIME,
+    },
+  });
+  assert.deepEqual(parseFileMetadata(first).tags, ['重要', '报告', '手写标签']);
+  assert.deepEqual(parseFileMetadata(second).tags, ['手写标签', '重要', '报告']);
+  assert.deepEqual(
+    deserializeFileMetadata(serializeFileMetadata(first)).tags,
+    ['重要', '报告', '手写标签'],
+    '序列化往返不得重排文件标签',
+  );
+  const reordered = createFile({ tags: ['报告', '重要', '手写标签'] });
+  assert.deepEqual(parseFileMetadata(reordered).tags, ['报告', '重要', '手写标签']);
+  assert.deepEqual(validateFileSet(createManifest(), [first, second]), []);
+  assert.deepEqual(normalizeFileTags(['报告', '重要', '手写标签']), ['报告', '重要', '手写标签']);
+});
+
+test('parseFileMetadata 拒绝缺失字段、未知字段、旧版引用与非法标签名', () => {
   const raw: Record<string, unknown> = { ...createFile() };
   delete raw.relativePath;
-  delete raw.tagIds;
+  delete raw.tags;
+  raw.tagIds = [TAG_IMPORTANT];
   raw.extra = 1;
   const issues = captureIssues(() => parseFileMetadata(raw));
   assert.ok(hasIssueAt(issues, '$.relativePath'));
+  assert.ok(hasIssueAt(issues, '$.tags'));
   assert.ok(hasIssueAt(issues, '$.tagIds'));
   assert.ok(hasIssueAt(issues, '$.extra'));
 
-  const duplicateTagIds = captureIssues(() =>
-    parseFileMetadata(createFile({ tagIds: [TAG_IMPORTANT, TAG_IMPORTANT.toUpperCase()] })),
-  );
-  assert.ok(hasIssueAt(duplicateTagIds, '$.tagIds[1]'));
-
-  const badTagId = captureIssues(() => parseFileMetadata(createFile({ tagIds: ['bad'] })));
-  assert.ok(hasIssueAt(badTagId, '$.tagIds[0]'));
+  for (const invalid of [null, 123, '', '  ', 'a\nb', { name: '重要' }]) {
+    const bad = captureIssues(() => parseFileMetadata({ ...createFile(), tags: [invalid] }));
+    assert.ok(hasIssueAt(bad, '$.tags[0]'));
+  }
+  for (const tags of [null, '非数组']) {
+    assert.ok(hasIssueAt(captureIssues(() => parseFileMetadata({ ...createFile(), tags })), '$.tags'));
+  }
+  assert.throws(() => normalizeFileTags(['非法\u0000标签']), MetadataValidationError);
+  assert.throws(() => parseFileMetadata(createFile({ formatVersion: 1 })), MetadataValidationError);
 
   assert.ok(captureIssues(() => parseFileMetadata(null)).length > 0);
   assert.ok(captureIssues(() => parseFileMetadata([])).length > 0);
@@ -562,7 +601,8 @@ test('parseFileMetadata 校验网页采集来源的地址与字段', () => {
 test('serializeFileMetadata 输出可读缩进 JSON 并可往返，不写可选字段为 null', () => {
   const file = parseFileMetadata(createFile());
   const text = serializeFileMetadata(file);
-  assert.ok(text.startsWith('{\n  "formatVersion": 1,\n'));
+  assert.ok(text.startsWith('{\n  "formatVersion": 2,\n'));
+  assert.ok(!text.includes('tagIds'));
   assert.ok(text.endsWith('\n'));
   assert.deepEqual(JSON.parse(text), file);
   assert.deepEqual(deserializeFileMetadata(text), file);
@@ -575,7 +615,7 @@ test('serializeFileMetadata 输出可读缩进 JSON 并可往返，不写可选�
     updatedAt: UTC_TIME,
     fileId: FILE_ID_A,
     relativePath: 'a.txt',
-    tagIds: [],
+    tags: [],
   });
   const minimalText = serializeFileMetadata(minimal);
   assert.ok(!minimalText.includes('observation'));
@@ -589,9 +629,9 @@ test('deserializeFileMetadata 对非法 JSON 与非法结构抛出 MetadataValid
   assert.ok(captureIssues(() => deserializeFileMetadata(JSON.stringify(bad))).length > 0);
 });
 
-test('validateFileReferences 检查项目归属与标签存在性，允许已停用标签的旧引用', () => {
+test('validateFileReferences 只核对项目归属，不要求标签存在于预设', () => {
   const manifest = parseProjectManifest(createManifest());
-  const valid = parseFileMetadata(createFile({ tagIds: [TAG_IMPORTANT, TAG_RETIRED] }));
+  const valid = parseFileMetadata(createFile({ tags: ['重要', '旧标签', '未收录'] }));
   assert.deepEqual(validateFileReferences(valid, manifest), []);
 
   const wrongProject = parseFileMetadata(
@@ -600,11 +640,9 @@ test('validateFileReferences 检查项目归属与标签存在性，允许已停
   const projectIssues = validateFileReferences(wrongProject, manifest);
   assert.ok(hasIssueAt(projectIssues, '$.projectId'));
 
-  const unknownTag = 'dddddddd-0000-4000-8000-000000000001';
-  const withUnknown = parseFileMetadata(createFile({ tagIds: [TAG_IMPORTANT, unknownTag] }));
-  const unknownIssues = validateFileReferences(withUnknown, manifest);
-  assert.equal(unknownIssues.length, 1);
-  assert.ok(hasIssueAt(unknownIssues, '$.tagIds[1]'));
+  const noPresets = createManifest({ tags: [], groups: [] });
+  assert.deepEqual(validateFileReferences(valid, noPresets), []);
+  assert.deepEqual(validateFileSet(noPresets, [valid]), []);
 });
 
 test('validateFileSet 接受一致的文件集合，空集合也合法', () => {
@@ -651,23 +689,16 @@ test('validateFileSet 检查文件标识、相对路径与采集标识唯一性'
   assert.deepEqual(validateFileSet(manifest, [fileA, differentCasePath]), []);
 });
 
-test('validateFileSet 汇总项目归属、未知标签与结构问题', () => {
+test('validateFileSet 汇总项目归属、非法标签与结构问题', () => {
   const manifest = parseProjectManifest(createManifest());
   const wrongProject = parseFileMetadata(
     createFile({ projectId: '99999999-0000-4000-8000-000000000001' }),
   );
-  const unknownTag = 'dddddddd-0000-4000-8000-000000000001';
-  const withUnknown = parseFileMetadata(
-    createFile({
-      fileId: FILE_ID_B,
-      relativePath: 'docs/另一个.pdf',
-      tagIds: [unknownTag],
-    }),
-  );
+  const invalidTags = createFile({ fileId: FILE_ID_B, relativePath: 'docs/另一个.pdf', tags: [' '] });
   const malformed = { ...createFile(), fileId: 'bad' } as unknown as FileMetadata;
-  const issues = validateFileSet(manifest, [wrongProject, withUnknown, malformed]);
+  const issues = validateFileSet(manifest, [wrongProject, invalidTags, malformed]);
   assert.ok(hasIssueAt(issues, '$.files[0].projectId'));
-  assert.ok(hasIssueAt(issues, '$.files[1].tagIds[0]'));
+  assert.ok(hasIssueAt(issues, '$.files[1].tags[0]'));
   assert.ok(hasIssueAt(issues, '$.files[2].fileId'));
 
   const badManifest = { ...manifest, revision: 0 } as ProjectManifest;
@@ -698,4 +729,69 @@ test('MetadataValidationError 消息包含问题路径与多条计数', () => {
     { path: '$.b', message: '第二条' },
   ]);
   assert.ok(multiple.message.includes('共 2 项'));
+});
+
+test('parseTagColor 接受六位 #HEX 四色并拒绝非法写法与未知字段', () => {
+  const color = {
+    base: '#1A2b3C',
+    light: { bg: '#ffffff', fg: '#000000' },
+    dark: { bg: '#111111', fg: '#eeeeee' },
+  };
+  const parsed = parseTagColor(color);
+  assert.deepEqual(parsed, color);
+  assert.notEqual(parsed, color);
+  for (const bad of [
+    null,
+    'red',
+    { ...color, base: '#fff' },
+    { ...color, base: 'ffffff' },
+    { ...color, base: '#12345g' },
+    { ...color, light: { bg: '#fff', fg: '#000' } },
+    { ...color, light: { bg: '#ffffff' } },
+    { ...color, dark: { bg: '#111111', fg: '#eeeeee', extra: '#000000' } },
+    { ...color, extra: '#000000' },
+  ]) {
+    assert.throws(() => parseTagColor(bad), MetadataValidationError, `应拒绝：${JSON.stringify(bad)}`);
+  }
+});
+
+test('清单标签可带颜色并保持原写法，非法颜色给出字段路径', () => {
+  const color = {
+    base: '#AbCdEf',
+    light: { bg: '#f0f0f0', fg: '#202020' },
+    dark: { bg: '#101010', fg: '#f5f5f5' },
+  };
+  const manifest = createManifest();
+  manifest.tags[0] = { ...manifest.tags[0]!, color };
+  const parsed = parseProjectManifest(manifest);
+  assert.deepEqual(parsed.tags[0]?.color, color);
+  assert.equal(parsed.tags[1]?.color, undefined);
+  assert.deepEqual(deserializeProjectManifest(serializeProjectManifest(parsed)), parsed);
+
+  const badColor = createManifest();
+  badColor.tags[0] = { ...badColor.tags[0]!, color: { ...color, base: '#zzzzzz' } };
+  const issues = captureIssues(() => parseProjectManifest(badColor));
+  assert.ok(hasIssueAt(issues, '$.tags[0].color.base'));
+
+  const missingLight = createManifest();
+  missingLight.tags[0] = { ...missingLight.tags[0]!, color: { ...color, light: 'bad' } as never };
+  assert.ok(
+    hasIssueAt(captureIssues(() => parseProjectManifest(missingLight)), '$.tags[0].color.light'),
+  );
+});
+
+test('逐文件文档备注去首尾空白、保留内部换行并可往返，非法备注被拒绝', () => {
+  const withNote = parseFileMetadata({ ...createFile(), note: '  第一行\n第二行  ' });
+  assert.equal(withNote.note, '第一行\n第二行');
+  const text = serializeFileMetadata(withNote);
+  assert.ok(text.includes('"note": "第一行\\n第二行"'));
+  assert.deepEqual(deserializeFileMetadata(text), withNote);
+
+  for (const badNote of ['', '   ', null, 123, '备注\u0000', '备注\u0007']) {
+    const issues = captureIssues(() => parseFileMetadata({ ...createFile(), note: badNote }));
+    assert.ok(hasIssueAt(issues, '$.note'), `应拒绝备注：${JSON.stringify(badNote)}`);
+  }
+  const withoutNote = parseFileMetadata(createFile());
+  assert.equal('note' in withoutNote, false);
+  assert.ok(!serializeFileMetadata(withoutNote).includes('"note"'));
 });

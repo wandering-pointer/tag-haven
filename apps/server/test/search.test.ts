@@ -13,6 +13,8 @@ import type {
   SearchFileRecord,
   SearchPage,
   SearchSnapshot,
+  SearchSortBy,
+  SearchSortOrder,
   SearchTagRecord,
 } from '../src/services/search.js';
 
@@ -28,7 +30,7 @@ const TAG_IMPORTANT_A = 'aaaaaaaa-0000-4000-8000-000000000001';
 /** 项目 A 的在用标签：报告。注意它是标签，不出现在关键词字段中。 */
 const TAG_REPORT_A = 'aaaaaaaa-0000-4000-8000-000000000002';
 
-/** 项目 A 的已停用标签：旧标签。 */
+/** 项目 A 已删除的旧标签标识；文件仍可能引用它，但标签快照中已不存在。 */
 const TAG_RETIRED_A = 'aaaaaaaa-0000-4000-8000-000000000003';
 
 /** 项目 B 的在用标签：与项目 A 同名「重要」，但标识不同。 */
@@ -48,10 +50,9 @@ const TIME_NEW = '2025-01-03T00:00:00.000Z';
 /** 项目 A 的标签记录。 */
 function tagsA(): SearchTagRecord[] {
   return [
-    { projectId: PROJECT_A, id: TAG_IMPORTANT_A, name: '重要', retired: false },
-    { projectId: PROJECT_A, id: TAG_REPORT_A, name: '报告', retired: false },
-    { projectId: PROJECT_A, id: TAG_RETIRED_A, name: '旧标签', retired: true },
-    { projectId: PROJECT_B, id: TAG_IMPORTANT_B, name: '重要', retired: false },
+    { projectId: PROJECT_A, id: TAG_IMPORTANT_A, name: '重要' },
+    { projectId: PROJECT_A, id: TAG_REPORT_A, name: '报告' },
+    { projectId: PROJECT_B, id: TAG_IMPORTANT_B, name: '重要' },
   ];
 }
 
@@ -103,13 +104,27 @@ function snapshotA(files?: readonly SearchFileRecord[]): SearchSnapshot {
 /** 以指定查询执行检索，项目默认为 A。 */
 function run(
   query: unknown,
-  options: { snapshot?: SearchSnapshot; limit?: number; anchor?: SearchAnchor } = {},
+  options: {
+    snapshot?: SearchSnapshot;
+    limit?: number;
+    anchor?: SearchAnchor;
+    offset?: number;
+    sortBy?: SearchSortBy;
+    sortOrder?: SearchSortOrder;
+    space?: string;
+    untagged?: boolean;
+  } = {},
 ): SearchPage {
   return searchFiles(options.snapshot ?? snapshotA(), {
     projectId: PROJECT_A,
     query,
     limit: options.limit,
     anchor: options.anchor,
+    offset: options.offset,
+    sortBy: options.sortBy,
+    sortOrder: options.sortOrder,
+    space: options.space,
+    untagged: options.untagged,
   });
 }
 
@@ -126,7 +141,7 @@ function captureSearchError(fn: () => unknown, code: string): SearchError {
   return caught;
 }
 
-test('空查询浏览项目内全部可查询文件，并按更新时间降序、文件标识升序排序', () => {
+test('空查询浏览项目内全部可查询文件，修改时间缺失时按文件标识升序排序', () => {
   const page = run(null);
   assert.deepEqual(
     page.items.map((item) => item.fileId),
@@ -135,12 +150,12 @@ test('空查询浏览项目内全部可查询文件，并按更新时间降序�
   assert.equal(page.total, 3);
 });
 
-test('业务更新时间相同时按文件标识升序排序', () => {
+test('默认排序下原件修改时间相同时按文件标识升序排序', () => {
   const page = run(null, {
     snapshot: snapshotA([
-      createFile({ fileId: FILE_A3, relativePath: 'a.txt', updatedAt: TIME_MID }),
-      createFile({ fileId: FILE_A1, relativePath: 'b.txt', updatedAt: TIME_MID }),
-      createFile({ fileId: FILE_A2, relativePath: 'c.txt', updatedAt: TIME_MID }),
+      createFile({ fileId: FILE_A3, relativePath: 'a.txt', modifiedAt: TIME_MID }),
+      createFile({ fileId: FILE_A1, relativePath: 'b.txt', modifiedAt: TIME_MID }),
+      createFile({ fileId: FILE_A2, relativePath: 'c.txt', modifiedAt: TIME_MID }),
     ]),
   });
   assert.deepEqual(
@@ -169,7 +184,7 @@ test('标签名比较键使用 NFKC 与小写，不区分全角与大小写', ()
   const snapshot: SearchSnapshot = {
     projectId: PROJECT_A,
     indexGeneration: 1,
-    tags: [{ projectId: PROJECT_A, id: TAG_IMPORTANT_A, name: 'Report', retired: false }],
+    tags: [{ projectId: PROJECT_A, id: TAG_IMPORTANT_A, name: 'Report' }],
     files: [
       createFile({
         fileId: FILE_A1,
@@ -401,7 +416,7 @@ test('项目隔离：其他项目同名标签与文件不参与结果，也不�
     indexGeneration: 1,
     tags: [
       ...tagsA(),
-      { projectId: PROJECT_B, id: TAG_IMPORTANT_B, name: '专属B', retired: false },
+      { projectId: PROJECT_B, id: TAG_IMPORTANT_B, name: '专属B' },
     ],
     files: [
       createFile({ fileId: FILE_A1, relativePath: 'a.txt', updatedAt: TIME_NEW }),
@@ -436,7 +451,7 @@ test('项目隔离：其他项目同名标签与文件不参与结果，也不�
   );
 });
 
-test('停用标签不参与匹配，但文件其他在用标签正常参与', () => {
+test('快照中不存在的标签引用不参与匹配，但文件其他已知标签正常参与', () => {
   assert.deepEqual(run({ kind: 'tag', value: '旧标签' }).items, []);
   const page = run(null);
   assert.deepEqual(page.items.find((item) => item.fileId === FILE_A3)?.tagIds, [
@@ -522,6 +537,9 @@ test('以最后一项为锚点续读得到空页，不重复也不丢项', () =>
     projectId: PROJECT_A,
     queryFingerprint: first.queryFingerprint,
     indexGeneration: first.indexGeneration,
+    sortBy: 'modifiedAt',
+    sortOrder: 'desc',
+    sortValue: null,
     updatedAt: first.items[2].updatedAt,
     fileId: first.items[2].fileId,
   };
@@ -539,7 +557,7 @@ test('锚点绑定项目、查询条件与索引代次，任一不匹配时拒�
   const otherProjectSnapshot: SearchSnapshot = {
     ...snapshotA(),
     projectId: PROJECT_B,
-    tags: [{ projectId: PROJECT_B, id: TAG_IMPORTANT_B, name: '重要', retired: false }],
+    tags: [{ projectId: PROJECT_B, id: TAG_IMPORTANT_B, name: '重要' }],
     files: [createFile({ projectId: PROJECT_B, fileId: FILE_B1, updatedAt: TIME_NEW })],
   };
   captureSearchError(
@@ -681,4 +699,232 @@ test('组合条件与锚点翻页在过滤后保持一致', () => {
   assert.deepEqual(full.items.map((item) => item.fileId), [FILE_A1]);
   const anchored = run(query, { limit: 1 });
   assert.equal(anchored.nextAnchor, null);
+});
+
+/** 构造排序测试用的快照：包含根层与嵌套文件、不同大小、修改时间与扩展名。 */
+function sortSnapshot(): SearchSnapshot {
+  return snapshotA([
+    createFile({
+      fileId: FILE_A1,
+      relativePath: 'alpha/Beta.txt',
+      updatedAt: TIME_MID,
+      sizeBytes: '300',
+      modifiedAt: TIME_MID,
+    }),
+    createFile({
+      fileId: FILE_A2,
+      relativePath: 'docs/alpha.md',
+      updatedAt: TIME_NEW,
+      sizeBytes: '100',
+      modifiedAt: TIME_OLD,
+    }),
+    createFile({
+      fileId: FILE_A3,
+      relativePath: 'root.png',
+      updatedAt: TIME_OLD,
+      sizeBytes: '200',
+      modifiedAt: TIME_NEW,
+    }),
+    createFile({
+      fileId: 'cccccccc-0000-4000-8000-000000000004',
+      relativePath: 'docs/unknown',
+      updatedAt: TIME_NEW,
+    }),
+  ]);
+}
+
+test('sortBy 支持名称、大小、修改时间、更新时间、路径与类型，sortOrder 控制升降序', () => {
+  const snapshot = sortSnapshot();
+  const ids = (sortBy: SearchSortBy, sortOrder: SearchSortOrder): string[] =>
+    run(null, { snapshot, sortBy, sortOrder }).items.map((item) => item.fileId);
+  const UNKNOWN = 'cccccccc-0000-4000-8000-000000000004';
+
+  // 名称：按文件名规范化比较键排序
+  assert.deepEqual(ids('name', 'asc'), [FILE_A2, FILE_A1, FILE_A3, UNKNOWN]);
+  assert.deepEqual(ids('name', 'desc'), [UNKNOWN, FILE_A3, FILE_A1, FILE_A2]);
+  // 路径：按完整相对路径
+  assert.deepEqual(ids('path', 'asc'), [FILE_A1, FILE_A2, UNKNOWN, FILE_A3]);
+  assert.deepEqual(ids('path', 'desc'), [FILE_A3, UNKNOWN, FILE_A2, FILE_A1]);
+  // 类型：扩展名小写比较，无扩展名为空串排最前（升序）
+  assert.deepEqual(ids('type', 'asc'), [UNKNOWN, FILE_A2, FILE_A3, FILE_A1]);
+  assert.deepEqual(ids('type', 'desc'), [FILE_A1, FILE_A3, FILE_A2, UNKNOWN]);
+  // 大小：数值比较，未知大小始终排在最后
+  assert.deepEqual(ids('size', 'asc'), [FILE_A2, FILE_A3, FILE_A1, UNKNOWN]);
+  assert.deepEqual(ids('size', 'desc'), [FILE_A1, FILE_A3, FILE_A2, UNKNOWN]);
+  // 修改时间：时间比较，未知修改时间始终排在最后
+  assert.deepEqual(ids('modifiedAt', 'asc'), [FILE_A2, FILE_A1, FILE_A3, UNKNOWN]);
+  assert.deepEqual(ids('modifiedAt', 'desc'), [FILE_A3, FILE_A1, FILE_A2, UNKNOWN]);
+  // 业务更新时间：显式请求时按该字段比较，平局按文件标识升序
+  assert.deepEqual(ids('updatedAt', 'desc'), [FILE_A2, UNKNOWN, FILE_A1, FILE_A3]);
+  assert.deepEqual(ids('updatedAt', 'asc'), [FILE_A3, FILE_A1, FILE_A2, UNKNOWN]);
+  // 省略排序参数时默认按原件修改时间降序，缺失修改时间排最后
+  assert.deepEqual(run(null, { snapshot }).items.map((item) => item.fileId), ids('modifiedAt', 'desc'));
+});
+
+test('各排序字段下锚点续读覆盖全部结果且不重不漏，排序方式变化时拒绝锚点', () => {
+  const snapshot = sortSnapshot();
+  for (const sortBy of ['name', 'size', 'modifiedAt', 'updatedAt', 'path', 'type'] as const) {
+    for (const sortOrder of ['asc', 'desc'] as const) {
+      const first = run(null, { snapshot, sortBy, sortOrder, limit: 1 });
+      const second = run(null, { snapshot, sortBy, sortOrder, limit: 2, anchor: first.nextAnchor! });
+      const third = run(null, { snapshot, sortBy, sortOrder, limit: 2, anchor: second.nextAnchor! });
+      const all = [...first.items, ...second.items, ...third.items].map((item) => item.fileId);
+      assert.deepEqual(
+        [...all].sort(),
+        snapshot.files.map((file) => file.fileId).sort(),
+        `${sortBy}/${sortOrder} 应遍历全部文件`,
+      );
+      assert.equal(new Set(all).size, all.length, `${sortBy}/${sortOrder} 不应重复`);
+      assert.equal(third.nextAnchor, null);
+    }
+  }
+  const first = run(null, { snapshot, sortBy: 'name', sortOrder: 'asc', limit: 1 });
+  assert.ok(first.nextAnchor !== null);
+  captureSearchError(
+    () => run(null, { snapshot, sortBy: 'name', sortOrder: 'desc', anchor: first.nextAnchor! }),
+    'ANCHOR_MISMATCH',
+  );
+  captureSearchError(
+    () => run(null, { snapshot, sortBy: 'path', sortOrder: 'asc', anchor: first.nextAnchor! }),
+    'ANCHOR_MISMATCH',
+  );
+  // 旧式锚点只带 updatedAt/fileId，等价于 updatedAt 降序；默认排序与其他排序均拒绝
+  const legacy: SearchAnchor = {
+    projectId: PROJECT_A,
+    queryFingerprint: first.queryFingerprint,
+    indexGeneration: snapshot.indexGeneration,
+    updatedAt: TIME_MID,
+    fileId: FILE_A1,
+  };
+  captureSearchError(
+    () => run(null, { snapshot, sortBy: 'name', sortOrder: 'asc', anchor: legacy }),
+    'ANCHOR_MISMATCH',
+  );
+  captureSearchError(
+    () => run(null, { snapshot, anchor: legacy }),
+    'ANCHOR_MISMATCH',
+  );
+  const legacyNext = run(null, { snapshot, sortBy: 'updatedAt', sortOrder: 'desc', anchor: legacy });
+  assert.deepEqual(legacyNext.items.map((item) => item.fileId), [FILE_A3]);
+});
+
+test('offset 支持任意跳页，非负整数校验，且不能与 anchor 同时使用', () => {
+  const snapshot = sortSnapshot();
+  const full = run(null, { snapshot, sortBy: 'name', sortOrder: 'asc' });
+  const allIds = full.items.map((item) => item.fileId);
+  const second = run(null, { snapshot, sortBy: 'name', sortOrder: 'asc', offset: 1, limit: 2 });
+  assert.deepEqual(second.items.map((item) => item.fileId), allIds.slice(1, 3));
+  assert.equal(second.total, allIds.length);
+  assert.ok(second.nextAnchor !== null);
+  const last = run(null, { snapshot, sortBy: 'name', sortOrder: 'asc', offset: 3, limit: 10 });
+  assert.deepEqual(last.items.map((item) => item.fileId), allIds.slice(3));
+  assert.equal(last.nextAnchor, null);
+  const beyond = run(null, { snapshot, offset: 99 });
+  assert.deepEqual(beyond.items, []);
+  assert.equal(beyond.total, allIds.length);
+  assert.equal(beyond.nextAnchor, null);
+
+  for (const badOffset of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '1', null]) {
+    captureSearchError(
+      () => run(null, { snapshot, offset: badOffset as never }),
+      'INVALID_OFFSET',
+    );
+  }
+  const firstPage = run(null, { snapshot, limit: 1 });
+  captureSearchError(
+    () =>
+      run(null, {
+        snapshot,
+        limit: 1,
+        offset: 1,
+        anchor: firstPage.nextAnchor!,
+      }),
+    'INVALID_OFFSET',
+  );
+  captureSearchError(() => run(null, { snapshot, sortBy: 'bad' as never }), 'INVALID_SORT');
+  captureSearchError(() => run(null, { snapshot, sortOrder: 'bad' as never }), 'INVALID_SORT');
+});
+
+test('请求级 space 含自身与全部后代，省略、空串与 / 均表示根目录，且纳入查询指纹', () => {
+  const snapshot = snapshotA();
+  const allIds = [FILE_A1, FILE_A2, FILE_A3];
+  const ids = (options: { space?: string; anchor?: SearchAnchor } = {}): string[] =>
+    run(null, { snapshot, ...options }).items.map((item) => item.fileId);
+
+  // 根目录：省略、空串与 / 都包含全部文件与全部后代。
+  assert.deepEqual(ids(), allIds);
+  assert.deepEqual(ids({ space: '' }), allIds);
+  assert.deepEqual(ids({ space: '/' }), allIds);
+  // 子目录包含自身与后代，且不误收同名前缀的兄弟目录。
+  assert.deepEqual(ids({ space: 'docs' }), [FILE_A1, FILE_A2]);
+  assert.deepEqual(ids({ space: '/docs/' }), [FILE_A1, FILE_A2]);
+  assert.deepEqual(ids({ space: 'docs/sub' }), [FILE_A2]);
+  assert.deepEqual(ids({ space: 'docs-archive' }), [FILE_A3]);
+
+  const root = run(null, { snapshot, space: '' });
+  const rootSlash = run(null, { snapshot, space: '/' });
+  assert.equal(rootSlash.queryFingerprint, root.queryFingerprint);
+  assert.equal(run(null, { snapshot }).queryFingerprint, root.queryFingerprint);
+  const docs = run(null, { snapshot, space: 'docs' });
+  assert.notEqual(root.queryFingerprint, docs.queryFingerprint);
+  assert.notEqual(run(null, { snapshot, space: 'docs/sub' }).queryFingerprint, docs.queryFingerprint);
+  // 目录范围不同的锚点不可复用。
+  const docsPage = run(null, { snapshot, space: 'docs', limit: 1 });
+  assert.ok(docsPage.nextAnchor !== null);
+  captureSearchError(() => run(null, { snapshot, space: '', anchor: docsPage.nextAnchor! }), 'ANCHOR_MISMATCH');
+});
+
+test('untagged 为 true 时只保留无在用标签的文件，并与查询条件、目录范围取交集', () => {
+  const files = [
+    createFile({
+      fileId: FILE_A1,
+      relativePath: 'docs/tagged.md',
+      tagIds: [TAG_IMPORTANT_A],
+      updatedAt: TIME_NEW,
+    }),
+    createFile({
+      fileId: FILE_A2,
+      relativePath: 'docs/sub/untagged.md',
+      tagIds: [],
+      updatedAt: TIME_MID,
+    }),
+    createFile({
+      fileId: FILE_A3,
+      relativePath: 'docs-archive/retired.md',
+      tagIds: [TAG_RETIRED_A],
+      updatedAt: TIME_OLD,
+    }),
+  ];
+  const snapshot = snapshotA(files);
+  const ids = (query: unknown, options: { space?: string; untagged?: boolean } = {}): string[] =>
+    run(query, { snapshot, ...options }).items.map((item) => item.fileId);
+
+  // 只引用已删除标签的文件按无标签处理。
+  assert.deepEqual(ids(null, { untagged: true }), [FILE_A2, FILE_A3]);
+  // false 与省略均不做额外限制。
+  assert.deepEqual(ids(null, { untagged: false }), [FILE_A1, FILE_A2, FILE_A3]);
+  assert.deepEqual(ids(null), [FILE_A1, FILE_A2, FILE_A3]);
+  // 与目录范围和查询条件（含否定条件）取交集。
+  assert.deepEqual(ids(null, { untagged: true, space: 'docs' }), [FILE_A2]);
+  assert.deepEqual(ids({ kind: 'keyword', value: 'untagged' }, { untagged: true }), [FILE_A2]);
+  assert.deepEqual(ids({ kind: 'space', value: 'docs' }, { untagged: true }), [FILE_A2]);
+  assert.deepEqual(ids({ kind: 'tag', value: '重要' }, { untagged: true }), []);
+  assert.deepEqual(ids({ kind: 'not', child: { kind: 'tag', value: '重要' } }, { untagged: true }), [
+    FILE_A2,
+    FILE_A3,
+  ]);
+
+  // 开启无标签筛选改变查询指纹，翻页锚点不可跨筛选复用。
+  const untaggedPage = run(null, { snapshot, untagged: true, limit: 1 });
+  assert.ok(untaggedPage.nextAnchor !== null);
+  assert.notEqual(
+    run(null, { snapshot, untagged: true }).queryFingerprint,
+    run(null, { snapshot }).queryFingerprint,
+  );
+  captureSearchError(
+    () => run(null, { snapshot, limit: 1, anchor: untaggedPage.nextAnchor! }),
+    'ANCHOR_MISMATCH',
+  );
+  // 非布尔类型按参数错误拒绝。
+  captureSearchError(() => run(null, { snapshot, untagged: 'yes' as never }), 'INVALID_QUERY');
 });

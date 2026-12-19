@@ -30,6 +30,7 @@ import {
 } from '../lib/metadata.js';
 import {
   PROJECT_CONFIG_DIRECTORY,
+  INDEX_FILES,
   PROJECT_DATA_DIRECTORY,
   PROJECT_FILES_DIRECTORY,
   PROJECT_LOCK_FILE,
@@ -40,6 +41,7 @@ import {
   getRelativeParentDirectory,
   isTempFileName,
   normalizeComparablePath,
+  validatePathSegment,
   validateRelativePath,
 } from '../lib/project-path.js';
 
@@ -71,6 +73,22 @@ const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 
 /** 恢复记录里的 UTC 日期时间文本。 */
 const RECOVERY_UTC_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+
+/** 配置目录下的缩略图缓存子目录名。 */
+const THUMBNAILS_DIRECTORY = 'thumbnails';
+
+/** 缩略图缓存目录相对项目根的位置。 */
+const THUMBNAILS_RELATIVE_DIRECTORY = `${PROJECT_CONFIG_DIRECTORY}/${THUMBNAILS_DIRECTORY}`;
+
+/** 缩略图缓存文件名：小写文件标识（UUID）加 `.png`。 */
+const THUMBNAIL_FILE_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.png$/;
+
+/** 非负十进制整数字符串：用于原件大小观察值与恢复记录指纹。 */
+const NON_NEGATIVE_DECIMAL_PATTERN = /^(?:0|[1-9][0-9]*)$/;
+
+/** 用户指定的新文件名中禁止出现的字符（Windows 不允许，统一拒绝）。 */
+const FORBIDDEN_NAME_CHARACTER_PATTERN = /[<>"|?*]/;
 
 /** JSON 输出缩进空格数。 */
 const JSON_INDENT = 2;
@@ -111,6 +129,8 @@ export interface ProjectSnapshot {
   manifest: ProjectManifest;
   files: FileMetadata[];
   missingIds: string[];
+  /** 原件目录下真实存在的全部子目录（相对原件根、已排序）；只读派生，不写入清单。 */
+  directories?: string[];
 }
 
 /** 原件扫描候选：尚未纳管的原件路径与缺少原件的文件标识，均只列出候选，不自动改动归属。 */
@@ -133,7 +153,7 @@ export interface ProjectCommitResult {
 /** 显式纳管原件的选项；必须给出 `confirm: true` 才会创建文档。 */
 export interface AdoptFileOptions {
   confirm: boolean;
-  tagIds?: readonly string[];
+  tags?: readonly string[];
   now?: Date;
 }
 
@@ -145,6 +165,26 @@ export interface RebindFileOptions {
   confirm: boolean;
   /** 新观察值的修改时间来源，缺省取系统时间。 */
   now?: Date;
+}
+
+/** 重命名原件的选项：调用者所见文件修订与时间来源。 */
+export interface RenameFileOptions {
+  /** 调用方看到的文件修订号；与当前文档不一致时拒绝，要求重新加载。 */
+  expectedRevision: number;
+  /** 业务更新时间来源，缺省取系统时间。 */
+  now?: Date;
+}
+
+/** 永久删除原件的选项：调用者所见文件修订。 */
+export interface DeleteFileOptions {
+  /** 调用方看到的文件修订号；与当前文档不一致时拒绝，要求重新加载。 */
+  expectedRevision: number;
+}
+
+/** 原件重命名结果；名称与当前完全相同时 changed 为 false。 */
+export interface RenameFileResult {
+  file: FileMetadata;
+  changed: boolean;
 }
 
 /** 显式初始化空项目的选项。 */
@@ -177,6 +217,32 @@ interface RecoveryTarget {
   content: string | null;
 }
 
+/**
+ * 恢复记录中与 JSON 目标同一提交决定的磁盘操作：
+ * 原件改名、原件永久删除或缩略图缓存清理；fileId 用于与受管文件文档交叉核对。
+ */
+type RecoveryDiskOperation =
+  | {
+      kind: 'rename-original';
+      fileId: string;
+      from: string;
+      to: string;
+      sizeBytes: string;
+      modifiedAt: string;
+    }
+  | {
+      kind: 'delete-original';
+      fileId: string;
+      path: string;
+      sizeBytes: string;
+      modifiedAt: string;
+    }
+  | {
+      kind: 'delete-thumbnail';
+      fileId: string;
+      path: string;
+    };
+
 /** 持久化的多目标提交决定。 */
 interface RecoveryRecord {
   formatVersion: number;
@@ -184,6 +250,8 @@ interface RecoveryRecord {
   projectId: string;
   createdAt: string;
   targets: RecoveryTarget[];
+  /** 需要与 JSON 目标一起重放的磁盘操作；旧记录没有该字段时视为空数组。 */
+  diskOperations?: RecoveryDiskOperation[];
 }
 
 /** 普通对象类型，用于在运行时校验 JSON 结构。 */
@@ -288,10 +356,78 @@ function parseFileInput(value: unknown, label: string): FileMetadata {
 }
 
 /** 计算逐文件文档在数据目录中的镜像位置：`data/<原件父目录>/<fileId>.json`。 */
-function dataDocRelativePath(file: FileMetadata): string {
-  const parentDirectory = getRelativeParentDirectory(file.relativePath);
+function dataDocRelativePathFor(fileId: string, relativePath: string): string {
+  const parentDirectory = getRelativeParentDirectory(relativePath);
   const prefix = parentDirectory === '' ? '' : `${parentDirectory}/`;
-  return `${DATA_PREFIX}${prefix}${file.fileId}.json`;
+  return `${DATA_PREFIX}${prefix}${fileId}.json`;
+}
+
+/** 计算逐文件文档在数据目录中的镜像位置：`data/<原件父目录>/<fileId>.json`。 */
+function dataDocRelativePath(file: FileMetadata): string {
+  return dataDocRelativePathFor(file.fileId, file.relativePath);
+}
+
+/** 校验用户给出的新文件名：必须是单个合法路径段，并拒绝跨平台不可用的写法。 */
+function validateOriginalName(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new ProjectFilesError('INVALID_INPUT', '文件名称必须为非空字符串');
+  }
+  if (value !== value.trim() || value.endsWith('.')) {
+    throw new ProjectFilesError('INVALID_INPUT', '文件名称不能以空白开头或结尾，也不能以点结尾');
+  }
+  if (FORBIDDEN_NAME_CHARACTER_PATTERN.test(value)) {
+    throw new ProjectFilesError('INVALID_INPUT', '文件名称不能包含 < > " | ? * 等字符');
+  }
+  try {
+    return validatePathSegment(value);
+  } catch (error) {
+    if (error instanceof ProjectPathError) {
+      throw new ProjectFilesError('INVALID_INPUT', `文件名称不合法：${error.message}`);
+    }
+    throw error;
+  }
+}
+
+/** 计算指定文件在配置目录下的缩略图缓存路径（相对项目根）。 */
+function thumbnailRelativePath(fileId: string): string {
+  return `${THUMBNAILS_RELATIVE_DIRECTORY}/${fileId}.png`;
+}
+
+/** 判断相对项目根路径是否为允许清理的缩略图缓存文件。 */
+function isAllowedThumbnailPath(relativePath: string): boolean {
+  const prefix = `${THUMBNAILS_RELATIVE_DIRECTORY}/`;
+  if (!relativePath.startsWith(prefix)) {
+    return false;
+  }
+  return THUMBNAIL_FILE_PATTERN.test(relativePath.slice(prefix.length));
+}
+
+/** 判断相对项目根路径是否为原件目录下的合法路径（`files/<relativePath>`）。 */
+function isOriginalRootPath(relativePath: string): boolean {
+  if (!relativePath.startsWith(`${PROJECT_FILES_DIRECTORY}/`)) {
+    return false;
+  }
+  try {
+    validateRelativePath(relativePath);
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+/** 把原件根相对路径转换为逐文件元数据使用的相对路径（去掉 `files/` 前缀）。 */
+function originalRelativePathOf(rootRelativePath: string): string {
+  return rootRelativePath.slice(`${PROJECT_FILES_DIRECTORY}/`.length);
+}
+
+/** 判断两个根相对路径是否位于同一父目录（用于限制恢复记录里的原件改名不跨目录）。 */
+function sameParentDirectory(left: string, right: string): boolean {
+  return path.posix.dirname(left) === path.posix.dirname(right);
+}
+
+/** 校验恢复记录中的原件大小观察值是否为非负十进制整数字符串。 */
+function isRecoverySizeBytes(value: unknown): value is string {
+  return typeof value === 'string' && NON_NEGATIVE_DECIMAL_PATTERN.test(value);
 }
 
 /**
@@ -451,6 +587,150 @@ function isValidRecoveryTimestamp(value: string): boolean {
 }
 
 /**
+ * 解析并校验恢复记录中的磁盘操作：路径只能是原件目录下的合法相对路径或固定缩略图缓存，
+ * 原件改名同目录且不覆盖，且必须与同一记录中的受管文件文档目标一一关联。
+ */
+function parseRecoveryDiskOperations(
+  value: unknown,
+  relativePath: string,
+  writtenDocsByFileId: ReadonlyMap<string, readonly FileMetadata[]>,
+  deletedDocPathsByFileId: ReadonlyMap<string, readonly string[]>,
+): RecoveryDiskOperation[] {
+  if (value === undefined) {
+    return [];
+  }
+  const fail = (detail: string): never => {
+    throw new ProjectFilesError('RECOVERY_INVALID', `恢复记录不合法（${relativePath}）：${detail}`);
+  };
+  if (!Array.isArray(value)) {
+    return fail('diskOperations 必须为数组');
+  }
+  const operations: RecoveryDiskOperation[] = [];
+  const seenPaths = new Set<string>();
+  const claimPath = (pathValue: string): void => {
+    if (seenPaths.has(pathValue)) {
+      fail(`磁盘操作路径重复：${pathValue}`);
+    }
+    seenPaths.add(pathValue);
+  };
+  for (const rawOperation of value) {
+    if (!isPlainObject(rawOperation)) {
+      return fail('磁盘操作必须为对象');
+    }
+    const fileId = rawOperation.fileId;
+    if (typeof fileId !== 'string' || !LOWER_UUID_PATTERN.test(fileId)) {
+      return fail('磁盘操作的 fileId 必须为小写 UUID');
+    }
+    const kind = rawOperation.kind;
+    if (kind === 'rename-original') {
+      for (const key of Object.keys(rawOperation)) {
+        if (!['kind', 'fileId', 'from', 'to', 'sizeBytes', 'modifiedAt'].includes(key)) {
+          return fail(`磁盘操作包含未知字段 ${key}`);
+        }
+      }
+      const from = rawOperation.from;
+      const to = rawOperation.to;
+      if (typeof from !== 'string' || !isOriginalRootPath(from)) {
+        return fail('原件改名来源路径不在允许范围');
+      }
+      if (typeof to !== 'string' || !isOriginalRootPath(to)) {
+        return fail('原件改名目标路径不在允许范围');
+      }
+      if (from === to) {
+        return fail('原件改名的来源与目标不能相同');
+      }
+      if (!sameParentDirectory(from, to)) {
+        return fail('原件改名只允许在同一目录内进行');
+      }
+      const sizeBytes = rawOperation.sizeBytes;
+      const modifiedAt = rawOperation.modifiedAt;
+      if (
+        !isRecoverySizeBytes(sizeBytes) ||
+        typeof modifiedAt !== 'string' ||
+        !isValidRecoveryTimestamp(modifiedAt)
+      ) {
+        return fail('原件改名的观察值不合法');
+      }
+      const writtenDocs = writtenDocsByFileId.get(fileId) ?? [];
+      const toRelativePath = originalRelativePathOf(to);
+      if (!writtenDocs.some((doc) => doc.relativePath === toRelativePath)) {
+        return fail('原件改名未与同一记录中的文件元数据目标关联');
+      }
+      claimPath(from);
+      claimPath(to);
+      operations.push({ kind, fileId, from, to, sizeBytes, modifiedAt });
+    } else if (kind === 'delete-original') {
+      for (const key of Object.keys(rawOperation)) {
+        if (!['kind', 'fileId', 'path', 'sizeBytes', 'modifiedAt'].includes(key)) {
+          return fail(`磁盘操作包含未知字段 ${key}`);
+        }
+      }
+      const targetPath = rawOperation.path;
+      if (typeof targetPath !== 'string' || !isOriginalRootPath(targetPath)) {
+        return fail('原件删除路径不在允许范围');
+      }
+      const sizeBytes = rawOperation.sizeBytes;
+      const modifiedAt = rawOperation.modifiedAt;
+      if (
+        !isRecoverySizeBytes(sizeBytes) ||
+        typeof modifiedAt !== 'string' ||
+        !isValidRecoveryTimestamp(modifiedAt)
+      ) {
+        return fail('原件删除的观察值不合法');
+      }
+      const expectedDocPath = dataDocRelativePathFor(fileId, originalRelativePathOf(targetPath));
+      const deletedPaths = deletedDocPathsByFileId.get(fileId) ?? [];
+      if (!deletedPaths.includes(expectedDocPath)) {
+        return fail('原件删除未与同一记录中的文件元数据删除目标关联');
+      }
+      claimPath(targetPath);
+      operations.push({ kind, fileId, path: targetPath, sizeBytes, modifiedAt });
+    } else if (kind === 'delete-thumbnail') {
+      for (const key of Object.keys(rawOperation)) {
+        if (!['kind', 'fileId', 'path'].includes(key)) {
+          return fail(`磁盘操作包含未知字段 ${key}`);
+        }
+      }
+      const targetPath = rawOperation.path;
+      if (
+        typeof targetPath !== 'string' ||
+        !isAllowedThumbnailPath(targetPath) ||
+        targetPath !== thumbnailRelativePath(fileId)
+      ) {
+        return fail('缩略图清理路径不在允许范围');
+      }
+      const deletedPaths = deletedDocPathsByFileId.get(fileId) ?? [];
+      if (deletedPaths.length === 0) {
+        return fail('缩略图清理未与同一记录中的文件元数据删除目标关联');
+      }
+      claimPath(targetPath);
+      operations.push({ kind, fileId, path: targetPath });
+    } else {
+      return fail('磁盘操作类型不受支持');
+    }
+  }
+
+  const kindsByFileId = new Map<string, Set<string>>();
+  for (const operation of operations) {
+    const kinds = kindsByFileId.get(operation.fileId) ?? new Set<string>();
+    if (kinds.has(operation.kind)) {
+      return fail('同一文件的磁盘操作类型重复');
+    }
+    kinds.add(operation.kind);
+    kindsByFileId.set(operation.fileId, kinds);
+  }
+  for (const kinds of kindsByFileId.values()) {
+    if (kinds.has('rename-original') && kinds.size > 1) {
+      return fail('同一文件不能同时执行改名与其他磁盘操作');
+    }
+    if (kinds.has('delete-thumbnail') && !kinds.has('delete-original')) {
+      return fail('缩略图清理必须与原件删除配对');
+    }
+  }
+  return operations;
+}
+
+/**
  * 解析并校验一份恢复记录文本；清单目标与文档目标的内容在应用前核对结构、身份与引用。
  * 任何不一致都抛出 RECOVERY_INVALID 或 RECOVERY_CONFLICT，保留记录原文。
  */
@@ -473,7 +753,14 @@ function parseRecoveryRecordText(
   if (!isPlainObject(raw)) {
     return fail('顶层必须为对象');
   }
-  const allowedKeys = new Set(['formatVersion', 'operationId', 'projectId', 'createdAt', 'targets']);
+  const allowedKeys = new Set([
+    'formatVersion',
+    'operationId',
+    'projectId',
+    'createdAt',
+    'targets',
+    'diskOperations',
+  ]);
   for (const key of Object.keys(raw)) {
     if (!allowedKeys.has(key)) {
       return fail(`包含未知字段 ${key}`);
@@ -568,8 +855,17 @@ function parseRecoveryRecordText(
   }
 
   const manifestForDocs = effectiveManifest ?? currentManifest;
+  const writtenDocsByFileId = new Map<string, FileMetadata[]>();
+  const deletedDocPathsByFileId = new Map<string, string[]>();
   for (const target of targets) {
-    if (!target.relativePath.startsWith(DATA_PREFIX) || target.content === null) {
+    if (!target.relativePath.startsWith(DATA_PREFIX)) {
+      continue;
+    }
+    const targetFileId = readDataTargetFileId(target.relativePath);
+    if (target.content === null) {
+      const deletedPaths = deletedDocPathsByFileId.get(targetFileId) ?? [];
+      deletedPaths.push(target.relativePath);
+      deletedDocPathsByFileId.set(targetFileId, deletedPaths);
       continue;
     }
     let file: FileMetadata;
@@ -594,9 +890,25 @@ function parseRecoveryRecordText(
     if (referenceIssues.length > 0) {
       return fail(`文档目标的引用不一致：${target.relativePath}`);
     }
+    const writtenDocs = writtenDocsByFileId.get(targetFileId) ?? [];
+    writtenDocs.push(file);
+    writtenDocsByFileId.set(targetFileId, writtenDocs);
   }
 
-  return { formatVersion: RECOVERY_RECORD_FORMAT_VERSION, operationId, projectId, createdAt, targets };
+  const diskOperations = parseRecoveryDiskOperations(
+    raw.diskOperations,
+    relativePath,
+    writtenDocsByFileId,
+    deletedDocPathsByFileId,
+  );
+  return {
+    formatVersion: RECOVERY_RECORD_FORMAT_VERSION,
+    operationId,
+    projectId,
+    createdAt,
+    targets,
+    ...(diskOperations.length > 0 ? { diskOperations } : {}),
+  };
 }
 
 /**
@@ -624,6 +936,9 @@ export class ProjectFiles {
 
   /** 缺少原件的文档标识（已排序）。 */
   private missingIds: string[] = [];
+
+  /** 原件目录下真实存在的子目录（相对路径、已排序），用于空间视图。 */
+  private directories: string[] = [];
 
   /** 本实例持有的写锁令牌。 */
   private lockToken: string | null = null;
@@ -743,7 +1058,38 @@ export class ProjectFiles {
     this.assertAccepting();
     return this.exclusive(async () => {
       this.assertUsable();
-      await this.refreshMissingIds();
+      await this.refreshOriginalState();
+      return this.buildSnapshot();
+    });
+  }
+
+  /**
+   * 重新扫描原件目录下的真实目录（含空目录、排除已删除目录）并返回最新快照。
+   * 只刷新空间视图所需的目录列表，不改变缺失标记与关系投影。
+   */
+  async scanDirectories(): Promise<ProjectSnapshot> {
+    this.assertAccepting();
+    return this.exclusive(async () => {
+      this.assertUsable();
+      const tree = await this.scanOriginalTree();
+      this.directories = tree.directories;
+      return this.buildSnapshot();
+    });
+  }
+
+  /**
+   * 确保原件目录下的一个相对目录存在（逐级创建并安全核对），返回最新快照。
+   * 只创建真实目录，不写清单、不改变受管文件；空目录对空间视图立即可见。
+   */
+  async createSpace(relativePath: string): Promise<ProjectSnapshot> {
+    this.assertAccepting();
+    return this.exclusive(async () => {
+      this.assertUsable();
+      this.requireManifest();
+      const directoryPath = validateInputRelativePath(relativePath, '目录路径');
+      await this.ensureDirectoryChain(`${PROJECT_FILES_DIRECTORY}/${directoryPath}`);
+      const tree = await this.scanOriginalTree();
+      this.directories = tree.directories;
       return this.buildSnapshot();
     });
   }
@@ -756,22 +1102,40 @@ export class ProjectFiles {
     this.assertAccepting();
     return this.exclusive(async () => {
       this.assertUsable();
-      const originals = await this.scanOriginalFiles();
+      const tree = await this.scanOriginalTree();
       const claimedPaths = new Set<string>();
       for (const record of this.docs.values()) {
         claimedPaths.add(record.file.relativePath);
       }
-      const newPaths = [...originals].filter((relativePath) => !claimedPaths.has(relativePath)).sort();
-      this.missingIds = computeMissingIds(this.docs, originals);
+      const newPaths = [...tree.files].filter((relativePath) => !claimedPaths.has(relativePath)).sort();
+      this.missingIds = computeMissingIds(this.docs, tree.files);
+      this.directories = tree.directories;
       return { newPaths, missingIds: [...this.missingIds] };
     });
   }
 
   /**
-   * 显式确认纳管一个原件：生成新文件标识与空标签（或指定在用标签）的逐文件文档，
+   * 显式确认纳管一个原件：生成新文件标识与空标签（或指定标签名）的逐文件文档，
    * 记录原件大小与修改时间观察值。未确认、原件不存在、已被占用或标签非法时拒绝。
    */
   async adoptFile(relativePath: string, options: AdoptFileOptions): Promise<FileMetadata> {
+    const adopted = await this.adoptFiles([relativePath], options);
+    const first = adopted[0];
+    if (first === undefined) {
+      throw new ProjectFilesError('INVALID_INPUT', '纳管路径必须为非空数组');
+    }
+    return first;
+  }
+
+  /**
+   * 显式确认整批纳管原件：先校验全部路径与占用情况，再在同一提交与恢复记录中写入全部文档。
+   * 任一原件不存在、已被占用、路径非法或重复时整批拒绝，不产生部分文档；
+   * 所有文档使用同一时间戳与观察值来源。返回按请求顺序排列的新文档。
+   */
+  async adoptFiles(
+    relativePaths: readonly string[],
+    options: AdoptFileOptions,
+  ): Promise<FileMetadata[]> {
     this.assertAccepting();
     return this.exclusive(async () => {
       this.assertUsable();
@@ -779,7 +1143,7 @@ export class ProjectFiles {
         throw new ProjectFilesError('INVALID_INPUT', '纳管选项必须为对象');
       }
       for (const key of Object.keys(options)) {
-        if (key !== 'confirm' && key !== 'tagIds' && key !== 'now') {
+        if (key !== 'confirm' && key !== 'tags' && key !== 'now') {
           throw new ProjectFilesError('INVALID_INPUT', `纳管选项包含未知字段：${key}`);
         }
       }
@@ -789,63 +1153,55 @@ export class ProjectFiles {
           '纳管原文件需要显式确认（confirm: true）',
         );
       }
-      const manifest = this.requireManifest();
-      const originalRelativePath = validateInputRelativePath(relativePath, '原件路径');
-      const originals = await this.scanOriginalFiles();
-      if (!originals.has(originalRelativePath)) {
-        throw new ProjectFilesError('NOT_FOUND', `原件不存在：files/${originalRelativePath}`);
+      if (!Array.isArray(relativePaths) || relativePaths.length === 0) {
+        throw new ProjectFilesError('INVALID_INPUT', '纳管路径必须为非空数组');
       }
-      for (const record of this.docs.values()) {
-        if (record.file.relativePath === originalRelativePath) {
+      const manifest = this.requireManifest();
+      const tree = await this.scanOriginalTree();
+      const seenPaths = new Set<string>();
+      const claimedPaths = new Set([...this.docs.values()].map((record) => record.file.relativePath));
+      const prepared: Array<{ relativePath: string; stats: import('node:fs').Stats }> = [];
+      for (const rawPath of relativePaths) {
+        const originalRelativePath = validateInputRelativePath(rawPath, '原件路径');
+        if (seenPaths.has(originalRelativePath)) {
           throw new ProjectFilesError(
-            'CONFLICT',
-            `原件已被已有文档占用：files/${originalRelativePath}`,
+            'INVALID_INPUT',
+            `纳管路径重复：files/${originalRelativePath}`,
           );
         }
+        seenPaths.add(originalRelativePath);
+        if (!tree.files.has(originalRelativePath)) {
+          throw new ProjectFilesError('NOT_FOUND', `原件不存在：files/${originalRelativePath}`);
+        }
+        if (claimedPaths.has(originalRelativePath)) {
+          throw new ProjectFilesError('CONFLICT', `原件已被已有文档占用：files/${originalRelativePath}`);
+        }
+        const stats = await this.statOriginal(originalRelativePath);
+        prepared.push({ relativePath: originalRelativePath, stats });
       }
 
-      const tagIds: string[] = [];
-      if (options.tagIds !== undefined) {
-        if (
-          !Array.isArray(options.tagIds) ||
-          options.tagIds.some((tagId) => typeof tagId !== 'string')
-        ) {
-          throw new ProjectFilesError('INVALID_INPUT', 'tagIds 必须为字符串数组');
-        }
-        for (const rawTagId of options.tagIds) {
-          const tagId = rawTagId.toLowerCase();
-          const tag = manifest.tags.find((item) => item.id === tagId);
-          if (tag === undefined) {
-            throw new ProjectFilesError('INVALID_INPUT', `纳管引用了不存在的标签：${tagId}`);
-          }
-          if (tag.retired) {
-            throw new ProjectFilesError('INVALID_INPUT', `纳管不能使用已停用的标签：${tagId}`);
-          }
-          tagIds.push(tagId);
-        }
-      }
-
-      const stats = await this.statOriginal(originalRelativePath);
       const nowText = readDateOption(options.now, () => new Date());
-      const file = parseFileInput(
-        {
-          formatVersion: METADATA_FORMAT_VERSION,
-          projectId: manifest.projectId,
-          revision: 1,
-          createdAt: nowText,
-          updatedAt: nowText,
-          fileId: randomUUID(),
-          relativePath: originalRelativePath,
-          tagIds,
-          observation: {
-            sizeBytes: String(stats.size),
-            modifiedAt: stats.mtime.toISOString(),
+      const files: FileMetadata[] = prepared.map(({ relativePath, stats }) =>
+        parseFileInput(
+          {
+            formatVersion: METADATA_FORMAT_VERSION,
+            projectId: manifest.projectId,
+            revision: 1,
+            createdAt: nowText,
+            updatedAt: nowText,
+            fileId: randomUUID(),
+            relativePath,
+            tags: options.tags === undefined ? [] : options.tags,
+            observation: {
+              sizeBytes: String(stats.size),
+              modifiedAt: stats.mtime.toISOString(),
+            },
           },
-        },
-        '纳管后的逐文件元数据',
+          '纳管后的逐文件元数据',
+        ),
       );
-      await this.commitInternal({ files: [file] });
-      return structuredClone(file);
+      await this.commitInternal({ files });
+      return files.map((file) => structuredClone(file));
     });
   }
 
@@ -921,7 +1277,7 @@ export class ProjectFiles {
       }
 
       // 目标必须是原件目录中真实存在的普通文件，且尚未被任何文档占用（前面已核对占用）。
-      const originals = await this.scanOriginalFiles();
+      const originals = (await this.scanOriginalTree()).files;
       if (!originals.has(targetRelativePath)) {
         throw new ProjectFilesError(
           'NOT_FOUND',
@@ -946,7 +1302,7 @@ export class ProjectFiles {
         updatedAt: nowText,
         fileId: existing.fileId,
         relativePath: targetRelativePath,
-        tagIds: [...existing.tagIds],
+        tags: [...existing.tags],
         observation: {
           sizeBytes: String(stats.size),
           modifiedAt: stats.mtime.toISOString(),
@@ -955,9 +1311,265 @@ export class ProjectFiles {
       if (existing.source !== undefined) {
         nextFile.source = { ...existing.source };
       }
+      if (existing.note !== undefined) {
+        nextFile.note = existing.note;
+      }
       const parsed = parseFileInput(nextFile, '重新绑定后的逐文件元数据');
       await this.commitInternal({ files: [parsed] });
       return structuredClone(parsed);
+    });
+  }
+
+  /**
+   * 在项目原件目录内重命名原件：保留文件标识、标签、备注与来源，只修改文件名、修订与观察值。
+   * 要求调用者文件修订与当前一致、旧原件是普通非链接文件、新名称合法且未被占用；
+   * 改名与逐文件元数据更新作为同一提交决定持久化到恢复记录，中断后重新打开可继续重放。
+   * 名称与当前相对路径完全相同时不写盘、不推进修订。
+   */
+  async renameFile(
+    fileIdRaw: string,
+    name: string,
+    options: RenameFileOptions,
+  ): Promise<RenameFileResult> {
+    this.assertAccepting();
+    return this.exclusive(async () => {
+      this.assertUsable();
+      if (!isPlainObject(options)) {
+        throw new ProjectFilesError('INVALID_INPUT', '重命名选项必须为对象');
+      }
+      for (const key of Object.keys(options)) {
+        if (key !== 'expectedRevision' && key !== 'now') {
+          throw new ProjectFilesError('INVALID_INPUT', `重命名选项包含未知字段：${key}`);
+        }
+      }
+      if (
+        typeof options.expectedRevision !== 'number' ||
+        !Number.isSafeInteger(options.expectedRevision) ||
+        options.expectedRevision < 1
+      ) {
+        throw new ProjectFilesError('INVALID_INPUT', '预期文件修订号必须为正整数');
+      }
+      if (typeof fileIdRaw !== 'string' || fileIdRaw.trim() === '') {
+        throw new ProjectFilesError('INVALID_INPUT', '文件标识必须为非空字符串');
+      }
+      const fileId = fileIdRaw.trim().toLowerCase();
+      const newName = validateOriginalName(name);
+      this.requireManifest();
+
+      const record = this.docs.get(fileId);
+      if (record === undefined) {
+        throw new ProjectFilesError('NOT_FOUND', `文件不存在：${fileId}`);
+      }
+      const existing = record.file;
+      if (existing.revision !== options.expectedRevision) {
+        throw new ProjectFilesError(
+          'CONFLICT',
+          `文件修订已变化（当前 ${existing.revision}），请重新加载后再试`,
+        );
+      }
+      const parentDirectory = getRelativeParentDirectory(existing.relativePath);
+      const nextRelativePath =
+        parentDirectory === '' ? newName : `${parentDirectory}/${newName}`;
+      if (nextRelativePath === existing.relativePath) {
+        return { file: structuredClone(existing), changed: false };
+      }
+      for (const other of this.docs.values()) {
+        if (other.file.fileId === fileId) {
+          continue;
+        }
+        if (other.file.relativePath === nextRelativePath) {
+          throw new ProjectFilesError(
+            'CONFLICT',
+            `目标名称已被其他文件占用：files/${nextRelativePath}`,
+          );
+        }
+      }
+      await this.assertManifestUnchanged();
+      const oldRootRelativePath = `${PROJECT_FILES_DIRECTORY}/${existing.relativePath}`;
+      const newRootRelativePath = `${PROJECT_FILES_DIRECTORY}/${nextRelativePath}`;
+      const oldStats = await this.statOriginal(existing.relativePath);
+      const oldAbs = this.absolutePath(oldRootRelativePath);
+      const newAbs = this.absolutePath(newRootRelativePath);
+      const targetState = await this.inspectChain(newRootRelativePath);
+      if (targetState === 'exists') {
+        // 仅允许 Windows 等大小写不敏感卷上指向同一原件的仅大小写改名；其他情况拒绝覆盖。
+        const sameComparable =
+          normalizeComparablePath(oldAbs) === normalizeComparablePath(newAbs);
+        if (!sameComparable) {
+          throw new ProjectFilesError(
+            'CONFLICT',
+            `目标名称已存在，拒绝覆盖：files/${nextRelativePath}`,
+          );
+        }
+        const [oldIdentity, newIdentity] = await Promise.all([
+          fs.lstat(oldAbs),
+          fs.lstat(newAbs),
+        ]);
+        if (
+          oldIdentity.isSymbolicLink() ||
+          newIdentity.isSymbolicLink() ||
+          !oldIdentity.isFile() ||
+          !newIdentity.isFile() ||
+          oldIdentity.ino !== newIdentity.ino ||
+          oldIdentity.dev !== newIdentity.dev
+        ) {
+          throw new ProjectFilesError(
+            'CONFLICT',
+            `目标名称已存在，拒绝覆盖：files/${nextRelativePath}`,
+          );
+        }
+      }
+
+      const nowText = readDateOption(options.now, () => new Date());
+      const nextFileInput: FileMetadata = {
+        formatVersion: existing.formatVersion,
+        projectId: existing.projectId,
+        revision: existing.revision + 1,
+        createdAt: existing.createdAt,
+        updatedAt: nowText,
+        fileId: existing.fileId,
+        relativePath: nextRelativePath,
+        tags: [...existing.tags],
+        observation: {
+          sizeBytes: String(oldStats.size),
+          modifiedAt: oldStats.mtime.toISOString(),
+        },
+      };
+      if (existing.source !== undefined) {
+        nextFileInput.source = { ...existing.source };
+      }
+      if (existing.note !== undefined) {
+        nextFileInput.note = existing.note;
+      }
+      const nextFile = parseFileInput(nextFileInput, '重命名后的逐文件元数据');
+      const newContent = serializeFileMetadata(nextFile);
+      const newDigest = sha256Hex(newContent);
+      const targets: RecoveryTarget[] = [
+        {
+          relativePath: record.docRelativePath,
+          oldSha256: record.digest,
+          newSha256: newDigest,
+          content: newContent,
+        },
+      ];
+      const diskOperations: RecoveryDiskOperation[] = [
+        {
+          kind: 'rename-original',
+          fileId,
+          from: oldRootRelativePath,
+          to: newRootRelativePath,
+          sizeBytes: String(oldStats.size),
+          modifiedAt: oldStats.mtime.toISOString(),
+        },
+      ];
+      this.validateTargets(targets);
+      await this.preflightTargets(targets);
+      await this.publishTargets(targets, diskOperations);
+      this.docs.set(fileId, {
+        file: nextFile,
+        docRelativePath: record.docRelativePath,
+        digest: newDigest,
+      });
+      await this.refreshOriginalState();
+      return { file: structuredClone(nextFile), changed: true };
+    });
+  }
+
+  /**
+   * 永久删除原件、逐文件文档与缩略图缓存：只在原件在线时允许，缺失原件时拒绝并保留元数据。
+   * 要求调用者文件修订与当前一致；原件或缩略图路径出现链接、非普通文件时拒绝。
+   * 原件删除、缩略图清理与文档删除作为同一提交决定持久化到恢复记录，失败后重新打开可重放。
+   * 返回被删除文件的元数据（不含绝对路径）。
+   */
+  async deleteFile(fileIdRaw: string, options: DeleteFileOptions): Promise<FileMetadata> {
+    this.assertAccepting();
+    return this.exclusive(async () => {
+      this.assertUsable();
+      if (!isPlainObject(options)) {
+        throw new ProjectFilesError('INVALID_INPUT', '删除选项必须为对象');
+      }
+      for (const key of Object.keys(options)) {
+        if (key !== 'expectedRevision') {
+          throw new ProjectFilesError('INVALID_INPUT', `删除选项包含未知字段：${key}`);
+        }
+      }
+      if (
+        typeof options.expectedRevision !== 'number' ||
+        !Number.isSafeInteger(options.expectedRevision) ||
+        options.expectedRevision < 1
+      ) {
+        throw new ProjectFilesError('INVALID_INPUT', '预期文件修订号必须为正整数');
+      }
+      if (typeof fileIdRaw !== 'string' || fileIdRaw.trim() === '') {
+        throw new ProjectFilesError('INVALID_INPUT', '文件标识必须为非空字符串');
+      }
+      const fileId = fileIdRaw.trim().toLowerCase();
+      this.requireManifest();
+
+      const record = this.docs.get(fileId);
+      if (record === undefined) {
+        throw new ProjectFilesError('NOT_FOUND', `文件不存在：${fileId}`);
+      }
+      const existing = record.file;
+      if (existing.revision !== options.expectedRevision) {
+        throw new ProjectFilesError(
+          'CONFLICT',
+          `文件修订已变化（当前 ${existing.revision}），请重新加载后再试`,
+        );
+      }
+      const originalRootRelativePath = `${PROJECT_FILES_DIRECTORY}/${existing.relativePath}`;
+      const originalState = await this.inspectChain(originalRootRelativePath);
+      if (originalState === 'missing') {
+        throw new ProjectFilesError(
+          'NOT_FOUND',
+          `原件不存在，无法永久删除：files/${existing.relativePath}`,
+        );
+      }
+      const originalStats = await fs.lstat(this.absolutePath(originalRootRelativePath));
+      if (originalStats.isSymbolicLink() || !originalStats.isFile()) {
+        throw new ProjectFilesError(
+          'CONFLICT',
+          `原件路径不是普通文件：files/${existing.relativePath}`,
+        );
+      }
+      const thumbnailPath = thumbnailRelativePath(fileId);
+      const thumbnailState = await this.inspectChain(thumbnailPath);
+      let hasThumbnail = false;
+      if (thumbnailState === 'exists') {
+        const thumbnailStats = await fs.lstat(this.absolutePath(thumbnailPath));
+        if (thumbnailStats.isSymbolicLink() || !thumbnailStats.isFile()) {
+          throw new ProjectFilesError('CONFLICT', `缩略图路径不是普通文件：${thumbnailPath}`);
+        }
+        hasThumbnail = true;
+      }
+      await this.assertManifestUnchanged();
+
+      const diskOperations: RecoveryDiskOperation[] = [
+        {
+          kind: 'delete-original',
+          fileId,
+          path: originalRootRelativePath,
+          sizeBytes: String(originalStats.size),
+          modifiedAt: originalStats.mtime.toISOString(),
+        },
+      ];
+      if (hasThumbnail) {
+        diskOperations.push({ kind: 'delete-thumbnail', fileId, path: thumbnailPath });
+      }
+      const targets: RecoveryTarget[] = [
+        {
+          relativePath: record.docRelativePath,
+          oldSha256: record.digest,
+          newSha256: null,
+          content: null,
+        },
+      ];
+      this.validateTargets(targets);
+      await this.preflightTargets(targets);
+      await this.publishTargets(targets, diskOperations);
+      this.docs.delete(fileId);
+      await this.refreshOriginalState();
+      return structuredClone(existing);
     });
   }
 
@@ -1029,7 +1641,7 @@ export class ProjectFiles {
     });
   }
 
-  /** 校验根布局：根下只允许 config/files/data，配置目录只允许清单、写锁与恢复目录。 */
+  /** 校验根布局，包括项目独立索引和 SQLite 产生的伴随文件。 */
   private async validateRootLayout(): Promise<void> {
     const rootEntries = (await fs.readdir(this.rootPath)).sort();
     const expectedDirectories = [
@@ -1043,6 +1655,7 @@ export class ProjectFiles {
       }
     }
     for (const name of expectedDirectories) {
+      if (!rootEntries.includes(name) && name !== PROJECT_CONFIG_DIRECTORY) continue;
       if (!rootEntries.includes(name)) {
         throw new ProjectFilesError('INVALID_LAYOUT', `项目根缺少固定子目录：${name}`);
       }
@@ -1056,11 +1669,20 @@ export class ProjectFiles {
     const configAbs = path.join(this.rootPath, PROJECT_CONFIG_DIRECTORY);
     const configEntries = (await fs.readdir(configAbs)).sort();
     const allowedConfigEntries = new Set([
+      ...INDEX_FILES,
       PROJECT_MANIFEST_FILE,
       PROJECT_RECOVERY_DIRECTORY,
       PROJECT_LOCK_FILE,
+      THUMBNAILS_DIRECTORY,
     ]);
     for (const name of configEntries) {
+      if (INDEX_FILES.includes(name)) {
+        const database = path.join(configAbs, name);
+        await this.assertFile(database, `${CONFIG_PREFIX}/${name}`, '项目索引');
+        if ((await fs.lstat(database)).nlink !== 1) {
+          throw new ProjectFilesError('CONFLICT', '项目索引不允许使用硬链接');
+        }
+      }
       if (!allowedConfigEntries.has(name) && !isTempFileName(name)) {
         throw new ProjectFilesError('UNKNOWN_CONTENT', `配置目录包含未知内容：${CONFIG_PREFIX}/${name}`);
       }
@@ -1071,19 +1693,21 @@ export class ProjectFiles {
         '缺少项目清单 config/manifest.json，拒绝自动初始化或重建',
       );
     }
-    if (!configEntries.includes(PROJECT_RECOVERY_DIRECTORY)) {
-      throw new ProjectFilesError('INVALID_LAYOUT', `配置目录缺少固定子目录：${RECOVERY_RELATIVE_DIRECTORY}`);
-    }
     await this.assertFile(
       path.join(configAbs, PROJECT_MANIFEST_FILE),
       MANIFEST_RELATIVE_PATH,
       '配置目录',
     );
-    await this.assertDirectory(
-      path.join(configAbs, PROJECT_RECOVERY_DIRECTORY),
-      RECOVERY_RELATIVE_DIRECTORY,
-      '配置目录',
-    );
+    if (configEntries.includes(PROJECT_RECOVERY_DIRECTORY)) {
+      await this.assertDirectory(path.join(configAbs, PROJECT_RECOVERY_DIRECTORY), RECOVERY_RELATIVE_DIRECTORY, '配置目录');
+    }
+    if (configEntries.includes(THUMBNAILS_DIRECTORY)) {
+      await this.assertDirectory(
+        path.join(configAbs, THUMBNAILS_DIRECTORY),
+        THUMBNAILS_RELATIVE_DIRECTORY,
+        '配置目录',
+      );
+    }
     if (configEntries.includes(PROJECT_LOCK_FILE)) {
       await this.assertFile(
         path.join(configAbs, PROJECT_LOCK_FILE),
@@ -1197,6 +1821,14 @@ export class ProjectFiles {
 
   /** 恢复未完成提交并加载磁盘状态。 */
   private async recoverAndLoad(): Promise<void> {
+    // 部分压缩工具省略空目录。持锁并核验清单后才补齐空的恢复目录。
+    for (const directory of [RECOVERY_RELATIVE_DIRECTORY, PROJECT_FILES_DIRECTORY, PROJECT_DATA_DIRECTORY]) {
+      const target = path.join(this.rootPath, directory);
+      if (!(await lstatOrNull(target))) {
+        deserializeProjectManifest(await fs.readFile(path.join(this.rootPath, MANIFEST_RELATIVE_PATH), 'utf8'));
+        await fs.mkdir(target);
+      }
+    }
     const appliedRecordPaths: string[] = [];
     await this.replayRecoveryRecords(appliedRecordPaths);
     await this.cleanupTempFiles();
@@ -1266,8 +1898,274 @@ export class ProjectFiles {
     }
   }
 
-  /** 重放一条恢复记录：已是新版的跳过，仍是旧版的继续，内容未知的保留证据并拒绝。 */
+  /**
+   * 扫描当前数据目录，返回受管文件相对路径到文件标识的映射。
+   * 仅用于恢复重放时核对磁盘操作确实关联到受管文件，并防止覆盖其他文件的路径。
+   */
+  private async collectCurrentManagedPaths(): Promise<Map<string, string>> {
+    const managed = new Map<string, string>();
+    try {
+      const dataTree = await walkRegularTree(path.join(this.rootPath, PROJECT_DATA_DIRECTORY), {
+        label: '数据目录',
+        prefix: PROJECT_DATA_DIRECTORY,
+      });
+      for (const relativePath of dataTree.files) {
+        if (!UUID_JSON_FILE_PATTERN.test(path.posix.basename(relativePath))) {
+          continue;
+        }
+        const fileInfo = await this.readFileSafe(`${DATA_PREFIX}${relativePath}`, true);
+        if (fileInfo === null) {
+          continue;
+        }
+        const file = deserializeFileMetadata(fileInfo.text);
+        managed.set(file.relativePath, file.fileId);
+      }
+    } catch (error) {
+      throw new ProjectFilesError(
+        'RECOVERY_CONFLICT',
+        '恢复记录重放前无法核对当前项目文档，保留现场等待人工处理',
+        { cause: error },
+      );
+    }
+    return managed;
+  }
+
+  /** 写入时取受管文件路径映射：已加载时直接用内存快照，重放前才扫描数据目录。 */
+  private async currentManagedPathsForWrite(): Promise<Map<string, string>> {
+    if (this.manifest !== null) {
+      const managed = new Map<string, string>();
+      for (const record of this.docs.values()) {
+        managed.set(record.file.relativePath, record.file.fileId);
+      }
+      return managed;
+    }
+    return this.collectCurrentManagedPaths();
+  }
+
+  /** 恢复重放中逐段核对根相对路径；路径含链接或未知内容时按恢复冲突保留现场。 */
+  private async inspectRecoveryChain(
+    record: RecoveryRecord,
+    relativePath: string,
+  ): Promise<'missing' | 'exists'> {
+    try {
+      return await this.inspectChain(relativePath);
+    } catch (error) {
+      if (error instanceof ProjectFilesError) {
+        throw new ProjectFilesError(
+          'RECOVERY_CONFLICT',
+          `恢复记录 ${record.operationId} 与当前磁盘状态冲突，保留现场等待人工处理：${error.message}`,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+  }
+
+  /** 恢复重放时核对原件是普通非链接文件，且大小与修改时间与记录指纹一致。 */
+  private async verifyRecoveryOriginal(
+    record: RecoveryRecord,
+    rootRelativePath: string,
+    sizeBytes: string,
+    modifiedAt: string,
+  ): Promise<void> {
+    let stats: import('node:fs').Stats;
+    try {
+      stats = await fs.lstat(this.absolutePath(rootRelativePath));
+    } catch (error) {
+      throw new ProjectFilesError(
+        'RECOVERY_CONFLICT',
+        `恢复记录 ${record.operationId} 无法核对原件状态，保留现场等待人工处理：${rootRelativePath}`,
+        { cause: error },
+      );
+    }
+    if (stats.isSymbolicLink() || !stats.isFile()) {
+      throw new ProjectFilesError(
+        'RECOVERY_CONFLICT',
+        `恢复记录 ${record.operationId} 遇到非普通文件或链接，保留现场等待人工处理：${rootRelativePath}`,
+      );
+    }
+    if (String(stats.size) !== sizeBytes || stats.mtime.toISOString() !== modifiedAt) {
+      throw new ProjectFilesError(
+        'RECOVERY_CONFLICT',
+        `恢复记录 ${record.operationId} 与当前原件指纹不一致，保留现场等待人工处理：${rootRelativePath}`,
+      );
+    }
+  }
+
+  /**
+   * 执行或重放一条磁盘操作：原件改名、原件删除或缩略图清理。
+   * 已是预期结果时跳过；路径出现链接、非普通文件、未关联受管文件或指纹不符时保留现场并报冲突。
+   */
+  private async applyDiskOperation(
+    record: RecoveryRecord,
+    operation: RecoveryDiskOperation,
+    managedPaths: ReadonlyMap<string, string>,
+    dryRun = false,
+  ): Promise<void> {
+    const conflict = (detail: string): never => {
+      throw new ProjectFilesError(
+        'RECOVERY_CONFLICT',
+        `恢复记录 ${record.operationId} 与当前原件状态冲突，保留现场等待人工处理：${detail}`,
+      );
+    };
+    if (operation.kind === 'rename-original') {
+      const fromRelativePath = originalRelativePathOf(operation.from);
+      const toRelativePath = originalRelativePathOf(operation.to);
+      const fromOwner = managedPaths.get(fromRelativePath);
+      const toOwner = managedPaths.get(toRelativePath);
+      if (toOwner !== undefined && toOwner !== operation.fileId) {
+        conflict(operation.to);
+      }
+      const docStillOld = fromOwner === operation.fileId;
+      const docAlreadyNew = toOwner === operation.fileId;
+      if (!docStillOld && !docAlreadyNew) {
+        conflict(operation.from);
+      }
+      const fromState = await this.inspectRecoveryChain(record, operation.from);
+      const toState = await this.inspectRecoveryChain(record, operation.to);
+      const fromAbs = this.absolutePath(operation.from);
+      const toAbs = this.absolutePath(operation.to);
+      const sameComparable =
+        normalizeComparablePath(fromAbs) === normalizeComparablePath(toAbs);
+      const renameOriginal = async (): Promise<void> => {
+        try {
+          await fs.rename(fromAbs, toAbs);
+        } catch (error) {
+          throw new ProjectFilesError(
+            'RECOVERY_CONFLICT',
+            `恢复记录 ${record.operationId} 无法完成原件改名，保留现场等待人工处理：${operation.to}`,
+            { cause: error },
+          );
+        }
+        await syncDirectoryBestEffort(path.dirname(toAbs));
+      };
+      if (docStillOld) {
+        if (fromState === 'missing') {
+          if (toState !== 'exists') {
+            conflict(operation.from);
+          }
+          await this.verifyRecoveryOriginal(record, operation.to, operation.sizeBytes, operation.modifiedAt);
+          return;
+        }
+        await this.verifyRecoveryOriginal(record, operation.from, operation.sizeBytes, operation.modifiedAt);
+        if (toState === 'exists') {
+          if (!sameComparable) {
+            conflict(operation.to);
+          }
+          if (dryRun) {
+            return;
+          }
+          await renameOriginal();
+          return;
+        }
+        if (dryRun) {
+          return;
+        }
+        await renameOriginal();
+        return;
+      }
+      if (sameComparable) {
+        if (toState !== 'exists') {
+          conflict(operation.to);
+        }
+        await this.verifyRecoveryOriginal(record, operation.to, operation.sizeBytes, operation.modifiedAt);
+        if (dryRun) {
+          return;
+        }
+        await renameOriginal();
+        return;
+      }
+      if (fromState === 'exists' || toState !== 'exists') {
+        conflict(operation.from);
+      }
+      await this.verifyRecoveryOriginal(record, operation.to, operation.sizeBytes, operation.modifiedAt);
+      return;
+    }
+    if (operation.kind === 'delete-original') {
+      const relativePath = originalRelativePathOf(operation.path);
+      const state = await this.inspectRecoveryChain(record, operation.path);
+      if (state === 'missing') {
+        return;
+      }
+      if (managedPaths.get(relativePath) !== operation.fileId) {
+        conflict(operation.path);
+      }
+      await this.verifyRecoveryOriginal(record, operation.path, operation.sizeBytes, operation.modifiedAt);
+      if (dryRun) {
+        return;
+      }
+      try {
+        await fs.unlink(this.absolutePath(operation.path));
+      } catch (error) {
+        throw new ProjectFilesError(
+          'RECOVERY_CONFLICT',
+          `恢复记录 ${record.operationId} 无法删除原件，保留现场等待人工处理：${operation.path}`,
+          { cause: error },
+        );
+      }
+      return;
+    }
+    const thumbnailState = await this.inspectRecoveryChain(record, operation.path);
+    if (thumbnailState === 'missing') {
+      return;
+    }
+    let stats: import('node:fs').Stats;
+    try {
+      stats = await fs.lstat(this.absolutePath(operation.path));
+    } catch (error) {
+      throw new ProjectFilesError(
+        'RECOVERY_CONFLICT',
+        `恢复记录 ${record.operationId} 无法核对缩略图缓存，保留现场等待人工处理：${operation.path}`,
+        { cause: error },
+      );
+    }
+    if (stats.isSymbolicLink() || !stats.isFile()) {
+      conflict(operation.path);
+    }
+    if (dryRun) {
+      return;
+    }
+    try {
+      await fs.unlink(this.absolutePath(operation.path));
+    } catch (error) {
+      throw new ProjectFilesError(
+        'RECOVERY_CONFLICT',
+        `恢复记录 ${record.operationId} 无法清理缩略图缓存，保留现场等待人工处理：${operation.path}`,
+        { cause: error },
+      );
+    }
+  }
+
+  /**
+   * 重放一条恢复记录：先磁盘操作再 JSON 目标；已是新版/已删除的跳过，
+   * 仍是旧版的继续，内容未知的保留证据并拒绝。
+   */
   private async applyRecoveryRecord(record: RecoveryRecord): Promise<void> {
+    const diskOperations = record.diskOperations ?? [];
+    // 任何磁盘操作或 JSON 写入前先核对全部目标的当前摘要：只允许仍是记录中的旧版或已是新版，
+    // 出现离线编辑等未知内容时立即保留现场并拒绝，避免先改动原件或部分文档。
+    for (const target of record.targets) {
+      const current = await this.readFileSafe(target.relativePath, true);
+      const currentSha = current === null ? null : current.digest;
+      if (currentSha !== target.newSha256 && currentSha !== target.oldSha256) {
+        throw new ProjectFilesError(
+          'RECOVERY_CONFLICT',
+          `恢复记录 ${record.operationId} 与当前内容冲突，保留现场等待人工处理：${target.relativePath}`,
+        );
+      }
+    }
+    const managedPaths =
+      diskOperations.length > 0
+        ? await this.collectCurrentManagedPaths()
+        : new Map<string, string>();
+    // 磁盘操作先整体演练一遍：任一操作出现链接、占用、指纹不符或未关联受管文件时，
+    // 在改动任何原件或缩略图之前拒绝并保留现场。
+    for (const operation of diskOperations) {
+      await this.applyDiskOperation(record, operation, managedPaths, true);
+    }
+    for (const operation of diskOperations) {
+      await this.applyDiskOperation(record, operation, managedPaths);
+    }
     for (const target of record.targets) {
       const current = await this.readFileSafe(target.relativePath, true);
       const currentSha = current === null ? null : current.digest;
@@ -1378,11 +2276,12 @@ export class ProjectFiles {
       throw new ProjectFilesError('INVALID_METADATA', `元数据引用不一致${detail}`);
     }
 
-    const originals = await this.scanOriginalFiles();
+    const tree = await this.scanOriginalTree();
     this.manifest = manifestInfo.manifest;
     this.manifestDigest = manifestInfo.digest;
     this.docs = docs;
-    this.missingIds = computeMissingIds(docs, originals);
+    this.missingIds = computeMissingIds(docs, tree.files);
+    this.directories = tree.directories;
   }
 
   /** 读取并规范化项目清单文件，返回清单与磁盘原始摘要。 */
@@ -1406,19 +2305,23 @@ export class ProjectFiles {
     return { manifest, digest: file.digest };
   }
 
-  /** 扫描原件目录，返回全部原件的相对路径集合；遇到链接或特殊条目抛出冲突。 */
-  private async scanOriginalFiles(): Promise<Set<string>> {
+  /**
+   * 扫描原件目录，返回全部原件的相对路径集合与全部目录（含空目录、已排序）；
+   * 遇到链接或特殊条目抛出冲突。
+   */
+  private async scanOriginalTree(): Promise<{ files: Set<string>; directories: string[] }> {
     const tree = await walkRegularTree(path.join(this.rootPath, PROJECT_FILES_DIRECTORY), {
       label: '原件目录',
       prefix: PROJECT_FILES_DIRECTORY,
     });
-    return new Set(tree.files);
+    return { files: new Set(tree.files), directories: [...tree.directories].sort() };
   }
 
-  /** 重新计算缺失原件对应的文档标识。 */
-  private async refreshMissingIds(): Promise<void> {
-    const originals = await this.scanOriginalFiles();
-    this.missingIds = computeMissingIds(this.docs, originals);
+  /** 重新扫描原件目录并更新缺失原件标识与真实目录列表。 */
+  private async refreshOriginalState(): Promise<void> {
+    const tree = await this.scanOriginalTree();
+    this.missingIds = computeMissingIds(this.docs, tree.files);
+    this.directories = tree.directories;
   }
 
   /** 确认原件存在、为非链接普通文件并返回其状态（跟随逐段核对后的路径）。 */
@@ -1575,10 +2478,8 @@ export class ProjectFiles {
     return true;
   }
 
-  /** 提交的内部实现；调用方负责串行与可用性检查。 */
-  private async commitInternal(request: ProjectCommitRequest): Promise<ProjectSnapshot> {
-    const manifest = this.requireManifest();
-    // 提交前核对清单文件未被外部修改；并发编辑要求重新加载，不以后写覆盖。
+  /** 提交前核对清单文件未被外部修改；并发编辑要求重新加载，不以后写覆盖。 */
+  private async assertManifestUnchanged(): Promise<void> {
     const manifestOnDisk = await this.readFileSafe(MANIFEST_RELATIVE_PATH, false);
     if (manifestOnDisk === null || manifestOnDisk.digest !== this.manifestDigest) {
       throw new ProjectFilesError(
@@ -1586,6 +2487,12 @@ export class ProjectFiles {
         `清单内容与打开时不一致或被外部修改，拒绝覆盖：${MANIFEST_RELATIVE_PATH}`,
       );
     }
+  }
+
+  /** 提交的内部实现；调用方负责串行与可用性检查。 */
+  private async commitInternal(request: ProjectCommitRequest): Promise<ProjectSnapshot> {
+    const manifest = this.requireManifest();
+    await this.assertManifestUnchanged();
     if (!isPlainObject(request)) {
       throw new ProjectFilesError('INVALID_INPUT', '提交内容必须为对象');
     }
@@ -1710,7 +2617,7 @@ export class ProjectFiles {
         });
       }
     }
-    await this.refreshMissingIds();
+    await this.refreshOriginalState();
     return this.buildSnapshot();
   }
 
@@ -1756,11 +2663,15 @@ export class ProjectFiles {
   }
 
   /**
-   * 发布提交目标：单目标直接原子替换/删除；多目标先持久化恢复记录，
-   * 再逐目标发布，全部完成后删除恢复记录。中途失败时保留记录并让实例不可继续使用。
+   * 发布提交目标：没有磁盘操作的单目标直接原子替换/删除；
+   * 多目标或含原件/缩略图磁盘操作时先持久化恢复记录，再按「磁盘操作 → JSON 目标」发布，
+   * 全部完成后删除恢复记录。中途失败时保留记录并让实例不可继续使用。
    */
-  private async publishTargets(targets: readonly RecoveryTarget[]): Promise<void> {
-    if (targets.length === 1) {
+  private async publishTargets(
+    targets: readonly RecoveryTarget[],
+    diskOperations: readonly RecoveryDiskOperation[] = [],
+  ): Promise<void> {
+    if (diskOperations.length === 0 && targets.length === 1) {
       const target = targets[0];
       if (target !== undefined) {
         await this.applyDirectTarget(target);
@@ -1774,6 +2685,7 @@ export class ProjectFiles {
       projectId: this.requireManifest().projectId,
       createdAt: new Date().toISOString(),
       targets: [...targets],
+      ...(diskOperations.length > 0 ? { diskOperations: [...diskOperations] } : {}),
     };
     const recordRelativePath = `${RECOVERY_RELATIVE_DIRECTORY}/${operationId}.json`;
     const recordText = `${JSON.stringify(record, null, JSON_INDENT)}\n`;
@@ -1791,6 +2703,15 @@ export class ProjectFiles {
     }
     // 恢复记录落稳后才发布正式目标；任何发布失败都保留记录并让实例停止写入。
     try {
+      if (diskOperations.length > 0) {
+        const managedPaths = await this.currentManagedPathsForWrite();
+        for (const operation of diskOperations) {
+          await this.applyDiskOperation(record, operation, managedPaths, true);
+        }
+        for (const operation of diskOperations) {
+          await this.applyDiskOperation(record, operation, managedPaths);
+        }
+      }
       for (const target of targets) {
         await this.applyDirectTarget(target);
       }
@@ -1841,6 +2762,7 @@ export class ProjectFiles {
       manifest: structuredClone(manifest),
       files,
       missingIds: [...this.missingIds],
+      directories: [...this.directories],
     };
   }
 }

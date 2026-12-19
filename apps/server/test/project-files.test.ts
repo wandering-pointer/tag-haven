@@ -69,14 +69,14 @@ function manifestInput(overrides: Partial<ProjectManifest> = {}): ProjectManifes
     createdAt: time,
     updatedAt: time,
     name: '示例项目',
-    tags: [{ id: TAG_IMPORTANT, name: '重要', retired: false }],
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
     groups: [],
     ...overrides,
   };
 }
 
 /** 构造一份逐文件文档输入。 */
-function fileInput(fileId: string, relativePath: string, tagIds: string[] = []): FileMetadata {
+function fileInput(fileId: string, relativePath: string, tags: string[] = []): FileMetadata {
   const time = '2025-01-02T03:04:05.000Z';
   return {
     formatVersion: METADATA_FORMAT_VERSION,
@@ -86,8 +86,92 @@ function fileInput(fileId: string, relativePath: string, tagIds: string[] = []):
     updatedAt: time,
     fileId,
     relativePath,
-    tagIds,
+    tags,
   };
+}
+
+/** 在配置目录写入缩略图缓存文件（config/thumbnails/<fileId>.png）。 */
+async function writeThumbnail(root: string, fileId: string, content = 'thumb'): Promise<void> {
+  const directory = path.join(root, 'config', 'thumbnails');
+  await fs.mkdir(directory, { recursive: true });
+  await fs.writeFile(path.join(directory, `${fileId}.png`), content);
+}
+
+/** 构造更新逐文件文档的恢复目标。 */
+function updateDocTarget(
+  fileId: string,
+  oldContent: string,
+  newContent: string,
+): Record<string, unknown> {
+  return {
+    relativePath: `data/${fileId}.json`,
+    oldSha256: sha256(oldContent),
+    newSha256: sha256(newContent),
+    content: newContent,
+  };
+}
+
+/** 构造删除逐文件文档的恢复目标。 */
+function deleteDocTarget(fileId: string, oldContent: string): Record<string, unknown> {
+  return {
+    relativePath: `data/${fileId}.json`,
+    oldSha256: sha256(oldContent),
+    newSha256: null,
+    content: null,
+  };
+}
+
+/** 构造原件改名的磁盘操作；指纹取自文件当前观察值。 */
+function renameOriginalOperation(
+  file: FileMetadata,
+  nextRelativePath: string,
+): Record<string, unknown> {
+  return {
+    kind: 'rename-original',
+    fileId: file.fileId,
+    from: `files/${file.relativePath}`,
+    to: `files/${nextRelativePath}`,
+    sizeBytes: file.observation?.sizeBytes ?? '',
+    modifiedAt: file.observation?.modifiedAt ?? '',
+  };
+}
+
+/** 写入一条恢复记录，返回记录文件路径。 */
+async function writeRecoveryRecord(
+  root: string,
+  record: Record<string, unknown>,
+): Promise<string> {
+  const recordPath = path.join(root, 'config', 'recovery', `${String(record.operationId)}.json`);
+  await fs.writeFile(recordPath, `${JSON.stringify(record, null, 2)}\n`);
+  return recordPath;
+}
+
+/** 初始化一个带既有原件的项目并关闭，供恢复重放测试准备现场。 */
+async function prepareClosedProject(
+  base: string,
+  name: string,
+  entries: Array<{ fileId: string; relativePath: string; content: string }>,
+): Promise<{ root: string; files: FileMetadata[] }> {
+  const root = path.join(base, name);
+  const project = await ProjectFiles.initialize(root, {
+    name: '示例项目',
+    projectId: PROJECT_ID,
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
+  });
+  const files: FileMetadata[] = [];
+  for (const entry of entries) {
+    const absolute = path.join(root, 'files', ...entry.relativePath.split('/'));
+    await fs.mkdir(path.dirname(absolute), { recursive: true });
+    await fs.writeFile(absolute, entry.content);
+    const stats = await fs.stat(absolute);
+    files.push({
+      ...fileInput(entry.fileId, entry.relativePath, ['重要']),
+      observation: { sizeBytes: String(stats.size), modifiedAt: stats.mtime.toISOString() },
+    });
+  }
+  await project.commit({ files });
+  await project.close();
+  return { root, files };
 }
 
 test('initialize 只在空目录创建固定布局，快照不包含绝对路径', async (t) => {
@@ -95,7 +179,7 @@ test('initialize 只在空目录创建固定布局，快照不包含绝对路径
   const root = path.join(base, 'project');
   const project = await ProjectFiles.initialize(root, {
     name: '示例项目',
-    tags: [{ id: TAG_IMPORTANT, name: '重要', retired: false }],
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
     projectId: PROJECT_ID,
     now: new Date('2025-01-02T03:04:05Z'),
   });
@@ -199,19 +283,22 @@ test('open 拒绝损坏清单、未知配置内容与非法文档', async (t) =>
   await fs.rm(path.join(root, 'data', 'stray.txt'));
 });
 
-test('文件标识重复与引用错误在打开时被拒绝', async (t) => {
+test('文件标识重复与项目归属错误在打开时被拒绝', async (t) => {
   const base = await createTempRoot(t);
   const root = path.join(base, 'project');
   const project = await ProjectFiles.initialize(root, {
     name: '示例项目',
     projectId: PROJECT_ID,
-    tags: [{ id: TAG_IMPORTANT, name: '重要', retired: false }],
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
   });
-  const fileA = fileInput('cccccccc-0000-4000-8000-000000000001', 'a.txt', [TAG_IMPORTANT]);
+  const fileA = fileInput('cccccccc-0000-4000-8000-000000000001', 'a.txt', ['重要']);
   await project.commit({ files: [fileA] });
   await project.close();
 
-  const badRef = { ...fileInput('cccccccc-0000-4000-8000-000000000002', 'b.txt'), tagIds: ['dddddddd-0000-4000-8000-000000000001'] };
+  const badRef = {
+    ...fileInput('cccccccc-0000-4000-8000-000000000002', 'b.txt'),
+    projectId: 'dddddddd-0000-4000-8000-000000000001',
+  };
   const badDocPath = path.join(root, 'data', `${badRef.fileId}.json`);
   await fs.writeFile(badDocPath, serializeFileMetadata(badRef));
   const refError = await captureError(ProjectFiles.open(root));
@@ -231,6 +318,58 @@ test('文件标识重复与引用错误在打开时被拒绝', async (t) => {
     duplicateError.code === 'CONFLICT' || duplicateError.code === 'INVALID_METADATA',
     `重复标识应被拒绝，实际：${duplicateError.code}`,
   );
+});
+
+test('open 接受不依赖预设的文件标签，并拒绝旧代次清单与逐文件文档', async (t) => {
+  const base = await createTempRoot(t);
+  const root = path.join(base, 'project');
+  const project = await ProjectFiles.initialize(root, { name: '示例项目', projectId: PROJECT_ID });
+  const fileId = 'cccccccc-0000-4000-8000-000000000021';
+  const fileA = fileInput(fileId, 'a.txt', ['未收录', '自由标签']);
+  await project.commit({ files: [fileA] });
+  await project.close();
+
+  const opened = await ProjectFiles.open(root);
+  try {
+    const snapshot = await opened.read();
+    assert.deepEqual(snapshot.manifest.tags, []);
+    assert.deepEqual(snapshot.files[0]?.tags, ['未收录', '自由标签']);
+  } finally {
+    await opened.close();
+  }
+
+  const manifestPath = path.join(root, 'config', 'manifest.json');
+  const manifestText = await fs.readFile(manifestPath, 'utf8');
+  const legacyManifest = {
+    ...(JSON.parse(manifestText) as Record<string, unknown>),
+    formatVersion: 1,
+  };
+  const legacyManifestText = `${JSON.stringify(legacyManifest, null, 2)}\n`;
+  await fs.writeFile(manifestPath, legacyManifestText);
+  const manifestError = await captureError(ProjectFiles.open(root));
+  assert.equal(manifestError.code, 'INVALID_MANIFEST');
+  assert.equal(await fs.readFile(manifestPath, 'utf8'), legacyManifestText, '旧代次清单原文应保留');
+  await fs.writeFile(manifestPath, manifestText);
+
+  const docPath = path.join(root, 'data', `${fileId}.json`);
+  const legacyDocText = `${JSON.stringify(
+    {
+      formatVersion: 1,
+      projectId: PROJECT_ID,
+      revision: 1,
+      createdAt: fileA.createdAt,
+      updatedAt: fileA.updatedAt,
+      fileId,
+      relativePath: 'a.txt',
+      tagIds: [TAG_IMPORTANT],
+    },
+    null,
+    2,
+  )}\n`;
+  await fs.writeFile(docPath, legacyDocText);
+  const docError = await captureError(ProjectFiles.open(root));
+  assert.equal(docError.code, 'INVALID_METADATA');
+  assert.equal(await fs.readFile(docPath, 'utf8'), legacyDocText, '旧代次文档原文应保留');
 });
 
 test('同一进程与跨进程均拒绝重复打开；关闭后可重新打开', async (t) => {
@@ -308,7 +447,7 @@ test('adoptFile 必须显式确认，落地镜像文档并记录观察值', asyn
   const project = await ProjectFiles.initialize(root, {
     name: '示例项目',
     projectId: PROJECT_ID,
-    tags: [{ id: TAG_IMPORTANT, name: '重要', retired: false }],
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
   });
   t.after(async () => {
     await project.close();
@@ -332,20 +471,29 @@ test('adoptFile 必须显式确认，落地镜像文档并记录观察值', asyn
   const outside = await captureError(project.adoptFile('../project/files/root.txt', { confirm: true }));
   assert.equal(outside.code, 'INVALID_INPUT');
 
-  const unknownTag = await captureError(
-    project.adoptFile('docs/a.txt', { confirm: true, tagIds: ['dddddddd-0000-4000-8000-000000000001'] }),
+  const invalidTag = await captureError(
+    project.adoptFile('docs/a.txt', { confirm: true, tags: ['非法\u0000名称'] }),
   );
-  assert.equal(unknownTag.code, 'INVALID_INPUT');
+  assert.equal(invalidTag.code, 'INVALID_INPUT');
+  const nonArrayTags = await captureError(
+    project.adoptFile('docs/a.txt', { confirm: true, tags: '重要' } as never),
+  );
+  assert.equal(nonArrayTags.code, 'INVALID_INPUT');
+  const legacyTagIds = await captureError(
+    project.adoptFile('docs/a.txt', { confirm: true, tagIds: [TAG_IMPORTANT] } as never),
+  );
+  assert.equal(legacyTagIds.code, 'INVALID_INPUT');
+  assert.equal((await project.read()).files.length, 0);
 
   const adopted = await project.adoptFile('docs/a.txt', {
     confirm: true,
-    tagIds: [TAG_IMPORTANT],
+    tags: [' 重要 ', 'Ｃat', 'cat', '未收录'],
     now: new Date('2025-03-04T05:06:07Z'),
   });
   assert.equal(adopted.relativePath, 'docs/a.txt');
   assert.equal(adopted.projectId, PROJECT_ID);
   assert.equal(adopted.revision, 1);
-  assert.deepEqual(adopted.tagIds, [TAG_IMPORTANT]);
+  assert.deepEqual(adopted.tags, ['重要', 'Ｃat', '未收录']);
   assert.equal(adopted.observation?.sizeBytes, '5');
   assert.equal(adopted.observation?.modifiedAt, (await fs.stat(path.join(root, 'files', 'docs', 'a.txt'))).mtime.toISOString());
   assert.equal(adopted.createdAt, '2025-03-04T05:06:07.000Z');
@@ -353,6 +501,8 @@ test('adoptFile 必须显式确认，落地镜像文档并记录观察值', asyn
   const docPath = path.join(root, 'data', 'docs', `${adopted.fileId}.json`);
   const onDisk = JSON.parse(await fs.readFile(docPath, 'utf8')) as FileMetadata;
   assert.deepEqual(onDisk, adopted);
+  assert.ok(!('tagIds' in onDisk));
+  assert.equal(onDisk.formatVersion, 2);
   assert.equal(await fs.readFile(path.join(root, 'files', 'docs', 'a.txt'), 'utf8'), 'hello');
 
   const again = await captureError(project.adoptFile('docs/a.txt', { confirm: true }));
@@ -373,7 +523,7 @@ test('rebindFile 在外部移动后保留身份、标签与来源，只改项目
   const project = await ProjectFiles.initialize(root, {
     name: '示例项目',
     projectId: PROJECT_ID,
-    tags: [{ id: TAG_IMPORTANT, name: '重要', retired: false }],
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
   });
   t.after(async () => {
     await project.close();
@@ -390,11 +540,12 @@ test('rebindFile 在外部移动后保留身份、标签与来源，只改项目
   const oldStats = await fs.stat(path.join(root, 'files', 'old.txt'));
   const createdAt = '2025-01-02T03:04:05.000Z';
   const initial: FileMetadata = {
-    ...fileInput(fileId, 'old.txt', [TAG_IMPORTANT]),
+    ...fileInput(fileId, 'old.txt', ['自由标签']),
     createdAt,
     updatedAt: createdAt,
     observation: { sizeBytes: '5', modifiedAt: oldStats.mtime.toISOString() },
     source,
+    note: '移动前的备注',
   };
   await project.commit({ files: [initial] });
 
@@ -416,8 +567,9 @@ test('rebindFile 在外部移动后保留身份、标签与来源，只改项目
   assert.equal(rebound.revision, 2);
   assert.equal(rebound.createdAt, createdAt);
   assert.equal(rebound.updatedAt, '2025-03-04T05:06:07.000Z');
-  assert.deepEqual(rebound.tagIds, [TAG_IMPORTANT]);
+  assert.deepEqual(rebound.tags, ['自由标签']);
   assert.deepEqual(rebound.source, source);
+  assert.equal(rebound.note, '移动前的备注');
   const newStats = await fs.stat(path.join(root, 'files', 'moved', 'renamed.txt'));
   assert.deepEqual(rebound.observation, {
     sizeBytes: '5',
@@ -454,7 +606,7 @@ test('rebindFile 校验显式确认、预期修订、路径与旧新原件状态
   const project = await ProjectFiles.initialize(root, {
     name: '示例项目',
     projectId: PROJECT_ID,
-    tags: [{ id: TAG_IMPORTANT, name: '重要', retired: false }],
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
   });
   t.after(async () => {
     await project.close();
@@ -468,7 +620,7 @@ test('rebindFile 校验显式确认、预期修订、路径与旧新原件状态
   await fs.writeFile(path.join(root, 'files', 'candidate.txt'), 'candidate');
   await project.commit({
     files: [
-      fileInput(fileA, 'a.txt', [TAG_IMPORTANT]),
+      fileInput(fileA, 'a.txt', ['重要']),
       fileInput(fileB, 'b.txt', []),
     ],
   });
@@ -540,7 +692,7 @@ test('跨目录移动先发布新镜像文档再清理旧文档，恢复记录�
   const project = await ProjectFiles.initialize(root, {
     name: '示例项目',
     projectId: PROJECT_ID,
-    tags: [{ id: TAG_IMPORTANT, name: '重要', retired: false }],
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
   });
   await project.close();
 
@@ -556,7 +708,7 @@ test('跨目录移动先发布新镜像文档再清理旧文档，恢复记录�
   const stats = await fs.stat(path.join(root, 'files', 'b', 'new.txt'));
 
   const oldFile: FileMetadata = {
-    ...fileInput(fileId, 'a/old.txt', [TAG_IMPORTANT]),
+    ...fileInput(fileId, 'a/old.txt', ['重要']),
     revision: 1,
     source,
     observation: { sizeBytes: '3', modifiedAt: '2025-01-02T03:04:05.000Z' },
@@ -646,7 +798,7 @@ test('commit 原子写入清单与文档并校验引用、身份与外部修改'
   const project = await ProjectFiles.initialize(root, {
     name: '示例项目',
     projectId: PROJECT_ID,
-    tags: [{ id: TAG_IMPORTANT, name: '重要', retired: false }],
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
   });
   t.after(async () => {
     await project.close();
@@ -658,12 +810,12 @@ test('commit 原子写入清单与文档并校验引用、身份与外部修改'
     revision: 2,
     updatedAt: '2025-02-03T04:05:06.000Z',
     tags: [
-      { id: TAG_IMPORTANT, name: '重要', retired: false },
-      { id: TAG_REPORT, name: '报告', retired: false },
+      { id: TAG_IMPORTANT, name: '重要' },
+      { id: TAG_REPORT, name: '报告' },
     ],
   });
-  const fileA = fileInput(fileAId, 'note.txt', [TAG_IMPORTANT]);
-  const fileB = fileInput(fileBId, 'docs/报告/年度.pdf', [TAG_REPORT]);
+  const fileA = fileInput(fileAId, 'note.txt', ['重要']);
+  const fileB = fileInput(fileBId, 'docs/报告/年度.pdf', ['报告']);
 
   const result = await project.commit({ manifest: nextManifest, files: [fileA, fileB] });
   assert.equal(result.snapshot.manifest.revision, 2);
@@ -684,9 +836,9 @@ test('commit 原子写入清单与文档并校验引用、身份与外部修改'
   const noop = await project.commit({ manifest: result.snapshot.manifest, files: [fileA, fileB] });
   assert.deepEqual(noop.snapshot, result.snapshot);
 
-  // 引用不存在的标签。
+  // 空白标签名不合法。
   const badTag = fileInput('cccccccc-0000-4000-8000-000000000003', 'bad.txt', [
-    'dddddddd-0000-4000-8000-000000000001',
+    '  ',
   ]);
   const badTagError = await captureError(project.commit({ files: [badTag] }));
   assert.equal(badTagError.code, 'INVALID_INPUT');
@@ -705,7 +857,7 @@ test('commit 原子写入清单与文档并校验引用、身份与外部修改'
   const manifestPath = path.join(root, 'config', 'manifest.json');
   const externalManifest = `${manifestOnDisk.trim()} \n`;
   await fs.writeFile(manifestPath, externalManifest);
-  const updatedFileA = { ...fileA, tagIds: [TAG_IMPORTANT, TAG_REPORT] };
+  const updatedFileA = { ...fileA, tags: ['重要', '报告'] };
   const conflict = await captureError(project.commit({ files: [updatedFileA] }));
   assert.equal(conflict.code, 'CONFLICT');
   assert.equal(await fs.readFile(manifestPath, 'utf8'), externalManifest, '外部内容不得被覆盖');
@@ -837,10 +989,10 @@ test('多目标提交通过恢复记录补完：已新版跳过、旧版继续',
   const project = await ProjectFiles.initialize(root, {
     name: '示例项目',
     projectId: PROJECT_ID,
-    tags: [{ id: TAG_IMPORTANT, name: '重要', retired: false }],
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
   });
   const existingId = 'cccccccc-0000-4000-8000-000000000001';
-  const existing = fileInput(existingId, 'existing.txt', [TAG_IMPORTANT]);
+  const existing = fileInput(existingId, 'existing.txt', ['重要']);
   await project.commit({ files: [existing] });
   const oldManifestText = await fs.readFile(path.join(root, 'config', 'manifest.json'), 'utf8');
   const oldDocText = await fs.readFile(path.join(root, 'data', `${existingId}.json`), 'utf8');
@@ -850,15 +1002,15 @@ test('多目标提交通过恢复记录补完：已新版跳过、旧版继续',
     revision: 2,
     updatedAt: '2025-02-03T04:05:06.000Z',
     tags: [
-      { id: TAG_IMPORTANT, name: '重要', retired: false },
-      { id: TAG_REPORT, name: '报告', retired: false },
+      { id: TAG_IMPORTANT, name: '重要' },
+      { id: TAG_REPORT, name: '报告' },
     ],
   });
   const newManifestText = serializeProjectManifest(newManifest);
-  const updatedExisting = { ...existing, tagIds: [TAG_IMPORTANT, TAG_REPORT], revision: 2 };
+  const updatedExisting = { ...existing, tags: ['重要', '报告'], revision: 2 };
   const newExistingText = serializeFileMetadata(updatedExisting);
   const newFileId = 'cccccccc-0000-4000-8000-000000000002';
-  const newFile = fileInput(newFileId, 'docs/new.txt', [TAG_REPORT]);
+  const newFile = fileInput(newFileId, 'docs/new.txt', ['报告']);
   const newFileText = serializeFileMetadata(newFile);
 
   // 模拟中断现场：清单已更新，现有文档仍是旧版，新文档尚未发布。
@@ -907,10 +1059,10 @@ test('多目标提交通过恢复记录补完：已新版跳过、旧版继续',
   const snapshot = await reopened.read();
   assert.equal(snapshot.manifest.revision, 2);
   assert.deepEqual(
-    snapshot.files.map((file) => [file.fileId, file.tagIds.join(',')]),
+    snapshot.files.map((file) => [file.fileId, file.tags.join(',')]),
     [
-      [newFileId, TAG_REPORT],
-      [existingId, `${TAG_IMPORTANT},${TAG_REPORT}`],
+      [newFileId, '报告'],
+      [existingId, '重要,报告'],
     ],
   );
   assert.equal(await fs.readFile(path.join(root, 'data', `${existingId}.json`), 'utf8'), newExistingText);
@@ -1076,4 +1228,862 @@ test('路径工具拒绝越界、空段、设备路径与保留名', () => {
   assert.equal(isTempFileName('.tag-haven-tmp-9f1c3c1e-0000-4000-8000-000000000000.json'), true);
   assert.equal(isTempFileName('note.json'), false);
   assert.equal(isTempFileName('.tag-haven-tmp-x.txt'), false);
+});
+
+test('adoptFiles 整批校验后单次提交，任一失败时不产生部分文档', async (t) => {
+  const base = await createTempRoot(t);
+  const root = path.join(base, 'project');
+  const project = await ProjectFiles.initialize(root, {
+    name: '示例项目',
+    projectId: PROJECT_ID,
+  });
+  t.after(async () => {
+    await project.close();
+  });
+
+  await fs.writeFile(path.join(root, 'files', 'a.txt'), 'A');
+  await fs.mkdir(path.join(root, 'files', 'docs'));
+  await fs.writeFile(path.join(root, 'files', 'docs', 'b.txt'), 'BB');
+
+  const unconfirmed = await captureError(project.adoptFiles(['a.txt', 'docs/b.txt'], { confirm: false }));
+  assert.equal(unconfirmed.code, 'CONFIRMATION_REQUIRED');
+  const empty = await captureError(project.adoptFiles([], { confirm: true }));
+  assert.equal(empty.code, 'INVALID_INPUT');
+  const duplicate = await captureError(project.adoptFiles(['a.txt', 'a.txt'], { confirm: true }));
+  assert.equal(duplicate.code, 'INVALID_INPUT');
+  const missing = await captureError(project.adoptFiles(['a.txt', 'nope.txt'], { confirm: true }));
+  assert.equal(missing.code, 'NOT_FOUND');
+  const occupied = await captureError(project.adoptFile('a.txt', { confirm: true }).then(() =>
+    project.adoptFiles(['docs/b.txt', 'a.txt'], { confirm: true }),
+  ));
+  assert.equal(occupied.code, 'CONFLICT');
+  // 失败批次未写入任何文档：仅之前单文件纳管的 a.txt 存在
+  const afterFailures = await project.read();
+  assert.equal(afterFailures.files.length, 1);
+  assert.equal(afterFailures.files[0]?.relativePath, 'a.txt');
+  await assert.rejects(fs.stat(path.join(root, 'data', 'docs')), { code: 'ENOENT' });
+
+  // 重新打开一个干净项目验证成功批次：全部文档使用同一时间戳并一次提交
+  await project.close();
+  const root2 = path.join(base, 'project2');
+  const fresh = await ProjectFiles.initialize(root2, { name: '批量项目', projectId: PROJECT_ID });
+  t.after(async () => {
+    await fresh.close();
+  });
+  await fs.writeFile(path.join(root2, 'files', 'a.txt'), 'A');
+  await fs.mkdir(path.join(root2, 'files', 'docs'));
+  await fs.writeFile(path.join(root2, 'files', 'docs', 'b.txt'), 'BB');
+  const now = new Date('2025-03-04T05:06:07Z');
+  const adopted = await fresh.adoptFiles(['docs/b.txt', 'a.txt'], { confirm: true, now });
+  assert.deepEqual(adopted.map((file) => file.relativePath), ['docs/b.txt', 'a.txt']);
+  assert.ok(adopted.every((file) => file.createdAt === '2025-03-04T05:06:07.000Z'));
+  assert.ok(adopted.every((file) => file.revision === 1));
+  const snapshot = await fresh.read();
+  assert.equal(snapshot.files.length, 2);
+  assert.deepEqual(snapshot.directories, ['docs']);
+  assert.deepEqual(await fs.readdir(path.join(root2, 'config', 'recovery')), []);
+});
+
+test('createSpace 创建真实嵌套目录，空间列表反映外部目录的增删且不写清单', async (t) => {
+  const base = await createTempRoot(t);
+  const root = path.join(base, 'project');
+  const project = await ProjectFiles.initialize(root, {
+    name: '示例项目',
+    projectId: PROJECT_ID,
+  });
+  t.after(async () => {
+    await project.close();
+  });
+
+  const created = await project.createSpace('工作/子目录/空');
+  assert.deepEqual(created.directories, ['工作', '工作/子目录', '工作/子目录/空']);
+  assert.equal(created.manifest.revision, 1, '创建空间不写清单、不推进修订');
+  assert.ok((await fs.stat(path.join(root, 'files', '工作', '子目录', '空'))).isDirectory());
+
+  // 重复创建幂等
+  assert.deepEqual((await project.createSpace('工作/子目录')).directories, created.directories);
+
+  // 外部创建的目录与空目录也进入快照
+  await fs.mkdir(path.join(root, 'files', '外部', '已有'), { recursive: true });
+  const scanned = await project.scanDirectories();
+  assert.ok(scanned.directories?.includes('外部'));
+  assert.ok(scanned.directories?.includes('外部/已有'));
+
+  // 外部删除目录后快照不再返回该目录，也不产生幽灵空间
+  await fs.rm(path.join(root, 'files', '外部'), { recursive: true, force: true });
+  const afterDelete = await project.refresh();
+  assert.equal(afterDelete.directories?.includes('外部'), false);
+  assert.equal(afterDelete.directories?.includes('外部/已有'), false);
+
+  // 非法路径与占用文件路径被拒绝
+  assert.equal((await captureError(project.createSpace('../越界'))).code, 'INVALID_INPUT');
+  assert.equal((await captureError(project.createSpace(''))).code, 'INVALID_INPUT');
+  await fs.writeFile(path.join(root, 'files', 'plain.txt'), 'x');
+  assert.equal((await captureError(project.createSpace('plain.txt'))).code, 'CONFLICT');
+});
+
+test('renameFile 重命名原件并保留身份、标签、备注与来源，名称未变时不写盘', async (t) => {
+  const base = await createTempRoot(t);
+  const root = path.join(base, 'project');
+  const project = await ProjectFiles.initialize(root, {
+    name: '示例项目',
+    projectId: PROJECT_ID,
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
+  });
+  t.after(async () => {
+    await project.close();
+  });
+
+  const fileId = 'cccccccc-0000-4000-8000-000000000041';
+  const source = {
+    captureId: 'cap-0041',
+    title: '来源标题',
+    url: 'https://example.com/41',
+    capturedAt: '2025-01-02T03:04:05.000Z',
+  };
+  await fs.mkdir(path.join(root, 'files', 'docs'), { recursive: true });
+  await fs.writeFile(path.join(root, 'files', 'docs', 'a.txt'), 'hello');
+  const stats = await fs.stat(path.join(root, 'files', 'docs', 'a.txt'));
+  const initial: FileMetadata = {
+    ...fileInput(fileId, 'docs/a.txt', ['重要', '自由标签']),
+    observation: { sizeBytes: String(stats.size), modifiedAt: stats.mtime.toISOString() },
+    source,
+    note: '保留备注',
+  };
+  await project.commit({ files: [initial] });
+  await writeThumbnail(root, fileId, 'thumbnail-bytes');
+
+  const renamed = await project.renameFile(fileId.toUpperCase(), 'b.txt', {
+    expectedRevision: 1,
+    now: new Date('2025-03-04T05:06:07Z'),
+  });
+  assert.equal(renamed.changed, true);
+  assert.equal(renamed.file.fileId, fileId);
+  assert.equal(renamed.file.relativePath, 'docs/b.txt');
+  assert.equal(renamed.file.revision, 2);
+  assert.equal(renamed.file.createdAt, initial.createdAt);
+  assert.equal(renamed.file.updatedAt, '2025-03-04T05:06:07.000Z');
+  assert.deepEqual(renamed.file.tags, ['重要', '自由标签']);
+  assert.deepEqual(renamed.file.source, source);
+  assert.equal(renamed.file.note, '保留备注');
+  assert.deepEqual(renamed.file.observation, {
+    sizeBytes: '5',
+    modifiedAt: stats.mtime.toISOString(),
+  });
+  await assert.rejects(fs.stat(path.join(root, 'files', 'docs', 'a.txt')), { code: 'ENOENT' });
+  assert.equal(await fs.readFile(path.join(root, 'files', 'docs', 'b.txt'), 'utf8'), 'hello');
+  assert.equal(
+    await fs.readFile(path.join(root, 'data', 'docs', `${fileId}.json`), 'utf8'),
+    serializeFileMetadata(renamed.file),
+  );
+  // 改名保留缩略图缓存（内容与文件标识未变）。
+  assert.equal(
+    await fs.readFile(path.join(root, 'config', 'thumbnails', `${fileId}.png`), 'utf8'),
+    'thumbnail-bytes',
+  );
+  assert.deepEqual(await fs.readdir(path.join(root, 'config', 'recovery')), []);
+  const snapshot = await project.read();
+  assert.deepEqual(snapshot.files, [renamed.file]);
+  assert.deepEqual(snapshot.missingIds, []);
+
+  // 名称与当前完全相同时不写盘、不推进修订。
+  const unchanged = await project.renameFile(fileId, 'b.txt', {
+    expectedRevision: 2,
+    now: new Date('2025-04-05T06:07:08Z'),
+  });
+  assert.equal(unchanged.changed, false);
+  assert.deepEqual(unchanged.file, renamed.file);
+  assert.deepEqual(await fs.readdir(path.join(root, 'config', 'recovery')), []);
+
+  await project.close();
+  const reopened = await ProjectFiles.open(root);
+  t.after(async () => {
+    await reopened.close();
+  });
+  assert.deepEqual((await reopened.read()).files, [renamed.file]);
+});
+
+test('renameFile 拒绝非法名称、修订冲突、占用目标、缺失原件与链接', async (t) => {
+  const base = await createTempRoot(t);
+  const outside = path.join(base, 'outside');
+  await fs.mkdir(outside);
+  await fs.writeFile(path.join(outside, 'secret.txt'), 'secret');
+  const root = path.join(base, 'project');
+  const project = await ProjectFiles.initialize(root, {
+    name: '示例项目',
+    projectId: PROJECT_ID,
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
+  });
+  t.after(async () => {
+    await project.close();
+  });
+
+  const fileA = 'cccccccc-0000-4000-8000-000000000051';
+  const fileB = 'cccccccc-0000-4000-8000-000000000052';
+  const fileC = 'cccccccc-0000-4000-8000-000000000053';
+  const fileD = 'cccccccc-0000-4000-8000-000000000054';
+  await fs.mkdir(path.join(root, 'files', 'dir'), { recursive: true });
+  await fs.writeFile(path.join(root, 'files', 'dir', 'a.txt'), 'a');
+  await fs.writeFile(path.join(root, 'files', 'dir', 'b.txt'), 'b');
+  await fs.writeFile(path.join(root, 'files', 'dir', 'loose.txt'), 'loose');
+  await fs.writeFile(path.join(root, 'files', 'dir', 'linked.txt'), 'linked');
+  await fs.writeFile(path.join(root, 'files', 'dir', 'gone.txt'), 'gone');
+  const statsA = await fs.stat(path.join(root, 'files', 'dir', 'a.txt'));
+  const docA: FileMetadata = {
+    ...fileInput(fileA, 'dir/a.txt', ['重要']),
+    observation: { sizeBytes: String(statsA.size), modifiedAt: statsA.mtime.toISOString() },
+  };
+  await project.commit({
+    files: [
+      docA,
+      fileInput(fileB, 'dir/b.txt'),
+      fileInput(fileC, 'dir/gone.txt'),
+      fileInput(fileD, 'dir/linked.txt'),
+    ],
+  });
+  const docTextBefore = await fs.readFile(path.join(root, 'data', 'dir', `${fileA}.json`), 'utf8');
+
+  for (const badName of ['', '   ', 'a/b.txt', '../x', 'x.txt.', ' x.txt', 'con', 'a?b.txt', 'a\tb', 'a:b.txt']) {
+    const error = await captureError(project.renameFile(fileA, badName, { expectedRevision: 1 }));
+    assert.equal(error.code, 'INVALID_INPUT', `名称应被拒绝：${JSON.stringify(badName)}`);
+  }
+  await assert.rejects(
+    project.renameFile(fileA, 'c.txt', { expectedRevision: 2 }),
+    (error: unknown) => error instanceof ProjectFilesError && error.code === 'CONFLICT',
+  );
+  assert.equal(
+    (await captureError(project.renameFile('cccccccc-0000-4000-8000-000000000099', 'c.txt', { expectedRevision: 1 }))).code,
+    'NOT_FOUND',
+  );
+  // 目标被另一个受管文件或未纳管原件占用时都拒绝，且不改动任何内容。
+  assert.equal((await captureError(project.renameFile(fileA, 'b.txt', { expectedRevision: 1 }))).code, 'CONFLICT');
+  assert.equal((await captureError(project.renameFile(fileA, 'loose.txt', { expectedRevision: 1 }))).code, 'CONFLICT');
+  assert.equal(await fs.readFile(path.join(root, 'files', 'dir', 'loose.txt'), 'utf8'), 'loose');
+  assert.equal(await fs.readFile(path.join(root, 'data', 'dir', `${fileA}.json`), 'utf8'), docTextBefore);
+
+  // 原件缺失时拒绝重命名。
+  await fs.rm(path.join(root, 'files', 'dir', 'gone.txt'));
+  assert.equal((await captureError(project.renameFile(fileC, 'back.txt', { expectedRevision: 1 }))).code, 'NOT_FOUND');
+
+  // 原件路径被链接替换时拒绝，且不触碰项目外内容。
+  await fs.rm(path.join(root, 'files', 'dir', 'linked.txt'));
+  let linkCreated = true;
+  try {
+    await fs.symlink(outside, path.join(root, 'files', 'dir', 'linked.txt'), 'junction');
+  } catch {
+    linkCreated = false;
+  }
+  if (linkCreated) {
+    const error = await captureError(project.renameFile(fileD, 'moved.txt', { expectedRevision: 1 }));
+    assert.equal(error.code, 'CONFLICT');
+    assert.ok(!error.message.includes(base));
+    assert.equal(await fs.readFile(path.join(outside, 'secret.txt'), 'utf8'), 'secret');
+    await fs.rm(path.join(root, 'files', 'dir', 'linked.txt'), { recursive: true, force: true });
+  }
+  await assert.rejects(fs.stat(path.join(root, 'files', 'dir', 'c.txt')), { code: 'ENOENT' });
+  await assert.rejects(fs.stat(path.join(root, 'files', 'dir', 'moved.txt')), { code: 'ENOENT' });
+  assert.deepEqual(await fs.readdir(path.join(root, 'config', 'recovery')), []);
+});
+
+test('renameFile 支持仅大小写改名并保持原件内容', async (t) => {
+  const base = await createTempRoot(t);
+  const root = path.join(base, 'project');
+  const project = await ProjectFiles.initialize(root, {
+    name: '示例项目',
+    projectId: PROJECT_ID,
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
+  });
+  t.after(async () => {
+    await project.close();
+  });
+  const fileId = 'cccccccc-0000-4000-8000-000000000061';
+  await fs.writeFile(path.join(root, 'files', 'Report.txt'), 'content');
+  const stats = await fs.stat(path.join(root, 'files', 'Report.txt'));
+  const doc: FileMetadata = {
+    ...fileInput(fileId, 'Report.txt', ['重要']),
+    observation: { sizeBytes: String(stats.size), modifiedAt: stats.mtime.toISOString() },
+  };
+  await project.commit({ files: [doc] });
+
+  const renamed = await project.renameFile(fileId, 'report.txt', { expectedRevision: 1 });
+  assert.equal(renamed.changed, true);
+  assert.equal(renamed.file.relativePath, 'report.txt');
+  assert.equal(renamed.file.revision, 2);
+  assert.deepEqual(await fs.readdir(path.join(root, 'files')), ['report.txt']);
+  assert.equal(await fs.readFile(path.join(root, 'files', 'report.txt'), 'utf8'), 'content');
+  assert.deepEqual(await fs.readdir(path.join(root, 'config', 'recovery')), []);
+  await project.close();
+  const reopened = await ProjectFiles.open(root);
+  try {
+    const snapshot = await reopened.read();
+    assert.equal(snapshot.files[0]?.relativePath, 'report.txt');
+    assert.deepEqual(snapshot.missingIds, []);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test('deleteFile 永久删除在线原件、逐文件文档与缩略图；缺失原件与链接被拒绝', async (t) => {
+  const base = await createTempRoot(t);
+  const outside = path.join(base, 'outside');
+  await fs.mkdir(outside);
+  await fs.writeFile(path.join(outside, 'secret.txt'), 'secret');
+  const root = path.join(base, 'project');
+  const project = await ProjectFiles.initialize(root, {
+    name: '示例项目',
+    projectId: PROJECT_ID,
+    tags: [{ id: TAG_IMPORTANT, name: '重要' }],
+  });
+  t.after(async () => {
+    await project.close();
+  });
+
+  const fileA = 'cccccccc-0000-4000-8000-000000000071';
+  const fileB = 'cccccccc-0000-4000-8000-000000000072';
+  const fileC = 'cccccccc-0000-4000-8000-000000000073';
+  const fileD = 'cccccccc-0000-4000-8000-000000000074';
+  const fileE = 'cccccccc-0000-4000-8000-000000000075';
+  await fs.writeFile(path.join(root, 'files', 'a.txt'), 'alpha');
+  await fs.writeFile(path.join(root, 'files', 'b.txt'), 'beta');
+  await fs.writeFile(path.join(root, 'files', 'c.txt'), 'gamma');
+  await fs.writeFile(path.join(root, 'files', 'd.txt'), 'delta');
+  await fs.writeFile(path.join(root, 'files', 'e.txt'), 'epsilon');
+  const statsA = await fs.stat(path.join(root, 'files', 'a.txt'));
+  const docA: FileMetadata = {
+    ...fileInput(fileA, 'a.txt', ['重要']),
+    observation: { sizeBytes: String(statsA.size), modifiedAt: statsA.mtime.toISOString() },
+    note: '删除前备注',
+  };
+  await project.commit({
+    files: [
+      docA,
+      fileInput(fileB, 'b.txt'),
+      fileInput(fileC, 'c.txt'),
+      fileInput(fileD, 'd.txt'),
+      fileInput(fileE, 'e.txt'),
+    ],
+  });
+  for (const fileId of [fileA, fileB, fileD, fileE]) {
+    await writeThumbnail(root, fileId, `thumb-${fileId.slice(-2)}`);
+  }
+
+  const removed = await project.deleteFile(fileA.toUpperCase(), { expectedRevision: 1 });
+  assert.deepEqual(removed, docA);
+  await assert.rejects(fs.stat(path.join(root, 'files', 'a.txt')), { code: 'ENOENT' });
+  await assert.rejects(fs.stat(path.join(root, 'data', `${fileA}.json`)), { code: 'ENOENT' });
+  await assert.rejects(
+    fs.stat(path.join(root, 'config', 'thumbnails', `${fileA}.png`)),
+    { code: 'ENOENT' },
+  );
+  assert.deepEqual(await fs.readdir(path.join(root, 'config', 'recovery')), []);
+  const snapshot = await project.read();
+  assert.deepEqual(
+    snapshot.files.map((file) => file.fileId),
+    [fileB, fileC, fileD, fileE],
+  );
+  assert.deepEqual(snapshot.missingIds, []);
+  // 其他文件的原件、文档与缩略图不受影响。
+  assert.equal(await fs.readFile(path.join(root, 'files', 'b.txt'), 'utf8'), 'beta');
+  assert.equal(
+    await fs.readFile(path.join(root, 'config', 'thumbnails', `${fileB}.png`), 'utf8'),
+    'thumb-72',
+  );
+
+  // 修订冲突与不存在的文件。
+  assert.equal((await captureError(project.deleteFile(fileB, { expectedRevision: 2 }))).code, 'CONFLICT');
+  assert.equal(
+    (await captureError(project.deleteFile('cccccccc-0000-4000-8000-000000000099', { expectedRevision: 1 }))).code,
+    'NOT_FOUND',
+  );
+  assert.equal(await fs.readFile(path.join(root, 'files', 'b.txt'), 'utf8'), 'beta');
+
+  // 原件缺失时拒绝删除，保留元数据与缩略图。
+  await fs.rm(path.join(root, 'files', 'c.txt'));
+  const missingError = await captureError(project.deleteFile(fileC, { expectedRevision: 1 }));
+  assert.equal(missingError.code, 'NOT_FOUND');
+  assert.ok(await fs.stat(path.join(root, 'data', `${fileC}.json`)));
+
+  // 原件路径为链接时拒绝。
+  await fs.rm(path.join(root, 'files', 'd.txt'));
+  let linkCreated = true;
+  try {
+    await fs.symlink(outside, path.join(root, 'files', 'd.txt'), 'junction');
+  } catch {
+    linkCreated = false;
+  }
+  if (linkCreated) {
+    const error = await captureError(project.deleteFile(fileD, { expectedRevision: 1 }));
+    assert.equal(error.code, 'CONFLICT');
+    assert.equal(await fs.readFile(path.join(outside, 'secret.txt'), 'utf8'), 'secret');
+    assert.ok(await fs.stat(path.join(root, 'data', `${fileD}.json`)));
+    await fs.rm(path.join(root, 'files', 'd.txt'), { recursive: true, force: true });
+  }
+
+  // 缩略图缓存为链接时拒绝，原件与文档保持不动。
+  const thumbPath = path.join(root, 'config', 'thumbnails', `${fileE}.png`);
+  await fs.rm(thumbPath, { force: true });
+  let thumbLinkCreated = true;
+  try {
+    await fs.symlink(outside, thumbPath, 'junction');
+  } catch {
+    thumbLinkCreated = false;
+  }
+  if (thumbLinkCreated) {
+    const error = await captureError(project.deleteFile(fileE, { expectedRevision: 1 }));
+    assert.equal(error.code, 'CONFLICT');
+    assert.equal(await fs.readFile(path.join(root, 'files', 'e.txt'), 'utf8'), 'epsilon');
+    assert.ok(await fs.stat(path.join(root, 'data', `${fileE}.json`)));
+    assert.equal(await fs.readFile(path.join(outside, 'secret.txt'), 'utf8'), 'secret');
+    await fs.rm(thumbPath, { recursive: true, force: true });
+  }
+});
+
+test('config/thumbnails 纳入配置目录白名单并拒绝链接或非目录', async (t) => {
+  const base = await createTempRoot(t);
+  const outside = path.join(base, 'outside');
+  await fs.mkdir(outside);
+  await fs.writeFile(path.join(outside, 'secret.txt'), 'secret');
+  const root = path.join(base, 'project');
+  const project = await ProjectFiles.initialize(root, {
+    name: '示例项目',
+    projectId: PROJECT_ID,
+  });
+  await project.close();
+
+  await writeThumbnail(root, 'cccccccc-0000-4000-8000-000000000081', 'cache');
+  const opened = await ProjectFiles.open(root);
+  assert.equal((await opened.read()).files.length, 0);
+  await opened.close();
+
+  // 缩略图目录为链接时拒绝打开。
+  const thumbDir = path.join(root, 'config', 'thumbnails');
+  await fs.rm(thumbDir, { recursive: true, force: true });
+  let linkCreated = true;
+  try {
+    await fs.symlink(outside, thumbDir, 'junction');
+  } catch {
+    linkCreated = false;
+  }
+  if (linkCreated) {
+    assert.equal((await captureError(ProjectFiles.open(root))).code, 'CONFLICT');
+    await fs.rm(thumbDir, { recursive: true, force: true });
+  }
+
+  // 缩略图路径为普通文件（不是目录）时拒绝打开。
+  await fs.writeFile(thumbDir, 'not a directory');
+  assert.equal((await captureError(ProjectFiles.open(root))).code, 'INVALID_LAYOUT');
+  await fs.rm(thumbDir);
+
+  // 未知配置内容仍被拒绝。
+  await fs.writeFile(path.join(root, 'config', 'unknown.txt'), 'x');
+  assert.equal((await captureError(ProjectFiles.open(root))).code, 'UNKNOWN_CONTENT');
+  await fs.rm(path.join(root, 'config', 'unknown.txt'));
+  const reopened = await ProjectFiles.open(root);
+  await reopened.close();
+});
+
+test('恢复重放：原件改名记录在完成前中断时补完原件改名与文档更新', async (t) => {
+  const base = await createTempRoot(t);
+  for (const scenario of ['before', 'after-rename', 'after-doc'] as const) {
+    const fileId = 'cccccccc-0000-4000-8000-000000000091';
+    const { root, files } = await prepareClosedProject(base, scenario, [
+      { fileId, relativePath: 'a.txt', content: 'hello' },
+    ]);
+    const oldFile = files[0] as FileMetadata;
+    const newFile: FileMetadata = {
+      ...oldFile,
+      revision: 2,
+      relativePath: 'b.txt',
+      updatedAt: '2025-03-04T05:06:07.000Z',
+    };
+    const oldContent = serializeFileMetadata(oldFile);
+    const newContent = serializeFileMetadata(newFile);
+    if (scenario === 'after-rename' || scenario === 'after-doc') {
+      await fs.rename(path.join(root, 'files', 'a.txt'), path.join(root, 'files', 'b.txt'));
+    }
+    if (scenario === 'after-doc') {
+      await fs.writeFile(path.join(root, 'data', `${fileId}.json`), newContent);
+    }
+    const operationId = randomUUID();
+    await writeRecoveryRecord(root, {
+      formatVersion: 1,
+      operationId,
+      projectId: PROJECT_ID,
+      createdAt: '2025-03-04T05:06:07.100Z',
+      targets: [updateDocTarget(fileId, oldContent, newContent)],
+      diskOperations: [renameOriginalOperation(oldFile, 'b.txt')],
+    });
+    const opened = await ProjectFiles.open(root);
+    try {
+      const snapshot = await opened.read();
+      assert.equal(snapshot.files.length, 1);
+      assert.equal(snapshot.files[0]?.fileId, fileId);
+      assert.equal(snapshot.files[0]?.relativePath, 'b.txt');
+      assert.equal(snapshot.files[0]?.revision, 2);
+      assert.deepEqual(snapshot.missingIds, []);
+      assert.equal(await fs.readFile(path.join(root, 'files', 'b.txt'), 'utf8'), 'hello');
+      await assert.rejects(fs.stat(path.join(root, 'files', 'a.txt')), { code: 'ENOENT' });
+      assert.equal(await fs.readFile(path.join(root, 'data', `${fileId}.json`), 'utf8'), newContent);
+      assert.deepEqual(await fs.readdir(path.join(root, 'config', 'recovery')), []);
+    } finally {
+      await opened.close();
+    }
+  }
+});
+
+test('恢复重放：永久删除记录在完成前中断时补完原件、缩略图与文档删除', async (t) => {
+  const base = await createTempRoot(t);
+  for (const scenario of ['before', 'after-original', 'after-all'] as const) {
+    const fileId = 'cccccccc-0000-4000-8000-000000000092';
+    const { root, files } = await prepareClosedProject(base, scenario, [
+      { fileId, relativePath: 'a.txt', content: 'hello' },
+    ]);
+    const oldFile = files[0] as FileMetadata;
+    await writeThumbnail(root, fileId, 'cache');
+    if (scenario === 'after-original' || scenario === 'after-all') {
+      await fs.rm(path.join(root, 'files', 'a.txt'));
+    }
+    if (scenario === 'after-all') {
+      await fs.rm(path.join(root, 'config', 'thumbnails', `${fileId}.png`));
+      await fs.rm(path.join(root, 'data', `${fileId}.json`));
+    }
+    const operationId = randomUUID();
+    await writeRecoveryRecord(root, {
+      formatVersion: 1,
+      operationId,
+      projectId: PROJECT_ID,
+      createdAt: '2025-03-04T05:06:07.100Z',
+      targets: [deleteDocTarget(fileId, serializeFileMetadata(oldFile))],
+      diskOperations: [
+        {
+          kind: 'delete-original',
+          fileId,
+          path: 'files/a.txt',
+          sizeBytes: oldFile.observation?.sizeBytes,
+          modifiedAt: oldFile.observation?.modifiedAt,
+        },
+        {
+          kind: 'delete-thumbnail',
+          fileId,
+          path: `config/thumbnails/${fileId}.png`,
+        },
+      ],
+    });
+    const opened = await ProjectFiles.open(root);
+    try {
+      const snapshot = await opened.read();
+      assert.deepEqual(snapshot.files, []);
+      assert.deepEqual(snapshot.missingIds, []);
+      await assert.rejects(fs.stat(path.join(root, 'files', 'a.txt')), { code: 'ENOENT' });
+      await assert.rejects(
+        fs.stat(path.join(root, 'config', 'thumbnails', `${fileId}.png`)),
+        { code: 'ENOENT' },
+      );
+      await assert.rejects(fs.stat(path.join(root, 'data', `${fileId}.json`)), { code: 'ENOENT' });
+      assert.deepEqual(await fs.readdir(path.join(root, 'config', 'recovery')), []);
+    } finally {
+      await opened.close();
+    }
+  }
+});
+
+test('恢复重放：伪造、覆盖、跨文件或指纹不符的磁盘操作保留现场并拒绝', async (t) => {
+  const base = await createTempRoot(t);
+  const fileA = 'cccccccc-0000-4000-8000-000000000101';
+  const fileB = 'cccccccc-0000-4000-8000-000000000102';
+
+  // 场景一：目标路径已被另一个受管文件占用，原件改名不得覆盖。
+  {
+    const { root, files } = await prepareClosedProject(base, 'occupied', [
+      { fileId: fileA, relativePath: 'a.txt', content: 'alpha' },
+      { fileId: fileB, relativePath: 'b.txt', content: 'beta' },
+    ]);
+    const [docA, docB] = files as [FileMetadata, FileMetadata];
+    const newA: FileMetadata = { ...docA, revision: 2, relativePath: 'b.txt' };
+    const recordPath = await writeRecoveryRecord(root, {
+      formatVersion: 1,
+      operationId: randomUUID(),
+      projectId: PROJECT_ID,
+      createdAt: '2025-03-04T05:06:07.100Z',
+      targets: [updateDocTarget(fileA, serializeFileMetadata(docA), serializeFileMetadata(newA))],
+      diskOperations: [renameOriginalOperation(docA, 'b.txt')],
+    });
+    const error = await captureError(ProjectFiles.open(root));
+    assert.equal(error.code, 'RECOVERY_CONFLICT');
+    assert.equal(await fs.readFile(path.join(root, 'files', 'a.txt'), 'utf8'), 'alpha');
+    assert.equal(await fs.readFile(path.join(root, 'files', 'b.txt'), 'utf8'), 'beta');
+    assert.equal(
+      await fs.readFile(path.join(root, 'data', `${fileA}.json`), 'utf8'),
+      serializeFileMetadata(docA),
+    );
+    assert.equal(
+      await fs.readFile(path.join(root, 'data', `${fileB}.json`), 'utf8'),
+      serializeFileMetadata(docB),
+    );
+    assert.ok(await fs.stat(recordPath));
+  }
+
+  // 场景二：记录试图把另一个受管文件的原件改名到自己的新路径。
+  {
+    const { root, files } = await prepareClosedProject(base, 'steal', [
+      { fileId: fileA, relativePath: 'a.txt', content: 'alpha' },
+      { fileId: fileB, relativePath: 'victim.txt', content: 'victim' },
+    ]);
+    const docA = files[0] as FileMetadata;
+    const newA: FileMetadata = { ...docA, revision: 2, relativePath: 'b.txt' };
+    const recordPath = await writeRecoveryRecord(root, {
+      formatVersion: 1,
+      operationId: randomUUID(),
+      projectId: PROJECT_ID,
+      createdAt: '2025-03-04T05:06:07.100Z',
+      targets: [updateDocTarget(fileA, serializeFileMetadata(docA), serializeFileMetadata(newA))],
+      diskOperations: [
+        {
+          ...renameOriginalOperation(docA, 'b.txt'),
+          from: 'files/victim.txt',
+          to: 'files/b.txt',
+        },
+      ],
+    });
+    const error = await captureError(ProjectFiles.open(root));
+    assert.equal(error.code, 'RECOVERY_CONFLICT');
+    assert.equal(await fs.readFile(path.join(root, 'files', 'a.txt'), 'utf8'), 'alpha');
+    assert.equal(await fs.readFile(path.join(root, 'files', 'victim.txt'), 'utf8'), 'victim');
+    await assert.rejects(fs.stat(path.join(root, 'files', 'b.txt')), { code: 'ENOENT' });
+    assert.ok(await fs.stat(recordPath));
+  }
+
+  // 场景三：原件在崩溃后被外部改写，指纹不符时拒绝改名。
+  {
+    const { root, files } = await prepareClosedProject(base, 'fingerprint', [
+      { fileId: fileA, relativePath: 'a.txt', content: 'alpha' },
+    ]);
+    const docA = files[0] as FileMetadata;
+    const newA: FileMetadata = { ...docA, revision: 2, relativePath: 'b.txt' };
+    await fs.writeFile(path.join(root, 'files', 'a.txt'), 'changed-externally');
+    const recordPath = await writeRecoveryRecord(root, {
+      formatVersion: 1,
+      operationId: randomUUID(),
+      projectId: PROJECT_ID,
+      createdAt: '2025-03-04T05:06:07.100Z',
+      targets: [updateDocTarget(fileA, serializeFileMetadata(docA), serializeFileMetadata(newA))],
+      diskOperations: [renameOriginalOperation(docA, 'b.txt')],
+    });
+    const error = await captureError(ProjectFiles.open(root));
+    assert.equal(error.code, 'RECOVERY_CONFLICT');
+    assert.equal(await fs.readFile(path.join(root, 'files', 'a.txt'), 'utf8'), 'changed-externally');
+    await assert.rejects(fs.stat(path.join(root, 'files', 'b.txt')), { code: 'ENOENT' });
+    assert.ok(await fs.stat(recordPath));
+  }
+
+  // 场景四：离线编辑了 JSON 文档后再重放改名记录：先核对目标摘要，不先移动原件。
+  {
+    const { root, files } = await prepareClosedProject(base, 'offline-edit', [
+      { fileId: fileA, relativePath: 'a.txt', content: 'alpha' },
+    ]);
+    const docA = files[0] as FileMetadata;
+    const newA: FileMetadata = { ...docA, revision: 2, relativePath: 'b.txt' };
+    await fs.writeFile(
+      path.join(root, 'data', `${fileA}.json`),
+      serializeFileMetadata({ ...docA, note: '离线编辑' }),
+    );
+    const recordPath = await writeRecoveryRecord(root, {
+      formatVersion: 1,
+      operationId: randomUUID(),
+      projectId: PROJECT_ID,
+      createdAt: '2025-03-04T05:06:07.100Z',
+      targets: [updateDocTarget(fileA, serializeFileMetadata(docA), serializeFileMetadata(newA))],
+      diskOperations: [renameOriginalOperation(docA, 'b.txt')],
+    });
+    const error = await captureError(ProjectFiles.open(root));
+    assert.equal(error.code, 'RECOVERY_CONFLICT');
+    assert.equal(await fs.readFile(path.join(root, 'files', 'a.txt'), 'utf8'), 'alpha');
+    await assert.rejects(fs.stat(path.join(root, 'files', 'b.txt')), { code: 'ENOENT' });
+    assert.ok(await fs.stat(recordPath));
+  }
+
+  // 场景五：删除记录遇到原件指纹不符与缩略图链接时都拒绝，且不产生部分删除。
+  {
+    const { root, files } = await prepareClosedProject(base, 'delete-conflict', [
+      { fileId: fileA, relativePath: 'a.txt', content: 'alpha' },
+    ]);
+    const docA = files[0] as FileMetadata;
+    await writeThumbnail(root, fileA, 'cache');
+    const outside = path.join(base, 'delete-outside');
+    await fs.mkdir(outside);
+    await fs.writeFile(path.join(outside, 'secret.txt'), 'secret');
+    const thumbPath = path.join(root, 'config', 'thumbnails', `${fileA}.png`);
+    await fs.rm(thumbPath);
+    let linkCreated = true;
+    try {
+      await fs.symlink(outside, thumbPath, 'junction');
+    } catch {
+      linkCreated = false;
+    }
+    const recordPath = await writeRecoveryRecord(root, {
+      formatVersion: 1,
+      operationId: randomUUID(),
+      projectId: PROJECT_ID,
+      createdAt: '2025-03-04T05:06:07.100Z',
+      targets: [deleteDocTarget(fileA, serializeFileMetadata(docA))],
+      diskOperations: [
+        {
+          kind: 'delete-original',
+          fileId: fileA,
+          path: 'files/a.txt',
+          sizeBytes: docA.observation?.sizeBytes,
+          modifiedAt: docA.observation?.modifiedAt,
+        },
+        { kind: 'delete-thumbnail', fileId: fileA, path: `config/thumbnails/${fileA}.png` },
+      ],
+    });
+    if (linkCreated) {
+      const error = await captureError(ProjectFiles.open(root));
+      assert.equal(error.code, 'RECOVERY_CONFLICT');
+      // 缩略图链接冲突时，原件与文档都未被删除。
+      assert.equal(await fs.readFile(path.join(root, 'files', 'a.txt'), 'utf8'), 'alpha');
+      assert.ok(await fs.stat(path.join(root, 'data', `${fileA}.json`)));
+      assert.equal(await fs.readFile(path.join(outside, 'secret.txt'), 'utf8'), 'secret');
+      assert.ok(await fs.stat(recordPath));
+      await fs.rm(thumbPath, { recursive: true, force: true });
+      await writeThumbnail(root, fileA, 'cache');
+    }
+    // 原件被外部改写后指纹不符，同样拒绝且不删除文档与缩略图。
+    await fs.writeFile(path.join(root, 'files', 'a.txt'), 'changed-externally');
+    const error = await captureError(ProjectFiles.open(root));
+    assert.equal(error.code, 'RECOVERY_CONFLICT');
+    assert.equal(await fs.readFile(path.join(root, 'files', 'a.txt'), 'utf8'), 'changed-externally');
+    assert.ok(await fs.stat(path.join(root, 'data', `${fileA}.json`)));
+    assert.ok(await fs.stat(path.join(root, 'config', 'thumbnails', `${fileA}.png`)));
+    assert.ok(await fs.stat(recordPath));
+  }
+});
+
+test('恢复记录里的磁盘操作必须路径合法、同目录且与受管文件文档关联', async (t) => {
+  const base = await createTempRoot(t);
+  const fileId = 'cccccccc-0000-4000-8000-000000000111';
+  const { root, files } = await prepareClosedProject(base, 'invalid-disk-ops', [
+    { fileId, relativePath: 'a.txt', content: 'alpha' },
+  ]);
+  const docA = files[0] as FileMetadata;
+  const oldContent = serializeFileMetadata(docA);
+  const newA: FileMetadata = { ...docA, revision: 2, relativePath: 'b.txt' };
+  const newContent = serializeFileMetadata(newA);
+  const renameOp = renameOriginalOperation(docA, 'b.txt');
+  const validRenameTargets = [updateDocTarget(fileId, oldContent, newContent)];
+  const validDeleteTargets = [deleteDocTarget(fileId, oldContent)];
+
+  const invalidRecords: Array<Record<string, unknown>> = [
+    { targets: validRenameTargets, diskOperations: {} },
+    { targets: validRenameTargets, diskOperations: ['bad'] },
+    {
+      targets: validRenameTargets,
+      diskOperations: [{ ...renameOp, from: 'files/../outside.txt' }],
+    },
+    {
+      targets: validRenameTargets,
+      diskOperations: [{ ...renameOp, to: 'config/manifest.json' }],
+    },
+    {
+      targets: validRenameTargets,
+      diskOperations: [{ ...renameOp, to: 'files/sub/b.txt' }],
+    },
+    {
+      targets: validRenameTargets,
+      diskOperations: [{ ...renameOp, fileId: 'not-a-uuid' }],
+    },
+    {
+      targets: validRenameTargets,
+      diskOperations: [{ ...renameOp, to: 'files/c.txt' }],
+    },
+    {
+      targets: validRenameTargets,
+      diskOperations: [{ ...renameOp, extra: true }],
+    },
+    {
+      targets: validRenameTargets,
+      diskOperations: [{ ...renameOp, sizeBytes: '-1' }],
+    },
+    {
+      targets: validRenameTargets,
+      diskOperations: [{ ...renameOp, modifiedAt: 'not-a-time' }],
+    },
+    {
+      targets: validRenameTargets,
+      diskOperations: [
+        {
+          kind: 'delete-original',
+          fileId,
+          path: 'files/a.txt',
+          sizeBytes: docA.observation?.sizeBytes,
+          modifiedAt: docA.observation?.modifiedAt,
+        },
+      ],
+    },
+    {
+      targets: validDeleteTargets,
+      diskOperations: [
+        {
+          kind: 'delete-original',
+          fileId,
+          path: 'files/../outside.txt',
+          sizeBytes: docA.observation?.sizeBytes,
+          modifiedAt: docA.observation?.modifiedAt,
+        },
+      ],
+    },
+    {
+      targets: validDeleteTargets,
+      diskOperations: [
+        { kind: 'delete-thumbnail', fileId, path: `config/thumbnails/${fileId}.png` },
+      ],
+    },
+    {
+      targets: validDeleteTargets,
+      diskOperations: [
+        {
+          kind: 'delete-original',
+          fileId,
+          path: 'files/a.txt',
+          sizeBytes: docA.observation?.sizeBytes,
+          modifiedAt: docA.observation?.modifiedAt,
+        },
+        {
+          kind: 'delete-thumbnail',
+          fileId,
+          path: 'config/thumbnails/cccccccc-0000-4000-8000-000000000999.png',
+        },
+      ],
+    },
+    {
+      targets: validDeleteTargets,
+      diskOperations: [{ kind: 'delete-everything', fileId, path: 'files/a.txt' }],
+    },
+    {
+      targets: validRenameTargets,
+      diskOperations: [{ ...renameOp, sizeBytes: docA.observation?.sizeBytes, modifiedAt: docA.observation?.modifiedAt, from: 'files/a.txt', to: 'files/a.txt' }],
+    },
+  ];
+
+  for (const [index, recordBody] of invalidRecords.entries()) {
+    const operationId = randomUUID();
+    const recordPath = await writeRecoveryRecord(root, {
+      formatVersion: 1,
+      operationId,
+      projectId: PROJECT_ID,
+      createdAt: '2025-03-04T05:06:07.100Z',
+      ...recordBody,
+    });
+    const error = await captureError(ProjectFiles.open(root));
+    assert.equal(error.code, 'RECOVERY_INVALID', `第 ${index + 1} 条非法恢复记录应被拒绝`);
+    assert.ok(!error.message.includes(base));
+    assert.ok(await fs.stat(recordPath), '非法恢复记录原文应保留');
+    assert.equal(await fs.readFile(path.join(root, 'files', 'a.txt'), 'utf8'), 'alpha');
+    await fs.rm(recordPath);
+  }
+
+  // 清理后项目仍可正常打开。
+  const opened = await ProjectFiles.open(root);
+  assert.equal((await opened.read()).files.length, 1);
+  await opened.close();
 });

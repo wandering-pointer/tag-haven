@@ -89,7 +89,7 @@ const props = withDefaults(
     modelValue: string;
     /** 在用标签名，用作标签条件的候选。 */
     tags?: string[];
-    /** 空间路径，用作空间与目录条件的候选。 */
+    /** 目录路径，用作递归与精确目录条件的候选。 */
     spaces?: string[];
   }>(),
   {
@@ -112,7 +112,7 @@ const textAreaId = `${instanceId}-text`;
 /** 标签候选列表的标识。 */
 const tagListId = `${instanceId}-tags`;
 
-/** 空间候选列表的标识。 */
+/** 目录候选列表的标识。 */
 const spaceListId = `${instanceId}-spaces`;
 
 /** 当前编辑方式。 */
@@ -227,11 +227,11 @@ const canUnwrap = computed(
 /** 状态说明文案。 */
 const statusText = computed(() => {
   if (mode.value === 'text') {
-    return props.modelValue.trim() ? '' : '空查询：浏览全部文件';
+    return props.modelValue.trim() ? '' : '空查询：浏览当前范围';
   }
   const count = countLeaves(root.value);
   if (count === 0) {
-    return '还没有条件：浏览全部文件。把条件拖进来，或点上面的按钮添加。';
+    return '还没有条件：浏览当前范围。把条件拖进来，或点上面的按钮添加。';
   }
   return `共 ${count} 个条件`;
 });
@@ -801,7 +801,7 @@ function onRowClick(event: MouseEvent, id: number): void {
         <code>+ 报告</code>、<code>a | b</code>、<code>-x</code>、<code>( )</code>。
       </p>
       <p class="query-editor__syntax">
-        双引号保留空白与运算符；空查询浏览全部文件。
+        双引号保留空白与运算符；空查询浏览当前范围。
       </p>
     </div>
 
@@ -1017,16 +1017,16 @@ function onRowClick(event: MouseEvent, id: number): void {
 <style scoped>
 /* 主题变量：定义在根元素上，外层容器可以用更高优先级覆盖。 */
 .query-editor {
-  --qe-color-surface: #ffffff;
-  --qe-color-surface-muted: #f0f2f5;
-  --qe-color-border: #dcdfe6;
-  --qe-color-text: #1f2329;
-  --qe-color-muted: #646a73;
-  --qe-color-accent: #2f6fde;
-  --qe-color-accent-soft: #e8f0fe;
-  --qe-color-danger: #c45656;
-  --qe-color-danger-soft: #fdecec;
-  --qe-radius: 4px;
+  --qe-color-surface: var(--th-surface, #ffffff);
+  --qe-color-surface-muted: var(--th-surface-muted, #f6f8fa);
+  --qe-color-border: var(--th-border, #e1e7ec);
+  --qe-color-text: var(--th-text, #1f2a33);
+  --qe-color-muted: var(--th-text-muted, #5f6c78);
+  --qe-color-accent: var(--th-accent, #0d8a8a);
+  --qe-color-accent-soft: var(--th-accent-soft, #e6f5f4);
+  --qe-color-danger: var(--th-danger, #c44545);
+  --qe-color-danger-soft: var(--th-danger-soft, #fdeeee);
+  --qe-radius: var(--th-radius-sm, 6px);
   --qe-gap: 8px;
 
   display: flex;
@@ -1034,6 +1034,7 @@ function onRowClick(event: MouseEvent, id: number): void {
   gap: var(--qe-gap);
   min-width: 0;
   color: var(--qe-color-text);
+  font-size: 12.5px;
 }
 
 .query-editor__header {

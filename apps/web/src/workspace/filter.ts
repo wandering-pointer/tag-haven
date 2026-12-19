@@ -6,7 +6,7 @@
 
 import { parseQuery, type QueryNode } from '@tag-haven/shared';
 import { isInSpace, normalizeText } from './normalize';
-import type { ProjectTag, PublicFile } from '../api/project';
+import type { PublicFile } from '../api/project';
 
 /** 查询求值结果。 */
 export interface FilterResult {
@@ -20,15 +20,13 @@ export interface FilterResult {
 export interface FilterContext {
   /** 全部文件，按列表顺序排列。 */
   files: PublicFile[];
-  /** 全部标签，含停用项，用于解析标签名。 */
-  tags: ProjectTag[];
 }
 
 /** 判断条件树节点是否命中某个文件。 */
 function matchesNode(node: QueryNode, file: PublicFile, context: FilterContext): boolean {
   switch (node.kind) {
     case 'tag':
-      return matchesTag(node.value, file, context.tags);
+      return matchesTag(node.value, file);
     case 'keyword':
       return matchesKeyword(node.value, file);
     case 'space':
@@ -44,17 +42,16 @@ function matchesNode(node: QueryNode, file: PublicFile, context: FilterContext):
   }
 }
 
-/** 取文件所在空间（相对目录）；根层文件是空串。 */
+/** 取文件所在目录（相对目录）；根层文件是空串。 */
 function spaceOf(file: PublicFile): string {
   const index = file.relativePath.lastIndexOf('/');
   return index === -1 ? '' : file.relativePath.slice(0, index);
 }
 
-/** 标签叶子：按名称比较键精确解析为在用标签，未知或停用名称命中空集。 */
-function matchesTag(value: string, file: PublicFile, tags: ProjectTag[]): boolean {
-  const target = normalizeText(value);
-  const hit = tags.find((tag) => !tag.retired && normalizeText(tag.name) === target);
-  return hit !== undefined && file.tagIds.includes(hit.id);
+/** 标签叶子只查文件标签，不查预设。 */
+function matchesTag(value: string, file: PublicFile): boolean {
+  const target = normalizeText(value.trim());
+  return file.tags.some((name) => normalizeText(name) === target);
 }
 
 /** 关键词叶子：在文件名、相对目录或网页标题任一字段做规范化连续子串匹配，不跨字段拼接。 */

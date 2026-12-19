@@ -1,0 +1,36 @@
+# 在仓库根目录构建完成后运行。输入为已物化的生产依赖和迁移后的空白库，拒绝覆盖成品。
+param(
+  [Parameter(Mandatory)][string]$ServerBase,
+  [string]$Destination = 'apps/desktop/release/TagHaven-v2'
+)
+$ErrorActionPreference = 'Stop'
+$base = (Resolve-Path -LiteralPath $ServerBase).Path
+$runtime = (Resolve-Path -LiteralPath 'apps/desktop/node_modules/electron/dist').Path
+foreach ($item in 'node_modules/.prisma/client/query_engine-windows.dll.node','node_modules/@tag-haven/shared/package.json') {
+  if (!(Test-Path -LiteralPath (Join-Path $base $item) -PathType Leaf)) { throw "缺少后端资源：$item" }
+}
+if (Test-Path -LiteralPath $Destination) { throw '目标已存在，请选择一个新目录' }
+# 不复制工作区链接、用户配置、开发库或项目锁。
+$modules = Join-Path $base 'node_modules'
+foreach ($entry in Get-ChildItem -LiteralPath $modules -Force -Recurse) {
+  if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $entry.Name -match '^\.env($|\.)|^dev\.db|^project\.lock$|^\.npmrc$') {
+    throw '生产依赖中含有目录链接或本地配置，请重新准备发布依赖'
+  }
+}
+$dest = (New-Item -ItemType Directory -Path $Destination -Force).FullName
+$app = New-Item -ItemType Directory -Path (Join-Path $dest 'resources/app') -Force
+$server = New-Item -ItemType Directory -Path (Join-Path $dest 'resources/server') -Force
+Get-ChildItem -LiteralPath $runtime -Force | Where-Object Name -notin 'electron.exe','resources' | Copy-Item -Destination $dest -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $runtime 'electron.exe') -Destination (Join-Path $dest 'TagHaven.exe')
+Copy-Item LICENSE (Join-Path $dest 'LICENSE-TagHaven.txt')
+Copy-Item scripts/portable-main.cjs $app.FullName
+foreach ($file in 'preload.js','server-host.js','window-security.js','desktop-files.js','desktop-file-bridge.js','windows-clipboard.js') {
+  Copy-Item (Join-Path 'apps/desktop/dist' $file) $app.FullName
+}
+Copy-Item apps/web/dist (Join-Path $app.FullName 'web') -Recurse
+@{name='TagHaven'; version=(node -p "require('./apps/desktop/package.json').version"); main='portable-main.cjs'} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $app.FullName 'package.json') -Encoding utf8NoBOM
+Copy-Item -LiteralPath $modules,'apps/server/dist','apps/server/package.json' -Destination $server.FullName -Recurse
+Copy-Item packages/shared/dist/* (Join-Path $server.FullName 'node_modules/@tag-haven/shared/dist') -Recurse -Force
+$prisma = New-Item -ItemType Directory -Path (Join-Path $server.FullName 'prisma')
+Copy-Item apps/server/prisma/schema.prisma,apps/server/prisma/migrations $prisma.FullName -Recurse
+Write-Output "已组装：$dest"

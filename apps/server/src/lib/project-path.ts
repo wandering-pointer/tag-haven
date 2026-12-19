@@ -24,6 +24,12 @@ export const PROJECT_RECOVERY_DIRECTORY = 'recovery';
 /** 配置目录下的写锁文件名。 */
 export const PROJECT_LOCK_FILE = 'project.lock';
 
+/** 每个项目独占的关系投影与 SQLite 运行期间的伴随文件。 */
+export const PROJECT_INDEX_FILE = 'index.db';
+export const INDEX_FILES = [PROJECT_INDEX_FILE, ...['-journal', '-wal', '-shm'].map(
+  (suffix) => PROJECT_INDEX_FILE + suffix,
+)];
+
 /** 原子写入在目标目录留下的临时文件前缀。 */
 export const PROJECT_TEMP_FILE_PREFIX = '.tag-haven-tmp-';
 

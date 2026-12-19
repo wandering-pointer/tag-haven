@@ -1,9 +1,10 @@
 /**
  * 桌面开发态本地后端托管：以 Electron 内置 Node 或系统 Node 启动已构建的后端入口，
  * 等待进程间就绪消息后记录 `127.0.0.1:随机端口`；失败或退出时回收子进程与状态。
- * 只用于未打包的开发态，不读取也不经 IPC 传递项目访问密钥。
+ * 只用于未打包的开发态，不读取也不经 IPC 传递项目配置；项目目录由页面按请求选择。
  */
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 
@@ -15,6 +16,15 @@ const READY_MESSAGE_TYPE = 'server-ready';
 
 /** 请求后端优雅退出的 IPC 消息类型 */
 const SHUTDOWN_MESSAGE_TYPE = 'shutdown';
+
+/** 请求后端按文件标识解析当前项目原件位置的 IPC 消息类型 */
+const DESKTOP_FILE_MESSAGE_TYPE = 'desktop-file';
+
+/** 后端返回原件位置解析结果的 IPC 消息类型 */
+const DESKTOP_FILE_RESULT_MESSAGE_TYPE = 'desktop-file-result';
+
+/** 桌面原件位置解析的默认等待超时（毫秒） */
+const DEFAULT_DESKTOP_FILE_TIMEOUT_MS = 10_000;
 
 /** 启动就绪默认超时（毫秒） */
 const DEFAULT_READY_TIMEOUT_MS = 20_000;
@@ -35,6 +45,16 @@ export interface ServerAddress {
   origin: string;
 }
 
+/** 后端按文件标识解析出的原件位置；仅在主进程与后端子进程之间传递，不进入渲染进程。 */
+export interface DesktopFileRef {
+  /** 原件绝对路径 */
+  absolutePath?: string;
+  /** 原件相对项目 files 目录的路径 */
+  relativePath?: string;
+  /** 项目根目录绝对路径 */
+  root?: string;
+}
+
 /** 启动本地后端所需的路径与环境 */
 export interface ServerLauncherOptions {
   /** 后端入口文件绝对路径（已构建的 js 文件） */
@@ -45,8 +65,12 @@ export interface ServerLauncherOptions {
   nodePath: string;
   /** 传递给后端的额外环境变量 */
   env?: NodeJS.ProcessEnv;
+  /** 是否强制以 Electron 内置 Node 模式运行；未指定时按可执行文件名判断 */
+  electronNode?: boolean;
   /** 就绪超时（毫秒），默认 20 秒 */
   readyTimeoutMs?: number;
+  /** 桌面原件位置解析超时（毫秒），默认 10 秒 */
+  desktopFileTimeoutMs?: number;
   /** 把子进程输出转给日志 */
   onLog?: (source: 'stdout' | 'stderr', text: string) => void;
 }
@@ -61,6 +85,8 @@ export interface ManagedServer {
   stop(): Promise<void>;
   /** 进程是否仍在运行 */
   isRunning(): boolean;
+  /** 请求后端按文件标识解析当前项目原件位置；失败、超时、未就绪或进程已退出时返回 null */
+  requestDesktopFile(fileId: string): Promise<DesktopFileRef | null>;
 }
 
 /** 开发态后端的现有可执行路径：优先工作区内 Electron 的 Node 模式，其次系统 Node */
@@ -80,15 +106,21 @@ function usesElectronNodeMode(nodePath: string): boolean {
 
 /**
  * 构造后端子进程环境：固定桌面随机端口形态。
- * 项目配置（TAGHAVEN_PROJECT_ROOT、TAGHAVEN_PROJECT_TOKEN）只由后端从环境变量读取，
- * 经父进程环境继承给子进程，不进入渲染进程与 IPC。
+ * 项目配置（TAGHAVEN_PROJECT_ROOT、TAGHAVEN_TRUSTED_ORIGINS）只由后端从环境变量读取，
+ * 经父进程环境继承或由启动方显式传入子进程，不进入渲染进程与 IPC。
  */
-function buildServerEnv(nodePath: string, extraEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function buildServerEnv(
+  nodePath: string,
+  extraEnv?: NodeJS.ProcessEnv,
+  electronNode?: boolean,
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
   env.APP_MODE = 'electron';
   env.PORT = '0';
   env.HOST = SERVER_HOST;
-  if (usesElectronNodeMode(nodePath)) {
+  // 未显式指定时按可执行文件名判断；改名后的 TagHaven.exe 可显式传 true 启用。
+  const useElectronNode = electronNode ?? usesElectronNodeMode(nodePath);
+  if (useElectronNode) {
     env.ELECTRON_RUN_AS_NODE = '1';
   } else {
     delete env.ELECTRON_RUN_AS_NODE;
@@ -109,13 +141,43 @@ function parseReadyPort(value: unknown): number | null {
  */
 export function startLocalServer(options: ServerLauncherOptions): ManagedServer {
   const readyTimeoutMs = options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
+  const desktopFileTimeoutMs =
+    options.desktopFileTimeoutMs ?? DEFAULT_DESKTOP_FILE_TIMEOUT_MS;
   let address: ServerAddress | null = null;
   let stopped = false;
   let settled = false;
   let readyResolve: ((value: ServerAddress) => void) | null = null;
   let readyReject: ((reason: Error) => void) | null = null;
 
-  const env = buildServerEnv(options.nodePath, options.env);
+  /** 等待后端子进程回复的桌面原件请求 */
+  interface PendingDesktopFileRequest {
+    /** 发起请求时的文件标识，用于核对回复是否属于同一请求 */
+    fileId: string;
+    /** 结束等待并返回结果 */
+    resolve: (value: DesktopFileRef | null) => void;
+    /** 超时计时器 */
+    timer: NodeJS.Timeout;
+  }
+
+  const pendingDesktopFiles = new Map<string, PendingDesktopFileRequest>();
+
+  /** 结束一个等待中的桌面原件请求；重复结束时忽略 */
+  const settleDesktopFile = (requestId: string, result: DesktopFileRef | null): void => {
+    const pending = pendingDesktopFiles.get(requestId);
+    if (!pending) return;
+    pendingDesktopFiles.delete(requestId);
+    clearTimeout(pending.timer);
+    pending.resolve(result);
+  };
+
+  /** 子进程退出或停止时结束全部等待中的桌面原件请求，避免调用方一直挂起 */
+  const settleAllDesktopFiles = (): void => {
+    for (const requestId of [...pendingDesktopFiles.keys()]) {
+      settleDesktopFile(requestId, null);
+    }
+  };
+
+  const env = buildServerEnv(options.nodePath, options.env, options.electronNode);
   const child: ChildProcess = spawn(options.nodePath, [options.entryPath], {
     cwd: options.serverDir,
     env,
@@ -140,6 +202,7 @@ export function startLocalServer(options: ServerLauncherOptions): ManagedServer 
     settled = true;
     address = null;
     stopped = true;
+    settleAllDesktopFiles();
     if (child.exitCode === null && !child.killed) {
       child.kill();
     }
@@ -159,7 +222,28 @@ export function startLocalServer(options: ServerLauncherOptions): ManagedServer 
 
   child.on('message', (message: unknown) => {
     if (message === null || typeof message !== 'object') return;
-    const record = message as { type?: unknown; host?: unknown; port?: unknown };
+    const record = message as {
+      type?: unknown;
+      host?: unknown;
+      port?: unknown;
+      requestId?: unknown;
+      fileId?: unknown;
+      absolutePath?: unknown;
+      relativePath?: unknown;
+      root?: unknown;
+    };
+    if (record.type === DESKTOP_FILE_RESULT_MESSAGE_TYPE) {
+      if (typeof record.requestId !== 'string' || typeof record.fileId !== 'string') return;
+      const pending = pendingDesktopFiles.get(record.requestId);
+      // 只接受与等待中请求的 requestId 和 fileId 都匹配的回复，忽略错配或伪造消息。
+      if (!pending || pending.fileId !== record.fileId) return;
+      const result: DesktopFileRef = {};
+      if (typeof record.absolutePath === 'string') result.absolutePath = record.absolutePath;
+      if (typeof record.relativePath === 'string') result.relativePath = record.relativePath;
+      if (typeof record.root === 'string') result.root = record.root;
+      settleDesktopFile(record.requestId, Object.keys(result).length > 0 ? result : null);
+      return;
+    }
     if (record.type !== READY_MESSAGE_TYPE) return;
     const port = parseReadyPort(record.port);
     if (port === null || record.host !== SERVER_HOST) {
@@ -181,12 +265,14 @@ export function startLocalServer(options: ServerLauncherOptions): ManagedServer 
   child.on('exit', (code, signal) => {
     clearTimeout(timeout);
     address = null;
+    settleAllDesktopFiles();
     if (!settled) {
       fail(`本地后端启动失败（退出码 ${code ?? 'null'}，信号 ${signal ?? 'null'}）`);
     }
   });
 
   const stop = async (): Promise<void> => {
+    settleAllDesktopFiles();
     if (stopped) {
       // 超时或失败已经触发回收：继续等待子进程真正退出，保证调用方可以立即清理工作目录。
       await childExited;
@@ -219,11 +305,34 @@ export function startLocalServer(options: ServerLauncherOptions): ManagedServer 
     await childExited;
   };
 
+  /** 经子进程 IPC 请求解析原件位置；回复必须同时匹配 requestId 与 fileId */
+  const requestDesktopFile = (fileId: string): Promise<DesktopFileRef | null> => {
+    if (stopped || child.exitCode !== null || child.signalCode !== null || !child.connected) {
+      return Promise.resolve(null);
+    }
+    if (typeof fileId !== 'string' || fileId === '') return Promise.resolve(null);
+    const requestId = randomUUID();
+    return new Promise<DesktopFileRef | null>((resolve) => {
+      const timer = setTimeout(() => {
+        settleDesktopFile(requestId, null);
+      }, desktopFileTimeoutMs);
+      pendingDesktopFiles.set(requestId, { fileId, resolve, timer });
+      try {
+        child.send({ type: DESKTOP_FILE_MESSAGE_TYPE, requestId, fileId }, (error: Error | null) => {
+          if (error) settleDesktopFile(requestId, null);
+        });
+      } catch {
+        settleDesktopFile(requestId, null);
+      }
+    });
+  };
+
   return {
     getAddress: () => address,
     waitUntilReady: () => readyPromise,
     stop,
     isRunning: () => child.exitCode === null && !stopped,
+    requestDesktopFile,
   };
 }
 
@@ -243,7 +352,7 @@ export function resolveServerPaths(desktopDir: string): {
 /** 创建开发态本地后端启动器，自动定位仓库内的后端构建产物 */
 export function createDesktopServerLauncher(
   desktopDir: string,
-  options?: Pick<ServerLauncherOptions, 'env' | 'readyTimeoutMs' | 'onLog'>,
+  options?: Pick<ServerLauncherOptions, 'env' | 'electronNode' | 'readyTimeoutMs' | 'onLog'>,
 ): ManagedServer {
   const { serverDir, serverEntry } = resolveServerPaths(desktopDir);
   if (!existsSync(serverEntry)) {

@@ -1,8 +1,9 @@
 /**
  * 工作台内存示例模式与筛选核心的交互回归测试。
  *
- * 覆盖范围：条件树在内存里的求值、名称与路径规则、列表展示数据，以及选择、赋标、快捷组、
- * 解除标签这些页面状态操作。这些都是纯状态逻辑，断言的是「给定输入应得到什么结果」。
+ * 覆盖范围：条件树在内存里的求值、名称与路径规则、列表展示数据，以及选择、多选、
+ * 按名称赋标（追加、移除、替换）、快捷组、手输不建预设、实际标签使用量与计数、按标签快速筛选、
+ * 拖拽这些页面状态操作。这些都是纯状态逻辑，断言的是「给定输入应得到什么结果」。
  *
  * 边界：这里没有挂载任何 Vue 组件，也没有临时占位组件，不验证模板渲染、拖拽手势、
  * 样式与响应式布局，也不验证真实项目的接口数据。真实 UI 与端到端行为仍需浏览器里的手工或
@@ -15,7 +16,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { filterFileIds } from '../src/workspace/filter';
-import { formatByteSize, formatUtcDateTime } from '../src/workspace/format';
+import { formatByteSize, formatLocalDateTime } from '../src/workspace/format';
 import {
   clearDragPayload,
   getDragPayload,
@@ -33,9 +34,15 @@ import {
   countFilesBySpace,
   buildSpaceTree,
   groupsOf,
+  isTagFilterActive,
+  nextQueryTextForTag,
   parentDirectoryOf,
+  spaceTextOf,
   tagCountsOf,
+  tagFilterTextOf,
+  tagOptionsOf,
   toFileRow,
+  usedTagsOf,
 } from '../src/workspace/model';
 import { createDemoProject } from '../src/workspace/demoData';
 import { useWorkspaceDemo } from '../src/workspace/useWorkspaceDemo';
@@ -50,7 +57,7 @@ const FILE_ANNUAL_REPORT = 'file-02';
 /** 示例文件标识：会议纪要，位于文件根，带「待整理」。 */
 const FILE_MEETING = 'file-03';
 
-/** 示例文件标识：界面草图，位于「设计」。 */
+/** 示例文件标识：界面草图，位于「设计」，带「灵感」「参考」。 */
 const FILE_SKETCH = 'file-04';
 
 /** 示例文件标识：搬家清单，位于文件根，带「待整理」。 */
@@ -59,7 +66,10 @@ const FILE_MOVING = 'file-08';
 /** 示例文件标识：供应商报价，位于「报告/2025」，带「重要」。 */
 const FILE_QUOTE = 'file-09';
 
-/** 示例文件标识：旧版界面方案，带已停用的「旧版方案」与在用的「归档」。 */
+/** 示例文件标识：网页采集-配色参考，带「灵感」与非预设标签「采集」。 */
+const FILE_CAPTURE = 'file-10';
+
+/** 示例文件标识：旧版界面方案，带非预设文件标签「旧版方案」与「归档」。 */
 const FILE_OLD_DESIGN = 'file-11';
 
 /** 示例文件标识：没有任何标签的草稿。 */
@@ -77,8 +87,11 @@ const TAG_TODO = 'tag-todo';
 /** 标签标识：灵感。 */
 const TAG_IDEA = 'tag-idea';
 
-/** 标签标识：已停用的旧版方案。 */
-const TAG_RETIRED = 'tag-old';
+/** 标签标识：归档。 */
+const TAG_ARCHIVE = 'tag-archive';
+
+/** 标签标识：已删除的旧版方案预设。 */
+const TAG_REMOVED = 'tag-old';
 
 /** 快捷组标识：待处理（待整理 + 灵感）。 */
 const GROUP_INBOX = 'group-inbox';
@@ -100,14 +113,14 @@ function createDemo(): WorkspaceController {
   return useWorkspaceDemo();
 }
 
-/** 给选中的文件赋一个已有标签，并返回反馈。 */
+/** 给选中的文件追加一个预设标签，并返回反馈。 */
 function assignTag(demo: WorkspaceController, tagId: string, fileIds: string[]): string {
   demo.selectedIds.value = fileIds;
   demo.assignTagToSelection(tagId);
   return demo.feedback.value?.message ?? '';
 }
 
-/** 给选中的文件赋一个快捷组，并返回反馈。 */
+/** 给选中的文件追加一个快捷组，并返回反馈。 */
 function assignGroup(demo: WorkspaceController, groupId: string, fileIds: string[]): string {
   demo.selectedIds.value = fileIds;
   demo.assignGroupToSelection(groupId);
@@ -125,6 +138,12 @@ function assignByName(demo: WorkspaceController, name: string, fileIds: string[]
 /** 从示例项目里取一个文件。 */
 function fileOf(files: ReturnType<typeof createDemoProject>['files'], fileId: string) {
   return files.find((file) => file.fileId === fileId);
+}
+
+/** 取演示文件上的标签名。 */
+function tagsOf(demo: WorkspaceController, fileId: string): string[] {
+  demo.setActiveFile(fileId);
+  return demo.activeFileTags.value.map((tag) => tag.name);
 }
 
 describe('工作台：名称与路径规则', () => {
@@ -145,7 +164,7 @@ describe('工作台：名称与路径规则', () => {
     assert.equal(sanitizeTagName('带\u007F控制符'), null);
   });
 
-  it('空间按完整路径段比较，不误收同名前缀的兄弟目录', () => {
+  it('目录按完整路径段比较，不误收同名前缀的兄弟目录', () => {
     assert.deepEqual(toSpaceSegments('报告/2025'), ['报告', '2025']);
     assert.deepEqual(toSpaceSegments(''), []);
     assert.deepEqual(toSpaceSegments('/报告//2025/'), ['报告', '2025']);
@@ -157,7 +176,7 @@ describe('工作台：名称与路径规则', () => {
     assert.equal(isInSpace('报告归档', '报告', true), false, '同名前缀的兄弟目录不命中');
     assert.equal(isInSpace('报告', '报告/2025', true), false, '父目录不在子目录内');
     assert.equal(isInSpace('', '', false), true, '文件根自身');
-    assert.equal(isInSpace('报告', '', true), true, '空目标覆盖全部空间');
+    assert.equal(isInSpace('报告', '', true), true, '空目标覆盖全部目录');
   });
 
   it('引号叶子保留空白与运算符，并转义引号与反斜线', () => {
@@ -171,6 +190,19 @@ describe('工作台：名称与路径规则', () => {
     assert.equal(parentDirectoryOf('报告/2025/年度经营报告.pdf'), '报告/2025');
     assert.equal(parentDirectoryOf('会议纪要-0312.md'), '');
   });
+
+  it('标签筛选文本对名称做引号转义，激活判断接受等价手写', () => {
+    assert.equal(tagFilterTextOf('重要'), 'tag:"重要"');
+    assert.equal(tagFilterTextOf('待 整理'), 'tag:"待 整理"');
+    assert.equal(tagFilterTextOf('a+b'), 'tag:"a+b"');
+    assert.equal(tagFilterTextOf('带"引号"'), 'tag:"带\\"引号\\""');
+    assert.equal(isTagFilterActive('tag:"重要"', '重要'), true);
+    assert.equal(isTagFilterActive(' tag:重要 ', '重要'), true);
+    assert.equal(isTagFilterActive('tag:重要 + 报告', '重要'), false);
+    assert.equal(nextQueryTextForTag('', '待 整理'), 'tag:"待 整理"');
+    assert.equal(nextQueryTextForTag('tag:"待 整理"', '待 整理'), '');
+    assert.equal(nextQueryTextForTag('tag:重要', '重要'), '');
+  });
 });
 
 describe('工作台：展示格式化', () => {
@@ -182,67 +214,77 @@ describe('工作台：展示格式化', () => {
     assert.equal(formatByteSize(2_418_880), '2.3 MB');
   });
 
-  it('时间按 UTC 展示，解析不了时原样返回', () => {
-    assert.equal(formatUtcDateTime('2025-03-14T10:05:00Z'), '2025/03/14 10:05 UTC');
-    assert.equal(formatUtcDateTime('不是时间'), '不是时间');
+  it('时间按本地时区展示，解析不了时原样返回', () => {
+    const local = new Date(2025, 2, 14, 10, 5);
+    assert.equal(formatLocalDateTime(local.toISOString()), '2025/03/14 10:05');
+    assert.equal(formatLocalDateTime('不是时间'), '不是时间');
   });
 });
 
 describe('工作台：条件树求值', () => {
   it('空查询浏览全部', () => {
     const demo = createDemo();
-    const { manifest, files } = createDemoProject();
-    const result = filterFileIds('', { files, tags: manifest.tags });
+    const { files } = createDemoProject();
+    const result = filterFileIds('', { files });
     assert.equal(result.ids.size, TOTAL_FILE_COUNT);
     assert.equal(result.error, null);
     assert.equal(demo.visibleCount.value, TOTAL_FILE_COUNT);
   });
 
   it('业务示例 tag:重要 + 报告 取标签与关键词的交集', () => {
-    const { manifest, files } = createDemoProject();
-    const result = filterFileIds('tag:重要 + 报告', { files, tags: manifest.tags });
+    const { files } = createDemoProject();
+    const result = filterFileIds('tag:重要 + 报告', { files });
     assert.deepEqual([...result.ids].sort(), [FILE_QUARTER_REPORT, FILE_QUOTE].sort());
   });
 
   it('只有标签而文件名、目录、标题都不含关键词时不命中', () => {
-    const { manifest, files } = createDemoProject();
-    const result = filterFileIds('tag:报告 + 年度', { files, tags: manifest.tags });
+    const { files } = createDemoProject();
+    const result = filterFileIds('tag:报告 + 年度', { files });
     assert.deepEqual([...result.ids], [FILE_ANNUAL_REPORT]);
   });
 
   it('关键词在文件名、目录、网页标题任一字段做子串匹配，不跨字段拼接', () => {
-    const { manifest, files } = createDemoProject();
-    const context = { files, tags: manifest.tags };
+    const { files } = createDemoProject();
+    const context = { files };
 
     assert.deepEqual([...filterFileIds('季度', context).ids], [FILE_QUARTER_REPORT]);
     assert.deepEqual(
       [...filterFileIds('2025', context).ids].sort(),
       [FILE_ANNUAL_REPORT, FILE_QUOTE].sort(),
     );
-    assert.deepEqual([...filterFileIds('配色参考', context).ids], ['file-10']);
+    assert.deepEqual([...filterFileIds('配色参考', context).ids], [FILE_CAPTURE]);
     assert.deepEqual([...filterFileIds('csv报告', context).ids], [], '文件名与目录不拼成一个词');
   });
 
   it('关键词匹配不区分大小写与全角半角', () => {
-    const { manifest, files } = createDemoProject();
-    const context = { files, tags: manifest.tags };
+    const { files } = createDemoProject();
+    const context = { files };
     assert.deepEqual([...filterFileIds('QUERY', context).ids], ['file-06']);
     assert.deepEqual([...filterFileIds('ｑｕｅｒｙ', context).ids], ['file-06']);
   });
 
-  it('标签按名称精确解析，未知名称与已停用名称命中空集', () => {
-    const { manifest, files } = createDemoProject();
-    const context = { files, tags: manifest.tags };
+  it('标签按文件标签精确匹配，未知名称命中空集；非预设的文件标签仍可命中', () => {
+    const { files } = createDemoProject();
+    const context = { files };
 
     assert.equal(filterFileIds('tag:重要', context).ids.size, 2);
     assert.deepEqual([...filterFileIds('tag:不存在的标签', context).ids], []);
-    assert.deepEqual([...filterFileIds('tag:旧版方案', context).ids], [], '停用标签不检索');
+    assert.deepEqual(
+      [...filterFileIds('tag:旧版方案', context).ids],
+      [FILE_OLD_DESIGN],
+      '文件带着非预设的同名标签时仍按文件标签命中',
+    );
+    assert.deepEqual(
+      [...filterFileIds('tag:采集', context).ids],
+      [FILE_CAPTURE],
+      '非预设的文件标签同样可以筛选',
+    );
     assert.deepEqual([...filterFileIds('tag:重要文件', context).ids], [], '不做模糊匹配');
   });
 
   it('space: 含后代目录，dir: 只含本目录', () => {
-    const { manifest, files } = createDemoProject();
-    const context = { files, tags: manifest.tags };
+    const { files } = createDemoProject();
+    const context = { files };
 
     assert.deepEqual(
       [...filterFileIds('space:报告', context).ids].sort(),
@@ -256,8 +298,8 @@ describe('工作台：条件树求值', () => {
   });
 
   it('非、或、括号分组按设计语义求值', () => {
-    const { manifest, files } = createDemoProject();
-    const context = { files, tags: manifest.tags };
+    const { files } = createDemoProject();
+    const context = { files };
 
     const negated = filterFileIds('-tag:重要', context);
     assert.equal(negated.ids.has(FILE_QUARTER_REPORT), false);
@@ -275,8 +317,8 @@ describe('工作台：条件树求值', () => {
   });
 
   it('语法错误不降级成全选，结果为空并给出中文原因', () => {
-    const { manifest, files } = createDemoProject();
-    const context = { files, tags: manifest.tags };
+    const { files } = createDemoProject();
+    const context = { files };
 
     const missingValue = filterFileIds('tag:', context);
     assert.equal(missingValue.ids.size, 0);
@@ -290,34 +332,64 @@ describe('工作台：条件树求值', () => {
   });
 });
 
-describe('工作台：空间范围与列表展示', () => {
-  it('初始状态浏览全部，并按业务更新时间降序、文件标识升序', () => {
+describe('工作台：目录范围与列表展示', () => {
+  /** 示例文件按原件修改时间降序的预期顺序（修改时间相同按文件标识升序）。 */
+  const MODIFIED_DESC_IDS = [
+    'file-12',
+    'file-10',
+    'file-01',
+    'file-07',
+    'file-03',
+    'file-05',
+    'file-04',
+    'file-06',
+    'file-08',
+    'file-09',
+    'file-02',
+    'file-11',
+  ];
+
+  it('初始状态选中根目录并浏览全部，按原件修改时间降序、文件标识升序', () => {
     const demo = createDemo();
+    assert.equal(demo.selectedSpace.value, '', '默认选中根目录');
     assert.equal(demo.visibleCount.value, TOTAL_FILE_COUNT);
     assert.equal(demo.totalCount.value, TOTAL_FILE_COUNT);
     assert.equal(demo.queryError.value, null);
+    assert.equal(demo.browsing.value.sortBy, 'modifiedAt');
+    assert.equal(demo.browsing.value.sortOrder, 'desc');
 
     const ids = demo.rows.value.map((row) => row.id);
-    const updatedAt = demo.rows.value.map((row) => row.updatedText);
-    assert.equal(ids[0], FILE_UNTAGGED, '业务更新时间最新的文件排在最前');
-    assert.ok(
-      updatedAt.every((text, index) => index === 0 || updatedAt[index - 1] >= text),
-      '更新时间的展示文案随结果单调不增',
-    );
+    assert.deepEqual(ids, MODIFIED_DESC_IDS, '按原件修改时间倒序排列');
   });
 
-  it('空间范围收窄结果，根行回到全部空间', async () => {
+  it('目录范围含后代目录，根目录默认包含全部文件', async () => {
     const demo = createDemo();
+    demo.selectedSpace.value = '报告';
+    await settle();
+    assert.deepEqual(
+      resultIds(demo),
+      [FILE_QUARTER_REPORT, FILE_ANNUAL_REPORT, FILE_QUOTE].sort(),
+      '选中「报告」同时包含「报告/2025」下的后代文件',
+    );
+
+    demo.selectedSpace.value = '报告/2025';
+    await settle();
+    assert.deepEqual(resultIds(demo), [FILE_ANNUAL_REPORT, FILE_QUOTE].sort());
+
     demo.selectedSpace.value = '设计';
     await settle();
     assert.deepEqual(resultIds(demo), ['file-04', 'file-05', FILE_OLD_DESIGN].sort());
+
+    demo.selectedSpace.value = '';
+    await settle();
+    assert.equal(demo.visibleCount.value, TOTAL_FILE_COUNT, '根目录包含全部后代文件');
 
     demo.selectedSpace.value = null;
     await settle();
     assert.equal(demo.visibleCount.value, TOTAL_FILE_COUNT);
   });
 
-  it('查询与空间范围叠加', async () => {
+  it('查询与目录范围叠加', async () => {
     const demo = createDemo();
     demo.queryText.value = 'tag:报告';
     demo.selectedSpace.value = '报告/2025';
@@ -325,29 +397,48 @@ describe('工作台：空间范围与列表展示', () => {
     assert.deepEqual(resultIds(demo), [FILE_ANNUAL_REPORT]);
   });
 
-  it('文件行展示空间、大小、更新时间与在用标签，停用标签不展示', () => {
-    const { manifest, files } = createDemoProject();
+  it('文件行按当前目录截去前缀，保留完整相对路径，并展示大小、更新时间与文件自己的标签', () => {
+    const { files } = createDemoProject();
     const file = fileOf(files, FILE_OLD_DESIGN);
     assert.ok(file);
-    const row = toFileRow(file, manifest, true);
+    const row = toFileRow(file, true);
     assert.equal(row.name, '旧版界面方案.md');
     assert.equal(row.spaceText, '设计');
+    assert.equal(row.relativePath, '设计/旧版界面方案.md');
     assert.equal(row.sizeText, '5.0 KB');
     assert.deepEqual(
       row.tags.map((tag) => tag.name),
-      ['归档'],
-      '停用标签不展示',
+      ['旧版方案', '归档'],
+      '文件标签独立于预设，不因预设删除而被过滤',
     );
 
-    assert.equal(toFileRow(fileOf(files, FILE_MEETING)!, manifest, true).spaceText, '（文件根）');
-    assert.deepEqual(toFileRow(fileOf(files, FILE_UNTAGGED)!, manifest, true).tags, []);
+    const rootFile = fileOf(files, FILE_MEETING)!;
+    assert.equal(toFileRow(rootFile, true).spaceText, '根目录');
+    assert.deepEqual(toFileRow(fileOf(files, FILE_UNTAGGED)!, true).tags, []);
+
+    assert.equal(spaceTextOf('', ''), '当前目录', '根目录下直属文件显示当前目录');
+    assert.equal(spaceTextOf('报告/2025', '报告'), '2025', '后代文件显示相对当前目录的剩余路径');
+    assert.equal(spaceTextOf('Docs/Sub', 'Docs'), 'Sub', '截取后保留目录名原始大小写');
+    assert.equal(spaceTextOf('报告/2025', '报告/2025'), '当前目录');
+    assert.equal(spaceTextOf('设计', '报告'), '设计', '不属于当前目录时退回完整目录');
+    assert.equal(spaceTextOf('', null), '根目录', '未限定目录时根层文件显示根目录');
+    assert.equal(spaceTextOf('报告/2025', null), '报告/2025');
+
+    const demo = createDemo();
+    const reportRow = demo.rows.value.find((item) => item.id === FILE_ANNUAL_REPORT);
+    assert.equal(reportRow?.spaceText, '报告/2025', '默认根目录下显示完整相对目录');
+    demo.selectedSpace.value = '报告';
+    const nestedRow = demo.rows.value.find((item) => item.id === FILE_ANNUAL_REPORT);
+    assert.equal(nestedRow?.spaceText, '2025');
+    const directRow = demo.rows.value.find((item) => item.id === FILE_QUARTER_REPORT);
+    assert.equal(directRow?.spaceText, '当前目录');
   });
 
-  it('空间树按比较键排序并统计子树文件数', () => {
+  it('目录树按比较键排序并统计子树文件数', () => {
     const demo = createDemo();
     const tree = demo.spaceTree.value;
     assert.equal(tree.path, '');
-    assert.equal(tree.name, '（文件根）');
+    assert.equal(tree.name, '根目录');
     assert.equal(tree.fileCount, TOTAL_FILE_COUNT);
     assert.deepEqual(
       tree.children.map((child) => child.name),
@@ -363,7 +454,7 @@ describe('工作台：空间范围与列表展示', () => {
     assert.equal(report?.children[0]?.fileCount, 2);
   });
 
-  it('空间计数覆盖每一层祖先目录', () => {
+  it('目录计数覆盖每一层祖先目录', () => {
     const { files } = createDemoProject();
     const counts = countFilesBySpace(files);
     assert.equal(counts.get(''), TOTAL_FILE_COUNT);
@@ -375,24 +466,41 @@ describe('工作台：空间范围与列表展示', () => {
     assert.equal(tree.children[0]?.name, '报告');
   });
 
-  it('候选项只给在用标签与非根空间', () => {
+  it('候选项包含预设与实际文件标签，已删除的预设不单独出现', () => {
     const demo = createDemo();
-    assert.deepEqual(demo.tagOptions.value, ['重要', '报告', '待整理', '灵感', '归档', '参考']);
-    assert.equal(demo.tagOptions.value.includes('旧版方案'), false);
+    assert.deepEqual(demo.tagOptions.value, [
+      '重要',
+      '报告',
+      '待整理',
+      '灵感',
+      '归档',
+      '参考',
+      '采集',
+      '旧版方案',
+    ]);
+    assert.equal(demo.tagOptions.value.includes('旧版方案'), true, '文件仍带着该名称');
     assert.deepEqual(demo.spaceOptions.value, ['代码', '报告', '报告/2025', '设计', '采集']);
     assert.equal(demo.spaceOptions.value.includes(''), false);
   });
 
-  it('标签面板给出标签文件数与展开后的快捷组', () => {
+  it('实际使用量按文件标签派生，预设计数只算清单里的同名预设', () => {
     const demo = createDemo();
+    const used = demo.usedTags.value;
+    const countOf = (name: string): number => used.find((entry) => entry.name === name)?.count ?? 0;
+    assert.equal(countOf('参考'), 4);
+    assert.equal(countOf('灵感'), 3);
+    assert.equal(countOf('重要'), 2);
+    assert.equal(countOf('报告'), 2);
+    assert.equal(countOf('待整理'), 2);
+    assert.equal(countOf('归档'), 2);
+    assert.equal(countOf('采集'), 1, '非预设的文件标签也计入');
+    assert.equal(countOf('旧版方案'), 1, '非预设的文件标签也计入');
+
     const counts = demo.tagsInUse.value;
     assert.equal(counts.find((entry) => entry.tag.id === TAG_IMPORTANT)?.fileCount, 2);
     assert.equal(counts.find((entry) => entry.tag.id === TAG_TODO)?.fileCount, 2);
-    assert.equal(
-      counts.some((entry) => entry.tag.retired),
-      false,
-      '面板不展示停用标签',
-    );
+    assert.equal(counts.some((entry) => entry.tag.name === '旧版方案'), false, '已删除的预设不在面板里');
+    assert.equal(counts.length, 6, '只展示清单里的预设');
 
     const groups = demo.groupsWithTags.value;
     assert.deepEqual(
@@ -405,8 +513,69 @@ describe('工作台：空间范围与列表展示', () => {
     );
 
     const { manifest, files } = createDemoProject();
-    assert.equal(tagCountsOf(manifest, files).length, 6);
+    const usedFromFiles = usedTagsOf(files);
+    assert.equal(tagCountsOf(manifest, usedFromFiles).length, 6);
+    assert.equal(tagOptionsOf(manifest, usedFromFiles).length, 8);
     assert.equal(groupsOf(manifest).length, 2);
+  });
+});
+
+describe('工作台：无标签筛选', () => {
+  it('默认关闭；开启后只保留没有标签的文件，关闭后恢复全部', async () => {
+    const demo = createDemo();
+    assert.equal(demo.untagged.value, false);
+
+    demo.setUntagged(true);
+    await settle();
+    assert.deepEqual(resultIds(demo), [FILE_UNTAGGED]);
+    assert.equal(demo.totalCount.value, 1);
+    assert.equal(demo.browsing.value.total, 1);
+
+    demo.setUntagged(false);
+    await settle();
+    assert.equal(demo.visibleCount.value, TOTAL_FILE_COUNT);
+  });
+
+  it('无标签与查询条件、目录范围取交集', async () => {
+    const demo = createDemo();
+    demo.setUntagged(true);
+
+    demo.selectedSpace.value = '采集';
+    await settle();
+    assert.deepEqual(resultIds(demo), [FILE_UNTAGGED], '采集目录里只有草稿没有标签');
+
+    demo.selectedSpace.value = '报告';
+    await settle();
+    assert.deepEqual(resultIds(demo), [], '报告目录下没有无标签文件');
+
+    demo.selectedSpace.value = '';
+    demo.queryText.value = '草稿';
+    await settle();
+    assert.deepEqual(resultIds(demo), [FILE_UNTAGGED], '关键词与无标签取交集');
+
+    demo.queryText.value = 'tag:参考';
+    await settle();
+    assert.deepEqual(resultIds(demo), [], '带标签的文件与无标签条件交集为空');
+
+    demo.queryText.value = '';
+    demo.setUntagged(false);
+    await settle();
+    assert.equal(demo.visibleCount.value, TOTAL_FILE_COUNT);
+  });
+
+  it('给无标签文件赋标后它离开结果，解除标签后重新出现', async () => {
+    const demo = createDemo();
+    demo.setUntagged(true);
+    await settle();
+    assert.deepEqual(resultIds(demo), [FILE_UNTAGGED]);
+
+    demo.dropOnFile(FILE_UNTAGGED, { kind: 'tag', tagId: TAG_IMPORTANT });
+    await settle();
+    assert.equal(demo.visibleCount.value, 0, '赋标后不再是无标签文件');
+
+    demo.removeTagFromFile(FILE_UNTAGGED, '重要');
+    await settle();
+    assert.deepEqual(resultIds(demo), [FILE_UNTAGGED], '解除标签后重新出现在无标签结果中');
   });
 });
 
@@ -428,6 +597,19 @@ describe('工作台：选择', () => {
 
     demo.toggleSelectAllVisible();
     assert.deepEqual(demo.selectedIds.value, []);
+  });
+
+  it('setSelection 整体替换选择并去重，支持独占与范围选择', () => {
+    const demo = createDemo();
+    demo.setSelection([FILE_MEETING, FILE_SKETCH, FILE_MEETING]);
+    assert.deepEqual(demo.selectedIds.value, [FILE_MEETING, FILE_SKETCH]);
+    assert.equal(demo.selectedCount.value, 2);
+
+    demo.setSelection([FILE_MOVING]);
+    assert.deepEqual(demo.selectedIds.value, [FILE_MOVING]);
+
+    demo.setSelection([]);
+    assert.equal(demo.selectedCount.value, 0);
   });
 
   it('全选只覆盖当前结果，不包含被筛掉的文件', async () => {
@@ -478,11 +660,54 @@ describe('工作台：选择', () => {
   });
 });
 
+describe('工作台：按标签快速筛选', () => {
+  it('点击标签写入精确条件，再次点击清空', async () => {
+    const demo = createDemo();
+    demo.filterByTag('重要');
+    await settle();
+    assert.equal(demo.queryText.value, 'tag:"重要"');
+    assert.equal(demo.queryError.value, null);
+    assert.deepEqual(resultIds(demo), [FILE_QUARTER_REPORT, FILE_QUOTE].sort());
+
+    demo.filterByTag('重要');
+    await settle();
+    assert.equal(demo.queryText.value, '');
+    assert.equal(demo.visibleCount.value, TOTAL_FILE_COUNT);
+  });
+
+  it('标签名含空格与运算符时正确转义，筛选结果与手动查询一致', async () => {
+    const demo = createDemo();
+    demo.filterByTag('灵感 + 参考');
+    await settle();
+    assert.equal(demo.queryText.value, 'tag:"灵感 + 参考"');
+    assert.equal(demo.visibleCount.value, 0, '不存在的复合名称按精确名称匹配');
+    assert.equal(demo.queryError.value, null);
+
+    demo.filterByTag('参考');
+    await settle();
+    assert.deepEqual(
+      resultIds(demo),
+      ['file-04', 'file-05', 'file-06', 'file-07'].sort(),
+    );
+  });
+
+  it('手输等价查询时点击同名标签会清空筛选', async () => {
+    const demo = createDemo();
+    demo.queryText.value = 'tag:重要';
+    await settle();
+    demo.filterByTag('重要');
+    await settle();
+    assert.equal(demo.queryText.value, '');
+    assert.equal(demo.visibleCount.value, TOTAL_FILE_COUNT);
+  });
+});
+
 describe('工作台：赋标', () => {
-  it('给选中的文件赋已有标签，重复赋标无变化', () => {
+  it('给选中的文件追加预设标签，重复赋标无变化', () => {
     const demo = createDemo();
     assert.equal(assignTag(demo, TAG_IDEA, [FILE_MEETING]), '已给 1 个文件赋上「灵感」');
     assert.equal(demo.feedback.value?.ok, true);
+    assert.deepEqual(tagsOf(demo, FILE_MEETING), ['待整理', '灵感']);
 
     const again = assignTag(demo, TAG_IDEA, [FILE_MEETING]);
     assert.equal(demo.feedback.value?.ok, true);
@@ -496,19 +721,20 @@ describe('工作台：赋标', () => {
     assert.match(message, /另有 2 个已有/);
   });
 
-  it('赋标会更新业务更新时间并把标签并入文件', () => {
+  it('赋标会更新业务更新时间并把标签并入文件，不创建预设', () => {
     const demo = createDemo();
     demo.setActiveFile(FILE_UNTAGGED);
     const before = demo.activeFile.value?.updatedText;
     assignTag(demo, TAG_IMPORTANT, [FILE_UNTAGGED]);
-    assert.deepEqual(
-      demo.activeFileTags.value.map((tag) => tag.id),
-      [TAG_IMPORTANT],
-    );
+    assert.deepEqual(tagsOf(demo, FILE_UNTAGGED), ['重要']);
     assert.notEqual(demo.activeFile.value?.updatedText, before);
+    assert.equal(
+      demo.tagsInUse.value.some((entry) => entry.tag.name === '重要'),
+      true,
+    );
   });
 
-  it('没有目标文件、标签不存在或已停用时拒绝', () => {
+  it('没有目标文件或标签不存在时拒绝', () => {
     const demo = createDemo();
     const noTarget = assignTag(demo, TAG_IMPORTANT, []);
     assert.equal(demo.feedback.value?.ok, false);
@@ -516,71 +742,133 @@ describe('工作台：赋标', () => {
 
     assignTag(demo, 'tag-不存在', [FILE_MEETING]);
     assert.equal(demo.feedback.value?.ok, false);
+    assert.match(demo.feedback.value?.message ?? '', /不存在/);
 
-    assignTag(demo, TAG_RETIRED, [FILE_MEETING]);
+    assignTag(demo, TAG_REMOVED, [FILE_MEETING]);
     assert.equal(demo.feedback.value?.ok, false);
-    assert.match(demo.feedback.value?.message ?? '', /不存在或已停用/);
+    assert.match(demo.feedback.value?.message ?? '', /不存在/);
 
-    demo.setActiveFile(FILE_MEETING);
-    assert.deepEqual(
-      demo.activeFileTags.value.map((tag) => tag.id),
-      [TAG_TODO],
-      '拒绝时不应改文件',
-    );
+    assert.deepEqual(tagsOf(demo, FILE_MEETING), ['待整理'], '拒绝时不应改文件');
   });
 
-  it('手输赋标复用同名在用标签，没有同名才新建', () => {
+  it('手输赋标只改文件标签，不新建或复活预设', () => {
     const demo = createDemo();
-    const tagCount = demo.tagOptions.value.length;
+    const presetCount = demo.tagsInUse.value.length;
 
-    const reused = assignByName(demo, '  待整理 ', [FILE_UNTAGGED]);
-    assert.match(reused, /已给 1 个文件赋上「待整理」/);
-    assert.equal(demo.tagOptions.value.length, tagCount, '同名不新建');
+    const added = assignByName(demo, '  待整理 ', [FILE_UNTAGGED]);
+    assert.match(added, /已给 1 个文件赋上「待整理」/);
+    assert.deepEqual(tagsOf(demo, FILE_UNTAGGED), ['待整理']);
 
     const created = assignByName(demo, '新标签', [FILE_UNTAGGED]);
     assert.match(created, /「新标签」/);
-    assert.equal(demo.tagOptions.value.length, tagCount + 1);
-    assert.equal(demo.tagOptions.value.includes('新标签'), true);
+    assert.deepEqual(tagsOf(demo, FILE_UNTAGGED), ['待整理', '新标签']);
+    assert.equal(demo.tagOptions.value.includes('新标签'), true, '新名称成为筛选候选');
+    assert.equal(
+      demo.tagsInUse.value.some((entry) => entry.tag.name === '新标签'),
+      false,
+      '手输不创建预设',
+    );
+    assert.equal(
+      demo.usedTags.value.some((entry) => entry.name === '新标签' && entry.count === 1),
+      true,
+      '实际使用量派生出新名称',
+    );
     assert.equal(demo.tagDraft.value, '', '提交后清空输入框');
 
     const again = assignByName(demo, '新标签', [FILE_UNTAGGED]);
-    assert.match(again, /重复赋标无变化/, '新建后再次输入同名不再新建');
-    assert.equal(demo.tagOptions.value.length, tagCount + 1);
+    assert.match(again, /重复赋标无变化/, '再次输入同名不会重复写入');
+    assert.equal(demo.tagsInUse.value.length, presetCount, '预设数量始终不变');
   });
 
-  it('手输赋标不恢复已停用的同名标签', () => {
+  it('手输已删除的预设名不会重新创建预设，只把名称写到文件上', () => {
     const demo = createDemo();
-    const tagCount = demo.tagOptions.value.length;
     const message = assignByName(demo, '旧版方案', [FILE_MEETING]);
     assert.match(message, /「旧版方案」/);
-    assert.equal(demo.tagOptions.value.length, tagCount + 1, '生成新标识，不复用停用项');
+    assert.equal(tagsOf(demo, FILE_MEETING).includes('旧版方案'), true);
+    assert.equal(
+      demo.tagsInUse.value.some((entry) => entry.tag.name === '旧版方案'),
+      false,
+      '已删除的预设不会复活',
+    );
   });
 
   it('手输名称为空时拒绝', () => {
     const demo = createDemo();
-    const tagCount = demo.tagOptions.value.length;
     for (const input of ['', '   ']) {
       const message = assignByName(demo, input, [FILE_MEETING]);
       assert.equal(demo.feedback.value?.ok, false);
       assert.match(message, /标签名不能为空/);
     }
-    assert.equal(demo.tagOptions.value.length, tagCount);
+    assert.deepEqual(tagsOf(demo, FILE_MEETING), ['待整理']);
 
     const noTarget = assignByName(demo, '新标签', []);
     assert.equal(demo.feedback.value?.ok, false);
     assert.match(noTarget, /没有选中文件/);
-    assert.equal(demo.tagOptions.value.length, tagCount, '没有目标文件时不新建标签');
+    assert.equal(demo.tagOptions.value.includes('新标签'), false, '没有目标文件时不写入');
   });
 
-  it('快捷组展开成独立标签写入文件', () => {
+  it('applyNames 默认追加到选中项，支持移除与替换', async () => {
+    const demo = createDemo();
+    demo.selectedIds.value = [FILE_UNTAGGED];
+
+    assert.equal(await demo.applyNames(['甲', '乙']), true);
+    assert.deepEqual(tagsOf(demo, FILE_UNTAGGED), ['甲', '乙']);
+    assert.match(demo.feedback.value?.message ?? '', /已给 1 个文件赋上「甲」、「乙」/);
+
+    assert.equal(await demo.applyNames(['乙'], 'remove'), true);
+    assert.deepEqual(tagsOf(demo, FILE_UNTAGGED), ['甲']);
+    assert.match(demo.feedback.value?.message ?? '', /已从 1 个文件移除「乙」/);
+
+    assert.equal(await demo.applyNames(['丙'], 'replace'), true);
+    assert.deepEqual(tagsOf(demo, FILE_UNTAGGED), ['丙']);
+    assert.match(demo.feedback.value?.message ?? '', /已把 1 个文件的标签设为「丙」/);
+
+    assert.equal(await demo.applyNames([], 'replace'), true);
+    assert.deepEqual(tagsOf(demo, FILE_UNTAGGED), []);
+    assert.match(demo.feedback.value?.message ?? '', /设为（空）/);
+
+    assert.equal(
+      demo.tagsInUse.value.some((entry) => ['甲', '乙', '丙'].includes(entry.tag.name)),
+      false,
+      '批量操作不创建预设',
+    );
+    assert.equal(
+      demo.usedTags.value.some((entry) => entry.name === '丙'),
+      false,
+      '清空后实际使用量不再包含旧标签',
+    );
+  });
+
+  it('applyNames 显式指定文件时只操作这些文件，空名称与非法名称拒绝', async () => {
+    const demo = createDemo();
+    demo.selectedIds.value = [FILE_MEETING];
+    assert.equal(await demo.applyNames(['临时'], 'append', [FILE_MOVING]), true);
+    assert.deepEqual(tagsOf(demo, FILE_MOVING), ['待整理', '临时']);
+    assert.deepEqual(tagsOf(demo, FILE_MEETING), ['待整理'], '未指定的选中项不受影响');
+
+    assert.equal(await demo.applyNames([], 'append'), false);
+    assert.match(demo.feedback.value?.message ?? '', /标签名不能为空/);
+    assert.equal(await demo.applyNames([], 'remove'), false);
+    assert.equal(await demo.applyNames(['带\u0000控制符'], 'append'), false);
+    assert.match(demo.feedback.value?.message ?? '', /控制字符/);
+
+    assert.equal(await demo.applyNames(['没有目标'], 'append', []), false);
+    assert.match(demo.feedback.value?.message ?? '', /没有选中文件/);
+  });
+
+  it('移除不存在的标签时提示无需移除且不改文件', async () => {
+    const demo = createDemo();
+    const ok = await demo.applyNames(['不存在'], 'remove', [FILE_UNTAGGED]);
+    assert.equal(ok, true);
+    assert.match(demo.feedback.value?.message ?? '', /没有「不存在」，无需移除/);
+    assert.deepEqual(tagsOf(demo, FILE_UNTAGGED), []);
+  });
+
+  it('快捷组展开成独立标签名写入文件', () => {
     const demo = createDemo();
     const message = assignGroup(demo, GROUP_INBOX, [FILE_UNTAGGED]);
     assert.match(message, /快捷组「待处理」的 2 个标签/);
-    demo.setActiveFile(FILE_UNTAGGED);
-    assert.deepEqual(
-      demo.activeFileTags.value.map((tag) => tag.id).sort(),
-      [TAG_IDEA, TAG_TODO].sort(),
-    );
+    assert.deepEqual(tagsOf(demo, FILE_UNTAGGED), ['待整理', '灵感']);
   });
 
   it('快捷组不存在或没有目标文件时拒绝', () => {
@@ -589,53 +877,96 @@ describe('工作台：赋标', () => {
     assert.equal(demo.feedback.value?.ok, false);
     assignGroup(demo, GROUP_INBOX, []);
     assert.equal(demo.feedback.value?.ok, false);
+    assert.match(demo.feedback.value?.message ?? '', /没有选中文件/);
   });
 
-  it('解除文件上的标签只改该文件', () => {
+  it('常用组可就地创建新标签加入，已有同名标签时直接复用', async () => {
+    const demo = createDemo();
+    assert.equal(await demo.addTagToGroup(GROUP_INBOX, '组内新标签'), true);
+    const inbox = demo.groupsWithTags.value.find((entry) => entry.group.id === GROUP_INBOX);
+    assert.ok(inbox?.tags.some((tag) => tag.name === '组内新标签'));
+    assert.match(demo.feedback.value?.message ?? '', /已把标签「组内新标签」加入快捷组/);
+
+    assert.equal(await demo.addTagToGroup(GROUP_INBOX, '组内新标签'), true);
+    assert.match(demo.feedback.value?.message ?? '', /已在快捷组/);
+    assert.equal(
+      demo.groupsWithTags.value.find((entry) => entry.group.id === GROUP_INBOX)?.tags
+        .filter((tag) => tag.name === '组内新标签').length,
+      1,
+      '同名标签不重复加入',
+    );
+
+    assert.equal(await demo.addTagToGroup('group-不存在', '任意'), false);
+    assert.equal(demo.feedback.value?.ok, false);
+    assert.equal(await demo.addTagToGroup(GROUP_INBOX, '  '), false);
+    assert.match(demo.feedback.value?.message ?? '', /标签名不能为空/);
+  });
+
+  it('解除文件上的标签只改该文件，按名称匹配', () => {
     const demo = createDemo();
     demo.setActiveFile(FILE_MOVING);
-    demo.removeActiveTag(TAG_TODO);
+    demo.removeActiveTag('待整理');
     assert.equal(demo.feedback.value?.ok, true);
     assert.equal(demo.activeFileTags.value.length, 0);
 
-    demo.setActiveFile(FILE_MEETING);
-    assert.deepEqual(
-      demo.activeFileTags.value.map((tag) => tag.id),
-      [TAG_TODO],
-      '其他文件不受影响',
-    );
+    assert.deepEqual(tagsOf(demo, FILE_MEETING), ['待整理'], '其他文件不受影响');
+
+    demo.removeTagFromFile(FILE_MOVING, '不存在的标签');
+    assert.equal(demo.feedback.value?.ok, true);
+    assert.match(demo.feedback.value?.message ?? '', /上没有/);
   });
 
-  it('详情面板可以解除当前文件上的标签', () => {
+  it('replace 可整体改写文件标签；追加保留已有顺序', async () => {
+    const demo = createDemo();
+    demo.setActiveFile(FILE_QUARTER_REPORT);
+    assert.deepEqual(tagsOf(demo, FILE_QUARTER_REPORT), ['报告', '重要']);
+
+    assert.equal(await demo.applyNames(['重要'], 'append', [FILE_QUARTER_REPORT]), true);
+    assert.deepEqual(tagsOf(demo, FILE_QUARTER_REPORT), ['报告', '重要'], '已有同名标签不重复写入');
+
+    assert.equal(
+      await demo.applyNames(['归档', '报告'], 'replace', [FILE_QUARTER_REPORT]),
+      true,
+    );
+    assert.deepEqual(tagsOf(demo, FILE_QUARTER_REPORT), ['归档', '报告']);
+  });
+
+  it('详情面板可以按名称解除当前文件上的标签', () => {
     const demo = createDemo();
     demo.setActiveFile(FILE_QUARTER_REPORT);
     assert.deepEqual(
       demo.activeFileTags.value.map((tag) => tag.name).sort(),
       ['报告', '重要'].sort(),
     );
-    demo.removeActiveTag(TAG_IMPORTANT);
+    demo.removeActiveTag('重要');
     assert.deepEqual(
       demo.activeFileTags.value.map((tag) => tag.name),
       ['报告'],
     );
   });
 
-  it('拖拽赋标只作用在松手的那一行', () => {
+  it('拖拽赋标支持预设标签、手输名称与快捷组，只作用在松手的那一行', () => {
     const demo = createDemo();
     demo.dropOnFile(FILE_UNTAGGED, { kind: 'tag', tagId: TAG_IMPORTANT });
     assert.equal(demo.feedback.value?.ok, true);
     assert.equal(demo.activeFileId.value, FILE_UNTAGGED, '松手后详情切到该文件');
-    assert.deepEqual(
-      demo.activeFileTags.value.map((tag) => tag.id),
-      [TAG_IMPORTANT],
+    assert.deepEqual(tagsOf(demo, FILE_UNTAGGED), ['重要']);
+
+    demo.dropOnFile(FILE_UNTAGGED, { kind: 'name', name: '拖拽名称' });
+    assert.deepEqual(tagsOf(demo, FILE_UNTAGGED), ['重要', '拖拽名称']);
+    assert.equal(
+      demo.tagsInUse.value.some((entry) => entry.tag.name === '拖拽名称'),
+      false,
+      '拖拽名称不创建预设',
     );
 
     demo.dropOnFile(FILE_MEETING, { kind: 'group', groupId: GROUP_INBOX });
     assert.equal(demo.activeFileId.value, FILE_MEETING);
-    assert.deepEqual(
-      demo.activeFileTags.value.map((tag) => tag.id).sort(),
-      [TAG_IDEA, TAG_TODO].sort(),
-    );
+    assert.deepEqual(tagsOf(demo, FILE_MEETING), ['待整理', '灵感']);
+
+    demo.dropOnFile(FILE_UNTAGGED, { kind: 'tag', tagId: TAG_REMOVED });
+    assert.equal(demo.feedback.value?.ok, false);
+    assert.deepEqual(tagsOf(demo, FILE_UNTAGGED), ['重要', '拖拽名称'], '已删除预设的拖拽被拒绝');
   });
 
   it('预览按文件给出文本，不支持的格式给出原因', () => {
@@ -655,11 +986,14 @@ describe('工作台：赋标', () => {
 });
 
 describe('工作台：拖拽载荷', () => {
-  it('标签与快捷组载荷可读取、松手时取出并清除', () => {
+  it('预设标签、手输名称与快捷组载荷可读取、松手时取出并清除', () => {
     setDragPayload({ kind: 'tag', tagId: TAG_IMPORTANT });
     assert.deepEqual(getDragPayload(), { kind: 'tag', tagId: TAG_IMPORTANT });
     assert.deepEqual(takeDragPayload(), { kind: 'tag', tagId: TAG_IMPORTANT });
     assert.equal(getDragPayload(), null, '松手后载荷清空');
+
+    setDragPayload({ kind: 'name', name: '手输名称' });
+    assert.deepEqual(takeDragPayload(), { kind: 'name', name: '手输名称' });
 
     setDragPayload({ kind: 'group', groupId: GROUP_INBOX });
     assert.deepEqual(takeDragPayload(), { kind: 'group', groupId: GROUP_INBOX });

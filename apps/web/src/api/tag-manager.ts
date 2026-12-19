@@ -1,14 +1,14 @@
 /**
  * 标签与快捷组管理接口的请求函数。
  *
- * 只覆盖项目清单里词典项的增删改与排序：新建、改名、停用标签，新建、改名、删除快捷组，
+ * 只覆盖项目清单里词典项的增删改与排序：新建、改名、删除标签，新建、改名、删除快捷组，
  * 替换组成员与重排全部快捷组。每次写入都带调用者所见的清单修订号，版本不一致时服务端返回 409，
  * 由状态层重新载入。类型与 `apps/server/src/services/project.ts` 的响应保持一致；
- * 密钥只通过 `withProjectToken` 附加在这一次请求上，不设置任何全局凭据。
+ * 客户端标识与可选项目根只通过 `withProjectClient` 附加在这一次请求上，不设置任何全局凭据。
  */
 import axios, { type AxiosRequestConfig } from 'axios';
-import { ApiNotReadyError, requestApi, withProjectToken } from './client';
-import { ProjectRequestError, type LexiconMutationResponse } from './project';
+import { ApiNotReadyError, requestApi, withProjectClient } from './client';
+import { ProjectRequestError, type LexiconMutationResponse, type TagColor } from './project';
 
 /** 项目接口在 API 基址下的路径前缀。 */
 const PROJECT_PREFIX = '/project';
@@ -24,6 +24,8 @@ interface RevisionBody {
 
 /** 新建或改名时的请求体。 */
 interface NameBody extends RevisionBody {
+  /** 仅编辑标签时使用。 */
+  color?: TagColor;
   /** 显示名；服务端按名称规则裁剪并校验。 */
   name: string;
 }
@@ -77,10 +79,13 @@ function toLexiconError(error: unknown): unknown {
   return new ProjectRequestError(0, error instanceof Error ? error.message : String(error));
 }
 
-/** 发一次带密钥的词典写入请求；失败时抛出 `ProjectRequestError` 或 `ApiNotReadyError`。 */
-async function send<T>(config: AxiosRequestConfig, token: string): Promise<T> {
+/**
+ * 发一次词典写入请求；`projectRoot` 为 null 时使用后端配置的默认项目根。
+ * 失败时抛出 `ProjectRequestError` 或 `ApiNotReadyError`。
+ */
+async function send<T>(config: AxiosRequestConfig, projectRoot: string | null): Promise<T> {
   try {
-    const { data } = await requestApi<T>(withProjectToken(config, token));
+    const { data } = await requestApi<T>(withProjectClient(config, projectRoot));
     return data;
   } catch (error) {
     throw toLexiconError(error);
@@ -93,86 +98,94 @@ function pathOf(identifier: string): string {
 }
 
 /** 新建标签。 */
-export function createTag(token: string, body: NameBody): Promise<LexiconMutationResponse> {
+export function createTag(
+  projectRoot: string | null,
+  body: NameBody,
+): Promise<LexiconMutationResponse> {
   return send<LexiconMutationResponse>(
     { method: 'POST', url: `${PROJECT_PREFIX}/tags`, data: body },
-    token,
+    projectRoot,
   );
 }
 
 /** 标签改名。 */
 export function renameTag(
-  token: string,
+  projectRoot: string | null,
   tagId: string,
   body: NameBody,
 ): Promise<LexiconMutationResponse> {
   return send<LexiconMutationResponse>(
     { method: 'PATCH', url: `${PROJECT_PREFIX}/tags/${pathOf(tagId)}`, data: body },
-    token,
+    projectRoot,
   );
 }
 
-/** 停用标签：保留词典项，并把它移出所有快捷组。 */
-export function retireTag(
-  token: string,
+/** 删除标签：从清单物理移除预设，并把它移出所有快捷组。 */
+export function deleteTag(
+  projectRoot: string | null,
   tagId: string,
   body: RevisionBody,
 ): Promise<LexiconMutationResponse> {
   return send<LexiconMutationResponse>(
-    { method: 'POST', url: `${PROJECT_PREFIX}/tags/${pathOf(tagId)}/retire`, data: body },
-    token,
+    {
+      method: 'DELETE',
+      url: `${PROJECT_PREFIX}/tags/${pathOf(tagId)}`,
+      data: body,
+      headers: { 'Content-Type': 'application/json' },
+    },
+    projectRoot,
   );
 }
 
 /** 新建快捷组。 */
 export function createGroup(
-  token: string,
+  projectRoot: string | null,
   body: CreateGroupBody,
 ): Promise<LexiconMutationResponse> {
   return send<LexiconMutationResponse>(
     { method: 'POST', url: `${PROJECT_PREFIX}/groups`, data: body },
-    token,
+    projectRoot,
   );
 }
 
 /** 快捷组改名。 */
 export function renameGroup(
-  token: string,
+  projectRoot: string | null,
   groupId: string,
   body: NameBody,
 ): Promise<LexiconMutationResponse> {
   return send<LexiconMutationResponse>(
     { method: 'PATCH', url: `${PROJECT_PREFIX}/groups/${pathOf(groupId)}`, data: body },
-    token,
+    projectRoot,
   );
 }
 
 /** 整体替换快捷组成员并保持给定顺序。 */
 export function setGroupTags(
-  token: string,
+  projectRoot: string | null,
   groupId: string,
   body: GroupTagsBody,
 ): Promise<LexiconMutationResponse> {
   return send<LexiconMutationResponse>(
     { method: 'PUT', url: `${PROJECT_PREFIX}/groups/${pathOf(groupId)}/tags`, data: body },
-    token,
+    projectRoot,
   );
 }
 
 /** 按给定顺序重排全部快捷组。 */
 export function reorderGroups(
-  token: string,
+  projectRoot: string | null,
   body: GroupOrderBody,
 ): Promise<LexiconMutationResponse> {
   return send<LexiconMutationResponse>(
     { method: 'PUT', url: `${PROJECT_PREFIX}/groups/order`, data: body },
-    token,
+    projectRoot,
   );
 }
 
 /** 删除快捷组；组内标签与文件上已有的赋标不受影响。 */
 export function deleteGroup(
-  token: string,
+  projectRoot: string | null,
   groupId: string,
   body: RevisionBody,
 ): Promise<LexiconMutationResponse> {
@@ -183,6 +196,6 @@ export function deleteGroup(
       data: body,
       headers: { 'Content-Type': 'application/json' },
     },
-    token,
+    projectRoot,
   );
 }

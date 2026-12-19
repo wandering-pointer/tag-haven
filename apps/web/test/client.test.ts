@@ -1,8 +1,9 @@
 /**
- * 前端请求客户端的桌面连接契约测试。
+ * 前端请求客户端的桌面连接与免密项目请求契约测试。
  *
  * 覆盖范围：桥接探测、端口校验、基址解析、基址未就绪时不回退、请求按次换基址、
- * 项目访问密钥只随指定请求发送且不进入客户端默认配置。
+ * 项目请求固定客户端标识头、可选根目录头的编码与省略规则、目录选择桥接的返回值校验，
+ * 以及项目请求头只随指定请求发送且不进入客户端默认配置。
  *
  * 边界：这里不启动真实后端，也不验证桌面壳的 IPC 实现；后端契约本身由服务端测试覆盖。
  * 真实窗口里的连通性与界面提示仍需手工或端到端测试，本文件不替代它们。
@@ -15,16 +16,22 @@ import { afterEach, describe, it } from 'node:test';
 import type { AxiosAdapter, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
 import {
   ApiNotReadyError,
+  PROJECT_CLIENT_HEADER,
+  PROJECT_CLIENT_HEADER_VALUE,
+  PROJECT_ROOT_HEADER,
   apiClient,
-  getDefaultAdapter,
   parseServerPort,
   probeDesktopBridge,
   requestApi,
   resolveApiBaseUrl,
-  withProjectToken,
+  selectProjectDirectory,
+  withProjectClient,
   type ApiBaseUrl,
   type BridgeProbe,
 } from '../src/api/client';
+
+/** 测试开始前的默认适配器，测试结束后还原。 */
+const DEFAULT_ADAPTER = apiClient.defaults.adapter;
 
 /** 一个记录下来的请求。 */
 interface RecordedRequest {
@@ -32,8 +39,18 @@ interface RecordedRequest {
   baseURL: string | undefined;
   /** 请求路径。 */
   url: string | undefined;
-  /** 实际发出的请求头。 */
+  /** 实际发出的请求头，键统一小写。 */
   headers: Record<string, unknown>;
+}
+
+/** 把请求头对象归一为小写键，避免 axios 内部大小写差异影响断言。 */
+function lowerCaseHeaders(headers: unknown): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  if (typeof headers !== 'object' || headers === null) return result;
+  for (const [key, value] of Object.entries(headers as Record<string, unknown>)) {
+    result[key.toLowerCase()] = value;
+  }
+  return result;
 }
 
 /** 替换默认适配器，记录请求并返回固定响应；测试结束后还原。 */
@@ -43,7 +60,7 @@ function installRecordingAdapter(response: AxiosResponse = buildResponse()): Rec
     recorded.push({
       baseURL: config.baseURL,
       url: config.url,
-      headers: { ...(config.headers as unknown as Record<string, unknown>) },
+      headers: lowerCaseHeaders(config.headers),
     });
     return Promise.resolve(response);
   };
@@ -62,18 +79,28 @@ function buildResponse(data: unknown = { status: 'ok' }): AxiosResponse {
   };
 }
 
-/** 构造一个有桥接的窗口；`port` 是桥接返回值，抛错时模拟调用失败。 */
-function windowWithBridge(port: unknown | (() => never)): unknown {
-  return {
-    tagHaven: {
-      getServerPort: (): Promise<unknown> => {
-        if (typeof port === 'function') {
-          port();
-        }
-        return Promise.resolve(port);
-      },
+/** 构造一个有端口桥接的窗口；`port` 是桥接返回值，抛错时模拟调用失败。 */
+function windowWithBridge(
+  port: unknown | (() => never),
+  picker?: unknown | (() => Promise<unknown> | never),
+): unknown {
+  const tagHaven: Record<string, unknown> = {
+    getServerPort: (): Promise<unknown> => {
+      if (typeof port === 'function') {
+        port();
+      }
+      return Promise.resolve(port);
     },
   };
+  if (picker !== undefined) {
+    tagHaven.selectProjectDirectory = (): Promise<unknown> => {
+      if (typeof picker === 'function') {
+        return (picker as () => Promise<unknown>)();
+      }
+      return Promise.resolve(picker);
+    };
+  }
+  return { tagHaven };
 }
 
 /** 现成的基址，避免与桥接探测耦合。 */
@@ -82,8 +109,7 @@ const ABSOLUTE_BASE: ApiBaseUrl = { kind: 'absolute', baseURL: 'http://127.0.0.1
 const NOT_READY_BASE: ApiBaseUrl = { kind: 'not-ready', reason: '本机后端未就绪或已退出' };
 
 afterEach(() => {
-  apiClient.defaults.adapter = getDefaultAdapter();
-  delete apiClient.defaults.headers.common.Authorization;
+  apiClient.defaults.adapter = DEFAULT_ADAPTER;
 });
 
 describe('请求客户端：端口校验', () => {
@@ -129,6 +155,20 @@ describe('请求客户端：桥接探测', () => {
     assert.equal(probe.kind, 'ready');
     if (probe.kind === 'ready') {
       assert.equal(await probe.bridge.getServerPort(), '51234');
+    }
+  });
+
+  it('桥接同时提供目录选择方法时一并保留，缺失时不影响端口查询', async () => {
+    const withoutPicker = probeDesktopBridge(windowWithBridge('51234'));
+    assert.equal(withoutPicker.kind, 'ready');
+    if (withoutPicker.kind === 'ready') {
+      assert.equal(withoutPicker.bridge.selectProjectDirectory, undefined);
+    }
+
+    const withPicker = probeDesktopBridge(windowWithBridge('51234', 'C:\\Projects\\tag-haven'));
+    assert.equal(withPicker.kind, 'ready');
+    if (withPicker.kind === 'ready') {
+      assert.equal(await withPicker.bridge.selectProjectDirectory?.(), 'C:\\Projects\\tag-haven');
     }
   });
 });
@@ -207,9 +247,9 @@ describe('请求客户端：按次请求', () => {
 
   it('桌面端按绝对基址发出，并保留 API 路径', async () => {
     const recorded = installRecordingAdapter();
-    await requestApi({ method: 'GET', url: '/project/snapshot' }, ABSOLUTE_BASE);
+    await requestApi({ method: 'GET', url: '/project/state' }, ABSOLUTE_BASE);
     assert.equal(recorded[0]?.baseURL, 'http://127.0.0.1:51234/api');
-    assert.equal(recorded[0]?.url, '/project/snapshot');
+    assert.equal(recorded[0]?.url, '/project/state');
   });
 
   it('基址未就绪时抛 ApiNotReadyError 且不发请求', async () => {
@@ -231,27 +271,121 @@ describe('请求客户端：按次请求', () => {
   });
 });
 
-describe('请求客户端：项目访问密钥', () => {
-  it('只随指定请求发送，不改传入配置，也不进默认头', async () => {
+describe('请求客户端：免密项目请求头', () => {
+  it('始终带固定客户端标识，未指定根目录时不带根目录头', async () => {
     const recorded = installRecordingAdapter();
-    const original = { method: 'GET', url: '/project/snapshot' } as const;
+    const original = { method: 'GET', url: '/project/state' } as const;
 
-    await requestApi(withProjectToken(original, 'a-very-long-project-token'), ABSOLUTE_BASE);
-    assert.equal(recorded[0]?.headers.Authorization, 'Bearer a-very-long-project-token');
-    assert.deepEqual(original, { method: 'GET', url: '/project/snapshot' }, '传入配置不变');
-    assert.equal(apiClient.defaults.headers.common.Authorization, undefined, '默认头不带凭据');
+    const withDefault = withProjectClient(original);
+    await requestApi(withDefault, ABSOLUTE_BASE);
+    assert.equal(recorded[0]?.headers[PROJECT_CLIENT_HEADER], PROJECT_CLIENT_HEADER_VALUE);
+    assert.equal(Object.hasOwn(recorded[0]?.headers ?? {}, PROJECT_ROOT_HEADER), false);
+    assert.deepEqual(original, { method: 'GET', url: '/project/state' }, '传入配置不变');
+    assert.equal(
+      apiClient.defaults.headers.common[PROJECT_CLIENT_HEADER],
+      undefined,
+      '默认头不带客户端标识',
+    );
 
-    await requestApi(original, ABSOLUTE_BASE);
-    assert.equal(recorded[1]?.headers.Authorization, undefined, '不带密钥的请求没有 Authorization');
+    for (const root of [undefined, null, '', '   ']) {
+      await requestApi(withProjectClient(original, root), ABSOLUTE_BASE);
+    }
+    for (const request of recorded.slice(1)) {
+      assert.equal(Object.hasOwn(request.headers, PROJECT_ROOT_HEADER), false);
+    }
   });
 
-  it('客户端不设置任何全局凭据', () => {
+  it('指定根目录时只对本次请求附加编码后的绝对路径', async () => {
+    const recorded = installRecordingAdapter();
+    const root = 'C:\\Projects\\标签 项目\\tag-haven';
+    await requestApi(
+      withProjectClient({ method: 'GET', url: '/project/state' }, root),
+      ABSOLUTE_BASE,
+    );
+    const header = recorded[0]?.headers[PROJECT_ROOT_HEADER];
+    assert.equal(typeof header, 'string');
+    assert.notEqual(header, root, '根目录头必须经过编码');
+    assert.equal(decodeURIComponent(String(header)), root);
+    assert.equal(recorded[0]?.headers[PROJECT_CLIENT_HEADER], PROJECT_CLIENT_HEADER_VALUE);
+    assert.equal(
+      apiClient.defaults.headers.common[PROJECT_ROOT_HEADER],
+      undefined,
+      '默认头不带根目录',
+    );
+  });
+
+  it('保留已有请求头，返回新配置且不修改传入对象', async () => {
+    const recorded = installRecordingAdapter();
+    const original = {
+      method: 'POST',
+      url: '/project/initialize',
+      headers: { 'Content-Type': 'application/json' },
+      data: { name: '示例' },
+    } as const;
+    await requestApi(withProjectClient(original, ' /home/me/project '), ABSOLUTE_BASE);
+
+    assert.equal(recorded[0]?.headers['content-type'], 'application/json');
+    assert.equal(recorded[0]?.headers[PROJECT_CLIENT_HEADER], PROJECT_CLIENT_HEADER_VALUE);
+    assert.equal(
+      decodeURIComponent(String(recorded[0]?.headers[PROJECT_ROOT_HEADER])),
+      '/home/me/project',
+    );
+    assert.deepEqual(original.headers, { 'Content-Type': 'application/json' });
+    assert.equal(Object.hasOwn(original, 'headers') && Object.keys(original.headers).length, 1);
+  });
+
+  it('客户端不设置任何全局凭据或默认项目请求头', () => {
     assert.equal(apiClient.defaults.withCredentials, false);
     assert.equal(apiClient.defaults.headers.common.Authorization, undefined);
+    assert.equal(apiClient.defaults.headers.common[PROJECT_CLIENT_HEADER], undefined);
+    assert.equal(apiClient.defaults.headers.common[PROJECT_ROOT_HEADER], undefined);
+  });
+});
+
+describe('请求客户端：桌面目录选择', () => {
+  it('没有桥接、桥接无效或缺少选择方法时返回 null', async () => {
+    assert.equal(await selectProjectDirectory(undefined), null);
+    assert.equal(await selectProjectDirectory(null), null);
+    assert.equal(await selectProjectDirectory({}), null);
+    assert.equal(await selectProjectDirectory({ tagHaven: {} }), null);
+    assert.equal(await selectProjectDirectory(windowWithBridge('51234')), null);
   });
 
-  it('空密钥直接拒绝，不发送', () => {
-    assert.throws(() => withProjectToken({ url: '/project/snapshot' }, ''), /密钥为空/);
-    assert.throws(() => withProjectToken({ url: '/project/snapshot' }, '   '), /密钥为空/);
+  it('返回绝对路径，保留原样；相对路径、空值与取消返回 null', async () => {
+    assert.equal(
+      await selectProjectDirectory(windowWithBridge('51234', 'C:\\Projects\\tag-haven')),
+      'C:\\Projects\\tag-haven',
+    );
+    assert.equal(
+      await selectProjectDirectory(windowWithBridge('51234', '/home/me/project')),
+      '/home/me/project',
+    );
+    for (const value of [null, '', '   ', 'relative/path', 'C:relative', 42]) {
+      assert.equal(
+        await selectProjectDirectory(windowWithBridge('51234', value)),
+        null,
+        `应返回 null：${JSON.stringify(value)}`,
+      );
+    }
+  });
+
+  it('桥接抛出错误时返回 null', async () => {
+    const rejecting = {
+      tagHaven: {
+        getServerPort: (): Promise<string> => Promise.resolve('51234'),
+        selectProjectDirectory: (): Promise<string | null> =>
+          Promise.reject(new Error('IPC 已关闭')) as Promise<string | null>,
+      },
+    };
+    assert.equal(await selectProjectDirectory(rejecting), null);
+    const throwing = {
+      tagHaven: {
+        getServerPort: (): Promise<string> => Promise.resolve('51234'),
+        selectProjectDirectory: (): Promise<string | null> => {
+          throw new Error('IPC 已关闭');
+        },
+      },
+    };
+    assert.equal(await selectProjectDirectory(throwing), null);
   });
 });

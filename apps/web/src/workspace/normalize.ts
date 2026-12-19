@@ -29,13 +29,13 @@ export function sanitizeTagName(input: string): string | null {
   return name;
 }
 
-/** 把空间路径拆成比较键分段，忽略空段。 */
+/** 把目录路径拆成比较键分段，忽略空段。 */
 export function toSpaceSegments(path: string): string[] {
   return path.split(PATH_SEPARATOR).filter((segment) => segment !== '').map(normalizeText);
 }
 
 /**
- * 判断文件所在空间是否落在目标空间内，按完整路径段比较。
+ * 判断文件所在目录是否落在目标目录内，按完整路径段比较。
  * `inclusive` 为真时含后代目录（`space:`），否则只含本目录（`dir:`）。
  */
 export function isInSpace(fileSpace: string, target: string, inclusive: boolean): boolean {

@@ -2,14 +2,28 @@
  * TagHaven 后端启动入口：读取环境变量、创建 Prisma Client 与应用、监听端口并优雅退出。
  * 环境变量只在入口读取；应用组装与边界规则位于 app.ts 与 middleware/。
  */
-import { PrismaClient } from '@prisma/client';
+import os from 'node:os';
+import path from 'node:path';
 import { createApp } from './app.js';
-import { registerProjectRoutes } from './routes/project.js';
+import { registerProjectRoutes, type DesktopFileResolver } from './routes/project.js';
+import { DEFAULT_TRUSTED_ORIGINS } from './middleware/local-boundary.js';
 
 /** 环境变量文本：缺省为空字符串，由创建应用时判定是否有效 */
 function readEnv(name: string): string | null {
   const value = process.env[name];
   return typeof value === 'string' && value.trim() !== '' ? value : null;
+}
+
+/**
+ * 读取可信页面来源列表：逗号分隔的完整 origin。
+ * 显式配置时只信任列出的回环来源；Electron 模式未配置时不信任任何跨域来源，
+ * 由启动器把实际页面来源传入；普通服务模式未配置时默认信任 Vite 开发页面来源。
+ */
+function readTrustedOrigins(): readonly string[] {
+  const raw = readEnv('TAGHAVEN_TRUSTED_ORIGINS');
+  if (raw !== null) return raw.split(',');
+  if (process.env.APP_MODE === 'electron') return [];
+  return DEFAULT_TRUSTED_ORIGINS;
 }
 
 /** 监听端口：未指定时按运行形态决定，桌面模式使用随机端口 */
@@ -31,19 +45,22 @@ const READY_MESSAGE_TYPE = 'server-ready';
 /** 进程间消息：父进程请求后端优雅退出 */
 const SHUTDOWN_MESSAGE_TYPE = 'shutdown';
 
-/** 启动失败或退出时的清理：关闭应用并断开 Prisma */
-async function shutdown(app: Awaited<ReturnType<typeof createApp>>['app'], prisma: PrismaClient): Promise<void> {
-  await app.close();
-  await prisma.$disconnect();
-}
+/** 全局只保存历史入口；独立版显式指定用户配置位置。 */
+const globalDirectory = readEnv('TAGHAVEN_CONFIG_DIR') ?? path.join(
+  readEnv('APPDATA') ?? readEnv('XDG_CONFIG_HOME') ?? path.join(os.homedir(), '.config'),
+  'TagHaven', 'config',
+);
 
-const prisma = new PrismaClient();
-
+/** 只绑定托管子进程与主进程之间的私有消息，不接受页面路径。 */
+let resolveDesktopFile: DesktopFileResolver | undefined;
 const { app, projectReady } = await createApp({
-  prisma,
+  globalDirectory,
   projectRoot: readEnv('TAGHAVEN_PROJECT_ROOT'),
-  projectToken: readEnv('TAGHAVEN_PROJECT_TOKEN'),
-  registerProjectRoutes,
+  trustedOrigins: readTrustedOrigins(),
+  registerProjectRoutes: (instance, deps) => registerProjectRoutes(instance, {
+    ...deps,
+    bindDesktopResolver(resolve) { resolveDesktopFile = resolve; },
+  }),
 });
 
 const port = readPort();
@@ -57,7 +74,7 @@ const shutdownOnce = async (reason: string): Promise<void> => {
   shutdownStarted = true;
   app.log.info({ reason }, '收到退出信号，开始关闭服务');
   try {
-    await shutdown(app, prisma);
+    await app.close();
   } finally {
     process.exit(0);
   }
@@ -67,6 +84,20 @@ const shutdownOnce = async (reason: string): Promise<void> => {
 const ipcChannelAvailable = typeof process.send === 'function';
 if (ipcChannelAvailable) {
   process.on('message', (message: unknown) => {
+    if (process.env.APP_MODE === 'electron' && !shutdownStarted && resolveDesktopFile &&
+        message && typeof message === 'object' && 'type' in message && message.type === 'desktop-file') {
+      const { requestId, fileId } = message as Record<string, unknown>;
+      if (typeof requestId !== 'string' || typeof fileId !== 'string') return;
+      const reply = { type: 'desktop-file-result', requestId, fileId };
+      void resolveDesktopFile(fileId).catch(() => null).then((resolved) => {
+        if (!shutdownStarted && process.connected) {
+          process.send?.({ ...reply, ...resolved }, (error: Error | null) => {
+            if (error && !shutdownStarted) app.log.warn('桌面原件请求的接收端已断开');
+          });
+        }
+      });
+      return;
+    }
     if (
       message !== null &&
       typeof message === 'object' &&
@@ -91,7 +122,7 @@ try {
   }
 } catch (error) {
   app.log.error({ err: error }, 'TagHaven 后端启动失败');
-  await prisma.$disconnect();
+  await app.close();
   process.exit(1);
 }
 

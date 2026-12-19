@@ -1,0 +1,640 @@
+/**
+ * TagHaven 工作台主题变量与全局基础样式。
+ *
+ * 默认亮色：蓝绿点缀（青蓝渐变强调）、浅灰导航、白色文件区；紧凑的桌面文件管理器密度。
+ * 暗色模式由根元素 `html.dark` 驱动，只替换同一组 --th-* 变量与少量组件细节。
+ * 组件通过 --th-* 变量取色；旧的 --ws-* 变量在这里保留同名映射，兼容仍在使用的子组件。
+ */
+:root {
+  color-scheme: light;
+
+  /* 品牌强调色：青绿到青蓝 */
+  --th-accent: #0d8a8a;
+  --th-accent-strong: #0a6f6f;
+  --th-accent-hover: #0b7f7f;
+  --th-accent-blue: #0b7fb0;
+  --th-accent-soft: #e6f5f4;
+  --th-accent-soft-hover: #d8eeed;
+  --th-accent-softer: #f2fbfa;
+  --th-accent-ring: rgba(13, 138, 138, 0.24);
+  --th-accent-gradient: linear-gradient(135deg, #0e9a92 0%, #0b7fb0 100%);
+  --th-accent-gradient-hover: linear-gradient(135deg, #0c8b84 0%, #0a71a0 100%);
+  --th-accent-gradient-active: linear-gradient(135deg, #0a7e78 0%, #096690 100%);
+  --th-on-accent: #ffffff;
+
+  /* 表面与底色 */
+  --th-bg: #eef1f4;
+  --th-nav: #f1f4f6;
+  --th-nav-hover: #e7ecef;
+  --th-surface: #ffffff;
+  --th-surface-muted: #f6f8fa;
+  --th-surface-hover: #f3f7f8;
+
+  /* 文字与边框 */
+  --th-border: #e1e7ec;
+  --th-border-strong: #cbd4dc;
+  --th-border-hover: #b7c3cd;
+  --th-text: #1f2a33;
+  --th-text-muted: #5f6c78;
+  --th-text-faint: #8b97a2;
+
+  /* 语义色 */
+  --th-danger: #c44545;
+  --th-danger-soft: #fdeeee;
+  --th-danger-soft-hover: #fbe3e3;
+  --th-danger-border: #efc5c5;
+  --th-danger-border-hover: #e3aaaa;
+  --th-warning: #a66a16;
+  --th-warning-soft: #fdf4e2;
+  --th-success: #0f8a5f;
+  --th-success-soft: #e7f6ef;
+
+  /* 圆角、阴影与尺寸 */
+  --th-radius-sm: 6px;
+  --th-radius-md: 10px;
+  --th-radius-lg: 14px;
+  --th-shadow-sm: 0 1px 2px rgba(18, 38, 50, 0.06);
+  --th-shadow-md: 0 8px 28px rgba(18, 38, 50, 0.14);
+  --th-shadow-pop: 0 16px 48px rgba(18, 38, 50, 0.22);
+  --th-mark-shadow: 0 2px 6px rgba(11, 127, 176, 0.28);
+  --th-mark-shadow-lg: 0 6px 16px rgba(11, 127, 176, 0.28);
+  --th-primary-shadow: 0 1px 2px rgba(11, 127, 176, 0.28);
+  --th-card-shadow: 0 22px 60px rgba(18, 38, 50, 0.13);
+  --th-backdrop: rgba(20, 32, 42, 0.36);
+  --th-scrollbar-thumb: #c6d0d8;
+  --th-scrollbar-thumb-hover: #a9b6c0;
+  --th-picker-glow-a: rgba(13, 138, 138, 0.1);
+  --th-picker-glow-b: rgba(11, 127, 176, 0.1);
+  --th-picker-dots: rgba(31, 42, 51, 0.05);
+  --th-brand-panel-bg: linear-gradient(180deg, #f7fcfc 0%, #ffffff 100%);
+  --th-topbar-height: 48px;
+  --th-toolbar-height: 46px;
+  --th-statusbar-height: 28px;
+  --th-sidebar-width: 236px;
+  --th-preview-width: 336px;
+
+  /* 字体 */
+  --th-font-mono: 'Cascadia Mono', 'Consolas', 'Courier New', monospace;
+
+  /* 兼容旧组件仍在引用的 --ws-* 变量 */
+  --ws-color-bg: var(--th-bg);
+  --ws-color-surface: var(--th-surface);
+  --ws-color-surface-muted: var(--th-surface-muted);
+  --ws-color-border: var(--th-border);
+  --ws-color-text: var(--th-text);
+  --ws-color-muted: var(--th-text-muted);
+  --ws-color-accent: var(--th-accent);
+  --ws-color-accent-soft: var(--th-accent-soft);
+  --ws-color-on-accent: var(--th-on-accent);
+  --ws-color-danger: var(--th-danger);
+  --ws-color-danger-soft: var(--th-danger-soft);
+  --ws-radius-sm: var(--th-radius-sm);
+  --ws-radius-md: var(--th-radius-md);
+  --ws-gap: 12px;
+  --ws-font-mono: var(--th-font-mono);
+}
+
+/* 暗色模式：同一组变量换成深色表面与提亮后的语义色，表单控件跟随 color-scheme。 */
+html.dark {
+  color-scheme: dark;
+
+  --th-accent: #33b5ad;
+  --th-accent-strong: #7adbd4;
+  --th-accent-hover: #46c3bb;
+  --th-accent-blue: #55acd9;
+  --th-accent-soft: #173c3b;
+  --th-accent-soft-hover: #1d4a49;
+  --th-accent-softer: #13292a;
+  --th-accent-ring: rgba(51, 181, 173, 0.32);
+  --th-accent-gradient: linear-gradient(135deg, #18a096 0%, #1482b3 100%);
+  --th-accent-gradient-hover: linear-gradient(135deg, #1dad9f 0%, #178bbe 100%);
+  --th-accent-gradient-active: linear-gradient(135deg, #139188 0%, #1174a1 100%);
+  --th-on-accent: #ffffff;
+
+  --th-bg: #14181c;
+  --th-nav: #181e23;
+  --th-nav-hover: #222b32;
+  --th-surface: #1c2329;
+  --th-surface-muted: #222a31;
+  --th-surface-hover: #28333a;
+
+  --th-border: #2d373f;
+  --th-border-strong: #3d4a55;
+  --th-border-hover: #4c5a66;
+  --th-text: #e6ecf1;
+  --th-text-muted: #a6b3be;
+  --th-text-faint: #8796a2;
+
+  --th-danger: #f07c7c;
+  --th-danger-soft: #3a2325;
+  --th-danger-soft-hover: #47292c;
+  --th-danger-border: #5a3437;
+  --th-danger-border-hover: #704246;
+  --th-warning: #e3b15f;
+  --th-warning-soft: #3a2f1c;
+  --th-success: #55c792;
+  --th-success-soft: #1d3329;
+
+  --th-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
+  --th-shadow-md: 0 8px 28px rgba(0, 0, 0, 0.42);
+  --th-shadow-pop: 0 16px 48px rgba(0, 0, 0, 0.55);
+  --th-mark-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+  --th-mark-shadow-lg: 0 6px 16px rgba(0, 0, 0, 0.4);
+  --th-primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --th-card-shadow: 0 22px 60px rgba(0, 0, 0, 0.5);
+  --th-backdrop: rgba(0, 0, 0, 0.58);
+  --th-scrollbar-thumb: #3c4751;
+  --th-scrollbar-thumb-hover: #52606c;
+  --th-picker-glow-a: rgba(51, 181, 173, 0.12);
+  --th-picker-glow-b: rgba(57, 146, 201, 0.12);
+  --th-picker-dots: rgba(230, 236, 241, 0.05);
+  --th-brand-panel-bg: linear-gradient(180deg, #222c32 0%, #1c2329 100%);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+button {
+  font-family: inherit;
+}
+
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+/* 细滚动条，贴近桌面应用观感。 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--th-scrollbar-thumb) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+*::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+  background-color: var(--th-scrollbar-thumb);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--th-scrollbar-thumb-hover);
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--th-accent);
+  outline-offset: 1px;
+}
+
+/* ---------- 通用按钮 ---------- */
+
+.th-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--th-border-strong);
+  border-radius: var(--th-radius-sm);
+  background: var(--th-surface);
+  color: var(--th-text);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.th-btn:hover:not(:disabled) {
+  border-color: var(--th-border-hover);
+  background: var(--th-surface-muted);
+}
+
+.th-btn:active:not(:disabled) {
+  background: var(--th-nav-hover);
+}
+
+.th-btn:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.th-btn--primary {
+  border-color: transparent;
+  background: var(--th-accent-gradient);
+  color: var(--th-on-accent);
+  box-shadow: var(--th-primary-shadow);
+}
+
+.th-btn--primary:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--th-accent-gradient-hover);
+}
+
+.th-btn--primary:active:not(:disabled) {
+  background: var(--th-accent-gradient-active);
+}
+
+.th-btn--ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--th-text-muted);
+}
+
+.th-btn--ghost:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--th-nav-hover);
+  color: var(--th-text);
+}
+
+.th-btn--soft {
+  border-color: transparent;
+  background: var(--th-accent-soft);
+  color: var(--th-accent-strong);
+}
+
+.th-btn--soft:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--th-accent-soft-hover);
+}
+
+.th-btn--danger {
+  border-color: var(--th-danger-border);
+  background: var(--th-danger-soft);
+  color: var(--th-danger);
+}
+
+.th-btn--danger:hover:not(:disabled) {
+  border-color: var(--th-danger-border-hover);
+  background: var(--th-danger-soft-hover);
+}
+
+.th-btn--sm {
+  height: 25px;
+  padding: 0 8px;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.th-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--th-radius-sm);
+  background: transparent;
+  color: var(--th-text-muted);
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.th-icon-btn:hover:not(:disabled) {
+  background: var(--th-nav-hover);
+  color: var(--th-text);
+}
+
+.th-icon-btn:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.th-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--th-border-strong);
+  border-radius: var(--th-radius-sm);
+  background: var(--th-surface);
+  color: var(--th-text);
+  font-size: 12.5px;
+  outline: none;
+  transition:
+    border-color 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.th-input::placeholder {
+  color: var(--th-text-faint);
+}
+
+.th-input:focus {
+  border-color: var(--th-accent);
+  box-shadow: 0 0 0 3px var(--th-accent-ring);
+}
+
+.th-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--th-accent-soft);
+  color: var(--th-accent-strong);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.th-badge--warn {
+  background: var(--th-warning-soft);
+  color: var(--th-warning);
+}
+
+/* ---------- 侧栏分区 ---------- */
+
+.side-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 8px 10px;
+  border-bottom: 1px solid var(--th-border);
+}
+
+.side-section:last-child {
+  border-bottom: 0;
+}
+
+.side-section__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 4px;
+  color: var(--th-text-muted);
+}
+
+.side-section__title {
+  flex: 1;
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.side-section__meta {
+  color: var(--th-text-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.side-empty {
+  margin: 2px 4px 4px;
+  color: var(--th-text-faint);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+/* ---------- 模态框 ---------- */
+
+.th-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 6vh 20px 20px;
+  background: var(--th-backdrop);
+  backdrop-filter: blur(2px);
+  overflow-y: auto;
+}
+
+.th-modal__panel {
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 100%);
+  max-height: 86vh;
+  border: 1px solid var(--th-border);
+  border-radius: var(--th-radius-lg);
+  background: var(--th-surface);
+  box-shadow: var(--th-shadow-pop);
+  overflow: hidden;
+}
+
+.th-modal__panel--wide {
+  width: min(880px, 100%);
+}
+
+.th-modal__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+  padding: 12px 14px 12px 18px;
+  border-bottom: 1px solid var(--th-border);
+  background: var(--th-surface);
+}
+
+.th-modal__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  margin: 0;
+  color: var(--th-text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.th-modal__title .app-icon {
+  color: var(--th-accent);
+}
+
+.th-modal__body {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 18px 18px;
+  overflow-y: auto;
+}
+
+.th-modal__foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: none;
+  padding: 10px 18px;
+  border-top: 1px solid var(--th-border);
+  background: var(--th-surface-muted);
+}
+
+/* ---------- 提示条 ---------- */
+
+.th-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--th-radius-sm);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.th-alert .app-icon {
+  margin-top: 2px;
+}
+
+.th-alert--info {
+  background: var(--th-accent-softer);
+  color: var(--th-accent-strong);
+}
+
+.th-alert--warn {
+  background: var(--th-warning-soft);
+  color: var(--th-warning);
+}
+
+.th-alert--error {
+  background: var(--th-danger-soft);
+  color: var(--th-danger);
+}
+
+.th-alert--success {
+  background: var(--th-success-soft);
+  color: var(--th-success);
+}
+
+/* ---------- 暗色模式：兼容仍使用固定色值的组件细节 ---------- */
+
+html.dark .ws-banner--demo {
+  border-color: #4a4026;
+  background: #2e2a1b;
+  color: #e3c67e;
+}
+
+html.dark .ws-banner--warn {
+  border-color: #574626;
+}
+
+html.dark .file-list--list .file-item.is-active.is-selected {
+  background: #1d4a48;
+}
+
+html.dark .file-list--grid .file-item.is-selected {
+  border-color: #2e7673;
+}
+
+html.dark .detail__preview-text {
+  color: var(--th-text);
+}
+
+html.dark .detail__suggest-chip {
+  background: var(--th-surface);
+  color: var(--th-text);
+}
+
+html.dark .maint-confirm {
+  border-color: #2c6a67;
+}
+
+html.dark .maint-confirm__text {
+  color: #9ee0dc;
+}
+
+/* 文件类型图标：深色底配提亮的前景色。 */
+html.dark .file-icon {
+  background: #2b333a;
+  color: #9aa8b4;
+}
+
+html.dark .file-icon--image {
+  background: #1c3142;
+  color: #6db7ee;
+}
+
+html.dark .file-icon--pdf {
+  background: #3d2426;
+  color: #f08a8a;
+}
+
+html.dark .file-icon--markdown {
+  background: #173a39;
+  color: #5ec9c3;
+}
+
+html.dark .file-icon--doc {
+  background: #1c2d40;
+  color: #6ea9e6;
+}
+
+html.dark .file-icon--sheet {
+  background: #1d3626;
+  color: #74c768;
+}
+
+html.dark .file-icon--slide {
+  background: #3b2b1d;
+  color: #e6a160;
+}
+
+html.dark .file-icon--archive {
+  background: #38331d;
+  color: #d9bf5f;
+}
+
+html.dark .file-icon--code {
+  background: #2a2b45;
+  color: #9b96e8;
+}
+
+html.dark .file-icon--video {
+  background: #3a2431;
+  color: #e58bb8;
+}
+
+html.dark .file-icon--audio {
+  background: #33243d;
+  color: #bd8be0;
+}
+
+html.dark .file-icon--text {
+  background: #2b333a;
+  color: #a7b4bf;
+}
+
+html.dark .file-icon--file {
+  background: #2b333a;
+  color: #9aa8b4;
+}
+
+/* 中等宽度：收窄两侧栏，把横向空间让给文件区。 */
+@media (max-width: 1280px) {
+  :root {
+    --th-sidebar-width: 212px;
+    --th-preview-width: 300px;
+  }
+}
+
+@media (max-width: 1080px) {
+  :root {
+    --th-sidebar-width: 196px;
+    --th-preview-width: 268px;
+  }
+}

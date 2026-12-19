@@ -1,4 +1,4 @@
-/** 展示用的格式化：文件大小与 UTC 时间。 */
+/** 展示用的格式化：文件大小与本地时间。 */
 
 /** 换算进制。 */
 const BYTES_PER_UNIT = 1024;
@@ -9,16 +9,10 @@ const SIZE_UNITS = ['B', 'KB', 'MB', 'GB'] as const;
 /** 小数位数。 */
 const SIZE_DECIMALS = 1;
 
-/** UTC 日期时间格式；时间统一按 UTC 展示，避免与本地时区混淆。 */
-const UTC_DATE_TIME_FORMAT = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'UTC',
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-});
+/** 补零到两位。 */
+function padTwo(value: number): string {
+  return String(value).padStart(2, '0');
+}
 
 /** 把字节数写成带单位的文案。 */
 export function formatByteSize(bytes: number): string {
@@ -34,11 +28,19 @@ export function formatByteSize(bytes: number): string {
   return `${value.toFixed(SIZE_DECIMALS)} ${SIZE_UNITS[unitIndex]}`;
 }
 
-/** 把 UTC ISO 8601 时间写成 `年/月/日 时:分 UTC`；解析不了时原样返回。 */
-export function formatUtcDateTime(iso: string): string {
+/**
+ * 把 UTC ISO 8601 时间写成本地时区的 `年/月/日 时:分`；解析不了时原样返回。
+ * 存储与传输保持 UTC，只在展示时换算到用户本机时区。
+ */
+export function formatLocalDateTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
     return iso;
   }
-  return `${UTC_DATE_TIME_FORMAT.format(date)} UTC`;
+  const year = date.getFullYear();
+  const month = padTwo(date.getMonth() + 1);
+  const day = padTwo(date.getDate());
+  const hours = padTwo(date.getHours());
+  const minutes = padTwo(date.getMinutes());
+  return `${year}/${month}/${day} ${hours}:${minutes}`;
 }

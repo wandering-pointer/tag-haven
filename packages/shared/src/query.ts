@@ -7,7 +7,7 @@
 /** 查询叶子节点的类型 */
 export type QueryLeafKind = 'tag' | 'keyword' | 'space' | 'dir';
 
-/** 查询叶子节点：标签、关键词、含后代空间或精确目录 */
+/** 查询叶子节点：标签、关键词、含后代目录或精确目录 */
 export interface QueryLeafNode {
   kind: QueryLeafKind;
   value: string;

@@ -40,8 +40,8 @@ export interface KindMeta {
 export const KIND_META: Readonly<Record<EditKind, KindMeta>> = {
   tag: { label: '标签', hint: '精确匹配一个在用标签', placeholder: '标签名' },
   keyword: { label: '关键词', hint: '在文件名、目录或标题中做子串匹配', placeholder: '关键词' },
-  space: { label: '空间', hint: '该目录及其后代', placeholder: '空间路径' },
-  dir: { label: '目录', hint: '仅该目录本身', placeholder: '目录路径' },
+  space: { label: '目录及子目录', hint: '该目录及其后代', placeholder: '目录路径' },
+  dir: { label: '仅此目录', hint: '仅该目录本身', placeholder: '目录路径' },
   and: { label: '全部', hint: '子条件都要满足', placeholder: '' },
   or: { label: '任一', hint: '子条件满足其一', placeholder: '' },
   not: { label: '非', hint: '排除满足子条件的文件', placeholder: '' },

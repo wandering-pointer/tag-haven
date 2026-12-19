@@ -2,8 +2,10 @@
  * 受限预览读取服务（纯文本与常见位图图片）。
  *
  * 调用方只传已授权的项目根、当前快照与文件标识；本模块按项目与文件身份重新定位原件，
- * 逐段拒绝链接、重解析点与非普通文件，限制读取字节数。文本按严格 UTF-8 校验并返回截断标记；
- * 图片按文件头识别 PNG/JPEG/GIF/WebP 并返回带明确 MIME 的字节，拒绝 SVG 等活动内容。
+ * 逐段拒绝链接、重解析点与非普通文件，限制读取字节数（文本上限 1 MiB，图片上限 32 MiB）。
+ * 文本按严格 UTF-8 校验并返回截断标记；
+ * 图片按文件头识别 PNG/JPEG（含 JFIF/JPE）/GIF/WebP/BMP/AVIF/ICO 并返回带明确 MIME 的字节，
+ * 拒绝 SVG 等活动内容。
  * 不渲染 Markdown、不执行源文件、不写盘，也不修改入参。
  */
 
@@ -22,11 +24,14 @@ import {
 /** 预览默认最多读取的字节数（256 KiB）。 */
 export const DEFAULT_PREVIEW_MAX_BYTES = 262144;
 
-/** 预览允许请求的最大字节数（1 MiB）。 */
+/** 文本预览允许请求的最大字节数（1 MiB）。 */
 export const MAX_PREVIEW_MAX_BYTES = 1048576;
 
-/** 图片预览默认最多读取的字节数；图片按完整文件读取，不截断，因此默认取上限 1 MiB。 */
-export const DEFAULT_IMAGE_PREVIEW_MAX_BYTES = MAX_PREVIEW_MAX_BYTES;
+/** 图片预览允许请求的最大字节数（32 MiB）。 */
+export const MAX_IMAGE_PREVIEW_MAX_BYTES = 33554432;
+
+/** 图片预览默认最多读取的字节数；图片按完整文件读取，不截断，因此默认取上限 32 MiB。 */
+export const DEFAULT_IMAGE_PREVIEW_MAX_BYTES = MAX_IMAGE_PREVIEW_MAX_BYTES;
 
 /** 请求参数错误对应的 HTTP 状态码。 */
 const HTTP_BAD_REQUEST = 400;
@@ -118,7 +123,14 @@ export interface TextPreview {
 }
 
 /** 图片预览支持的 MIME 类型；由文件头识别，不看扩展名。 */
-export type ImagePreviewContentType = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+export type ImagePreviewContentType =
+  | 'image/png'
+  | 'image/jpeg'
+  | 'image/gif'
+  | 'image/webp'
+  | 'image/bmp'
+  | 'image/avif'
+  | 'image/x-icon';
 
 /** 受限图片预览结果：只能是受支持的位图格式，字节完整且未截断。 */
 export interface ImagePreview {
@@ -145,6 +157,42 @@ const GIF_SIGNATURES: ReadonlyArray<readonly number[]> = [
   [0x47, 0x49, 0x46, 0x38, 0x39, 0x61],
 ];
 
+/** BMP 文件头：`BM` 签名。 */
+const BMP_SIGNATURE: readonly number[] = [0x42, 0x4d];
+
+/** BMP 文件头最小长度：14 字节文件头 + 4 字节 DIB 头长度。 */
+const BMP_HEADER_MIN_BYTES = 18;
+
+/** BMP 常见 DIB 头长度集合，用于降低误判。 */
+const BMP_DIB_HEADER_SIZES: ReadonlySet<number> = new Set([12, 40, 52, 56, 64, 108, 124]);
+
+/** BMP 位图文件头中 DIB 头长度字段的偏移。 */
+const BMP_DIB_SIZE_OFFSET = 14;
+
+/** AVIF 的 ISO BMFF `ftyp` 品牌标识。 */
+const AVIF_BRANDS: readonly string[] = ['avif', 'avis'];
+
+/** ISO BMFF `ftyp` 盒类型标识。 */
+const FTYP_SIGNATURE: readonly number[] = [0x66, 0x74, 0x79, 0x70];
+
+/** ISO BMFF 盒头的固定长度：4 字节大小 + 4 字节类型。 */
+const BMFF_HEADER_LENGTH = 8;
+
+/** ISO BMFF `ftyp` 盒的最小长度：盒头 + 主品牌 + 次版本号。 */
+const FTYP_MIN_LENGTH = 16;
+
+/** AVIF 品牌字符串长度。 */
+const BRAND_LENGTH = 4;
+
+/** ICO 文件头的固定长度：保留 2 字节 + 类型 2 字节 + 数量 2 字节。 */
+const ICO_HEADER_LENGTH = 6;
+
+/** ICO 每个目录项的固定长度。 */
+const ICO_ENTRY_LENGTH = 16;
+
+/** ICO 类型字段取值：1 表示图标。 */
+const ICO_TYPE_ICON = 1;
+
 /** 某个位置是否以给定签名字节序列开头；越界或不足时返回 false。 */
 function matchesBytesAt(data: Buffer, offset: number, signature: readonly number[]): boolean {
   if (data.length < offset + signature.length) {
@@ -160,7 +208,7 @@ function matchesBytesAt(data: Buffer, offset: number, signature: readonly number
 
 /**
  * 按文件头识别受支持的位图格式，返回明确 MIME；不认识的内容（含 SVG、HTML 与文本）返回 null。
- * 仅接受 PNG、JPEG、GIF 与 WebP，扩展名不参与判断。
+ * 接受 PNG、JPEG（含 JFIF/JPE）、GIF、WebP、BMP、AVIF 与 ICO，扩展名不参与判断。
  */
 function detectImageContentType(data: Buffer): ImagePreviewContentType | null {
   if (matchesBytesAt(data, 0, PNG_SIGNATURE)) {
@@ -179,7 +227,65 @@ function detectImageContentType(data: Buffer): ImagePreviewContentType | null {
   ) {
     return 'image/webp';
   }
+  if (isBmp(data)) {
+    return 'image/bmp';
+  }
+  if (isAvif(data)) {
+    return 'image/avif';
+  }
+  if (isIco(data)) {
+    return 'image/x-icon';
+  }
   return null;
+}
+
+/** 判断是否为 BMP：`BM` 签名、完整文件头与已知 DIB 头长度。 */
+function isBmp(data: Buffer): boolean {
+  if (data.length < BMP_HEADER_MIN_BYTES || !matchesBytesAt(data, 0, BMP_SIGNATURE)) {
+    return false;
+  }
+  return BMP_DIB_HEADER_SIZES.has(data.readUInt32LE(BMP_DIB_SIZE_OFFSET));
+}
+
+/** 判断是否为 AVIF：`ftyp` 盒的主品牌或兼容品牌包含 avif/avis。 */
+function isAvif(data: Buffer): boolean {
+  if (
+    data.length < FTYP_MIN_LENGTH ||
+    !matchesBytesAt(data, 4, FTYP_SIGNATURE)
+  ) {
+    return false;
+  }
+  const boxSize = data.readUInt32BE(0);
+  if (boxSize < FTYP_MIN_LENGTH || boxSize > data.length) {
+    return false;
+  }
+  const majorBrand = data.toString('latin1', BMFF_HEADER_LENGTH, BMFF_HEADER_LENGTH + BRAND_LENGTH);
+  if (AVIF_BRANDS.includes(majorBrand)) {
+    return true;
+  }
+  for (
+    let offset = BMFF_HEADER_LENGTH + BRAND_LENGTH + BRAND_LENGTH;
+    offset + BRAND_LENGTH <= boxSize;
+    offset += BRAND_LENGTH
+  ) {
+    const brand = data.toString('latin1', offset, offset + BRAND_LENGTH);
+    if (AVIF_BRANDS.includes(brand)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 判断是否为 ICO：保留字段为 0、类型为图标、数量至少为 1 且目录项完整。 */
+function isIco(data: Buffer): boolean {
+  if (data.length < ICO_HEADER_LENGTH) {
+    return false;
+  }
+  if (data.readUInt16LE(0) !== 0 || data.readUInt16LE(2) !== ICO_TYPE_ICON) {
+    return false;
+  }
+  const count = data.readUInt16LE(4);
+  return count >= 1 && data.length >= ICO_HEADER_LENGTH + count * ICO_ENTRY_LENGTH;
 }
 
 /** 判断值是否为非数组的普通对象，用于运行时核对外部传入的结构。 */
@@ -200,15 +306,19 @@ async function lstatOrNull(targetPath: string): Promise<import('node:fs').Stats 
   }
 }
 
-/** 校验并返回字节上限：缺省取给定默认值，必须为 1 到 MAX_PREVIEW_MAX_BYTES 的整数。 */
-function resolveMaxBytes(maxBytes: number | undefined, defaultBytes: number): number {
+/** 校验并返回字节上限：缺省取给定默认值，必须为 1 到 maxAllowedBytes 的整数。 */
+function resolveMaxBytes(
+  maxBytes: number | undefined,
+  defaultBytes: number,
+  maxAllowedBytes: number,
+): number {
   if (maxBytes === undefined) {
     return defaultBytes;
   }
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_PREVIEW_MAX_BYTES) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > maxAllowedBytes) {
     throw new PreviewError(
       'INVALID_INPUT',
-      `预览字节上限必须为 1 到 ${MAX_PREVIEW_MAX_BYTES} 的整数`,
+      `预览字节上限必须为 1 到 ${maxAllowedBytes} 的整数`,
     );
   }
   return maxBytes;
@@ -391,13 +501,26 @@ interface OpenOriginal {
   maxBytes: number;
 }
 
+/** 定位原件所需的请求：与预览共用项目、文件身份与授权根，不需要字节上限。 */
+export type OriginalLocateRequest = Pick<PreviewRequest, 'root' | 'projectId' | 'snapshot' | 'fileId'>;
+
+/** 已核验的安全原件路径；绝对路径只留在服务端，不返回给客户端。 */
+export interface LocatedOriginal {
+  /** 原件绝对路径，已确认位于项目 files 目录内且不含链接或重解析点。 */
+  absolutePath: string;
+  /** 原件相对文件根的路径。 */
+  relativePath: string;
+}
+
 /**
- * 校验请求并按项目快照、文件标识与授权根定位并打开原件，完成全部路径与类型安全核对。
- * 文本与图片预览共用此入口：请求结构 → 请求项目与清单一致 → 文件标识存在且唯一、
- * 属于该项目、未被标记缺失 → 相对路径语法 → 授权根内逐段链接、重解析点与普通文件核对 →
- * 只读打开并核对打开后的目标仍在同一路径。失败时抛出带 code 与 statusCode 的 PreviewError。
+ * 按项目快照、文件标识与授权根定位原件，完成与预览相同的路径安全核对：
+ * 请求结构 → 请求项目与清单一致 → 文件标识存在且唯一、属于该项目、未被标记缺失 →
+ * 相对路径语法 → 授权根内逐段链接、重解析点与普通文件核对。
+ * 只返回已核验的路径，不打开文件；系统默认程序打开与预览共用此入口。
  */
-async function openOriginal(request: PreviewRequest, defaultMaxBytes: number): Promise<OpenOriginal> {
+export async function resolveProjectOriginal(
+  request: OriginalLocateRequest,
+): Promise<LocatedOriginal> {
   if (!isRecord(request)) {
     throw new PreviewError('INVALID_INPUT', '预览请求必须为对象');
   }
@@ -408,11 +531,29 @@ async function openOriginal(request: PreviewRequest, defaultMaxBytes: number): P
   if (typeof fileId !== 'string' || fileId.trim().length === 0) {
     throw new PreviewError('INVALID_INPUT', '文件标识无效');
   }
-  const maxBytes = resolveMaxBytes(request.maxBytes, defaultMaxBytes);
   assertSnapshotShape(snapshot);
   const target = locateFile(snapshot, projectId, fileId);
   const canonicalRoot = await resolveAuthorizedRoot(root);
   const absolutePath = await resolveOriginalPath(canonicalRoot, target.relativePath);
+  return { absolutePath, relativePath: target.relativePath };
+}
+
+/**
+ * 校验请求并按项目快照、文件标识与授权根定位并打开原件，完成全部路径与类型安全核对。
+ * 文本与图片预览共用此入口：请求结构 → 请求项目与清单一致 → 文件标识存在且唯一、
+ * 属于该项目、未被标记缺失 → 相对路径语法 → 授权根内逐段链接、重解析点与普通文件核对 →
+ * 只读打开并核对打开后的目标仍在同一路径。失败时抛出带 code 与 statusCode 的 PreviewError。
+ */
+async function openOriginal(
+  request: PreviewRequest,
+  defaultMaxBytes: number,
+  maxAllowedBytes: number,
+): Promise<OpenOriginal> {
+  if (!isRecord(request)) {
+    throw new PreviewError('INVALID_INPUT', '预览请求必须为对象');
+  }
+  const maxBytes = resolveMaxBytes(request.maxBytes, defaultMaxBytes, maxAllowedBytes);
+  const { absolutePath, relativePath } = await resolveProjectOriginal(request);
 
   let handle: import('node:fs/promises').FileHandle;
   try {
@@ -448,7 +589,7 @@ async function openOriginal(request: PreviewRequest, defaultMaxBytes: number): P
     await handle.close().catch(() => undefined);
     throw error;
   }
-  return { handle, relativePath: target.relativePath, maxBytes };
+  return { handle, relativePath, maxBytes };
 }
 
 /**
@@ -459,7 +600,11 @@ async function openOriginal(request: PreviewRequest, defaultMaxBytes: number): P
  * 任何失败抛出带 code 与 statusCode 的 PreviewError；不写盘。
  */
 export async function previewTextFile(request: PreviewRequest): Promise<TextPreview> {
-  const { handle, relativePath, maxBytes } = await openOriginal(request, DEFAULT_PREVIEW_MAX_BYTES);
+  const { handle, relativePath, maxBytes } = await openOriginal(
+    request,
+    DEFAULT_PREVIEW_MAX_BYTES,
+    MAX_PREVIEW_MAX_BYTES,
+  );
   try {
     let readResult: { data: Buffer; truncated: boolean };
     try {
@@ -484,12 +629,17 @@ export async function previewTextFile(request: PreviewRequest): Promise<TextPrev
  * 受限读取项目内某个位图图片的预览。
  *
  * 与 previewTextFile 使用同一请求参数（授权根、项目标识、当前快照、文件标识与可选字节上限）。
- * 图片必须按完整文件读取，超出上限时拒绝而不是截断；按文件头只识别 PNG、JPEG、GIF 与 WebP，
- * SVG、HTML 等活动内容与其他格式一律拒绝，返回明确 MIME 与原始字节。
+ * 图片上限为 32 MiB（文本上限保持 1 MiB）；图片必须按完整文件读取，超出上限时拒绝而不是截断；
+ * 按文件头只识别 PNG、JPEG（含 JFIF/JPE）、
+ * GIF、WebP、BMP、AVIF 与 ICO，SVG、HTML 等活动内容与其他格式一律拒绝，返回明确 MIME 与原始字节。
  * 任何失败抛出带 code 与 statusCode 的 PreviewError；不写盘。
  */
 export async function previewImageFile(request: PreviewRequest): Promise<ImagePreview> {
-  const { handle, maxBytes } = await openOriginal(request, DEFAULT_IMAGE_PREVIEW_MAX_BYTES);
+  const { handle, maxBytes } = await openOriginal(
+    request,
+    DEFAULT_IMAGE_PREVIEW_MAX_BYTES,
+    MAX_IMAGE_PREVIEW_MAX_BYTES,
+  );
   try {
     let stats: import('node:fs').Stats;
     try {
@@ -520,7 +670,10 @@ export async function previewImageFile(request: PreviewRequest): Promise<ImagePr
     }
     const contentType = detectImageContentType(readResult.data);
     if (contentType === null) {
-      throw new PreviewError('UNSUPPORTED_IMAGE', '不支持的图片格式，仅支持 PNG、JPEG、GIF 与 WebP');
+      throw new PreviewError(
+        'UNSUPPORTED_IMAGE',
+        '不支持的图片格式，仅支持 PNG、JPEG、GIF、WebP、BMP、AVIF 与 ICO',
+      );
     }
     return { bytes: readResult.data, contentType };
   } finally {

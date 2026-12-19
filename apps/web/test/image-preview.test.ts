@@ -1,5 +1,5 @@
 /**
- * 受限图片预览的回归：认证请求、二进制读取、MIME 限定、取消旧请求与对象 URL 回收。
+ * 受限图片预览的回归：项目请求头、二进制读取、MIME 限定、取消旧请求与对象 URL 回收。
  *
  * 这里只测前端：用可手动放行的假适配器驱动 `useWorkspaceReal`，不依赖后端的新路由。
  * 后端 `GET /api/project/files/:fileId/image` 本身由服务端测试覆盖。
@@ -21,8 +21,8 @@ import {
 import { isImageFileName, useWorkspaceReal } from '../src/workspace/useWorkspaceReal';
 import type { PreviewState } from '../src/workspace/types';
 
-/** 测试用项目访问密钥（占位，不是真实密钥）。 */
-const TOKEN = 'image-test-project-token-123456';
+/** 测试用项目根（占位绝对路径，不是真实目录）。 */
+const ROOT = 'C:\\Projects\\image-preview-project';
 
 /** 项目标识。 */
 const PROJECT_ID = 'aaaaaaaa-0000-4000-8000-000000000001';
@@ -182,7 +182,7 @@ function manifestOf() {
     createdAt: '2025-01-01T00:00:00Z',
     updatedAt: '2025-01-01T00:00:00Z',
     name: '项目',
-    tags: [{ id: TAG_ID, name: '重要', retired: false }],
+    tags: [{ id: TAG_ID, name: '重要' }],
     groups: [],
   };
 }
@@ -197,7 +197,7 @@ function fileOf(fileId: string, name: string) {
     updatedAt: '2025-01-01T00:00:00Z',
     fileId,
     relativePath: name,
-    tagIds: [],
+    tags: [],
     present: true,
   };
 }
@@ -215,7 +215,6 @@ function itemOf(fileId: string, name: string) {
     modifiedAt: '2025-01-01T00:00:00Z',
     present: true,
     previewable: true,
-    tagIds: [],
     tags: [],
   };
 }
@@ -257,7 +256,7 @@ async function connectWithImage(backend: FakeBackend): Promise<ReturnType<typeof
     itemOf(IMAGE_FILE_ID, '界面草图.png'),
     itemOf(TEXT_FILE_ID, '说明.md'),
   ]));
-  await real.connect(TOKEN);
+  await real.connect(ROOT);
   await settle();
   return real;
 }
@@ -277,13 +276,22 @@ function readPreview(real: ReturnType<typeof useWorkspaceReal>): PreviewState {
   return real.preview.value;
 }
 
+/** 从记录的请求头里按名称不区分大小写取值。 */
+function headerOf(headers: Record<string, unknown>, name: string): unknown {
+  const key = Object.keys(headers).find((item) => item.toLowerCase() === name);
+  return key === undefined ? undefined : headers[key];
+}
+
 describe('图片预览：MIME 限定', () => {
-  it('只接受 PNG、JPEG、GIF 与 WebP', () => {
+  it('只接受已启用的位图格式', () => {
     assert.deepEqual([...ALLOWED_IMAGE_MIME_TYPES], [
       'image/png',
       'image/jpeg',
       'image/gif',
       'image/webp',
+      'image/bmp',
+      'image/avif',
+      'image/x-icon',
     ]);
     for (const mimeType of ALLOWED_IMAGE_MIME_TYPES) {
       assert.equal(isAllowedImageMimeType(mimeType), true, mimeType);
@@ -293,7 +301,6 @@ describe('图片预览：MIME 限定', () => {
   it('拒绝其它类型、空类型与非字符串', () => {
     for (const mimeType of [
       'image/svg+xml',
-      'image/bmp',
       'image/tiff',
       'text/html',
       'application/octet-stream',
@@ -308,7 +315,7 @@ describe('图片预览：MIME 限定', () => {
   });
 
   it('按扩展名选择预览通道', () => {
-    for (const name of ['a.png', 'a.PNG', 'a.jpg', 'a.jpeg', 'a.gif', 'a.webp']) {
+    for (const name of ['a.png', 'a.PNG', 'a.jpg', 'a.jpeg', 'a.gif', 'a.webp', 'a.JFIF', 'a.jpe', 'a.apng', 'a.avif', 'a.bmp', 'a.ico']) {
       assert.equal(isImageFileName(name), true, name);
     }
     for (const name of ['a.md', 'a.txt', 'a.pdf', 'a.png.txt', 'png']) {
@@ -317,18 +324,19 @@ describe('图片预览：MIME 限定', () => {
   });
 });
 
-describe('图片预览：认证请求与二进制读取', () => {
-  it('密钥只放在请求头，不拼进 URL', async () => {
+describe('图片预览：项目请求头与二进制读取', () => {
+  it('客户端标识与项目根只放在请求头，不拼进 URL', async () => {
     const backend = installFakeBackend();
     const real = await connectWithImage(backend);
 
     const request = backend.take(imagePath(IMAGE_FILE_ID));
     assert.equal(request.config.method?.toUpperCase(), 'GET');
-    assert.equal(request.headers.Authorization, `Bearer ${TOKEN}`);
+    assert.equal(headerOf(request.headers, 'x-taghaven-client'), '1');
+    assert.equal(headerOf(request.headers, 'x-taghaven-root'), encodeURIComponent(ROOT));
     assert.equal(
-      request.config.url?.includes(TOKEN),
+      request.config.url?.includes(ROOT) || request.config.url?.includes(encodeURIComponent(ROOT)),
       false,
-      '密钥不得出现在 URL 里',
+      '项目根不得出现在 URL 里',
     );
     assert.equal(request.config.baseURL, '/api');
     assert.equal(request.config.responseType, 'blob', '按二进制读取');
@@ -511,7 +519,8 @@ describe('图片预览：资源回收', () => {
 
     assert.equal(backend.count(imagePath(TEXT_FILE_ID)), 0, '文本文件不请求图片接口');
     const textRequest = backend.take(previewPath(TEXT_FILE_ID));
-    assert.equal(textRequest.headers.Authorization, `Bearer ${TOKEN}`);
+    assert.equal(headerOf(textRequest.headers, 'x-taghaven-client'), '1');
+    assert.equal(headerOf(textRequest.headers, 'x-taghaven-root'), encodeURIComponent(ROOT));
     textRequest.resolve({
       fileId: TEXT_FILE_ID,
       relativePath: '说明.md',

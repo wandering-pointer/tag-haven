@@ -1,5 +1,6 @@
 /**
- * 本机请求边界：只允许回环对端、回环 Host 与回环来源，并附加基础安全响应头。
+ * 本机请求边界：只允许回环对端、回环 Host 与受信任回环来源，并附加基础安全响应头。
+ * 来源必须命中显式配置的可信来源列表，不能放行任意回环端口上的页面。
  * 该边界先于 CORS 与业务路由执行，是项目接口对外的第一道限制。
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -33,6 +34,12 @@ const ALLOWED_FETCH_SITE = new Set(['none', 'same-origin', 'same-site']);
 
 /** 主机名与端口分隔校验：仅允许形如 `:3000` 的端口后缀 */
 const PORT_SUFFIX_PATTERN = /^:\d{1,5}$/;
+
+/** 默认可信来源：Vite 开发页面（127.0.0.1 与 localhost 两种写法，端口固定 5173） */
+export const DEFAULT_TRUSTED_ORIGINS: readonly string[] = [
+  'http://127.0.0.1:5173',
+  'http://localhost:5173',
+];
 
 /** 判断主机名是否为回环 IPv4 字面量（127.0.0.0/8） */
 function isLoopbackIpv4(hostname: string): boolean {
@@ -96,8 +103,46 @@ export function isLoopbackOrigin(origin: string | undefined): boolean {
   }
 }
 
+/**
+ * 规范化可信来源列表：只保留回环 http/https 来源，按 URL.origin 归一。
+ * 非法或非回环条目被忽略，避免配置失误放大放行范围。
+ */
+export function normalizeTrustedOrigins(origins: readonly string[] | undefined): string[] {
+  const result: string[] = [];
+  if (origins === undefined) {
+    return [...DEFAULT_TRUSTED_ORIGINS];
+  }
+  for (const raw of origins) {
+    const trimmed = raw.trim();
+    if (trimmed === '' || !isLoopbackOrigin(trimmed)) continue;
+    const origin = new URL(trimmed).origin;
+    if (!result.includes(origin)) {
+      result.push(origin);
+    }
+  }
+  return result;
+}
+
+/** 判断 Origin 是否在可信来源列表中；不在列表中的回环来源同样拒绝 */
+export function isTrustedOrigin(
+  origin: string | undefined,
+  trustedOrigins: readonly string[] = DEFAULT_TRUSTED_ORIGINS,
+): boolean {
+  if (!origin || !isLoopbackOrigin(origin)) return false;
+  let normalized: string;
+  try {
+    normalized = new URL(origin).origin;
+  } catch {
+    return false;
+  }
+  return trustedOrigins.some((trusted) => trusted === normalized);
+}
+
 /** 判断请求是否满足本机边界；通过时返回 null，否则返回中文拒绝原因 */
-export function checkLocalBoundary(request: FastifyRequest): string | null {
+export function checkLocalBoundary(
+  request: FastifyRequest,
+  trustedOrigins: readonly string[] = DEFAULT_TRUSTED_ORIGINS,
+): string | null {
   const remoteAddress = request.raw.socket.remoteAddress;
   if (!isLoopbackAddress(remoteAddress)) {
     return '仅允许本机访问服务';
@@ -110,7 +155,8 @@ export function checkLocalBoundary(request: FastifyRequest): string | null {
     return '不允许跨站请求';
   }
   const origin = request.headers.origin;
-  if (origin !== undefined && !isLoopbackOrigin(origin)) {
+  // 不带 Origin 的请求来自同源页面或本机工具；带 Origin 时必须命中显式可信来源
+  if (origin !== undefined && !isTrustedOrigin(origin, trustedOrigins)) {
     return '请求来源不被允许';
   }
   return null;
@@ -125,9 +171,12 @@ function applySafetyHeaders(reply: FastifyReply): void {
 }
 
 /** 注册本机边界钩子：校验失败返回 403 中文错误；通过后附加安全响应头 */
-export function registerLocalBoundary(app: FastifyInstance): void {
+export function registerLocalBoundary(
+  app: FastifyInstance,
+  trustedOrigins: readonly string[] = DEFAULT_TRUSTED_ORIGINS,
+): void {
   app.addHook('onRequest', async (request, reply) => {
-    const violation = checkLocalBoundary(request);
+    const violation = checkLocalBoundary(request, trustedOrigins);
     if (violation !== null) {
       applySafetyHeaders(reply);
       return reply

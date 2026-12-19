@@ -7,10 +7,9 @@
  * 所有操作在本实例的队列中串行执行，避免「读取快照—计算—提交」之间的并发覆盖。
  */
 import fs from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { openProjectDatabase } from '../repositories/project-database.js';
 
 import type { PrismaClient } from '@prisma/client';
-import type { QueryNode } from '@tag-haven/shared';
 
 import {
   MetadataValidationError,
@@ -21,6 +20,7 @@ import {
   type FileSource,
   type ProjectManifest,
   type Tag,
+  type TagColor,
   type TagGroup,
 } from '../lib/metadata.js';
 import {
@@ -38,13 +38,18 @@ import {
   searchFiles,
   type SearchAnchor,
   type SearchResultItem,
+  type SearchSortBy,
+  type SearchSortOrder,
 } from './search.js';
 import {
   previewImageFile,
   previewTextFile,
+  resolveProjectOriginal,
   type ImagePreview,
   type TextPreview,
 } from './preview.js';
+import { openWithSystemDefault } from '../lib/system-open.js';
+import { canOpenDocument } from '@tag-haven/shared';
 import {
   TagOperationError,
   assignGroupToFile,
@@ -53,13 +58,13 @@ import {
   createGroup,
   createTag,
   deleteGroup,
-  findActiveTagByName,
-  getFileActiveTagIds,
+  deleteTag,
   removeTagsFromFile,
   renameGroup,
   renameTag,
+  reorderFileTags,
   reorderGroups,
-  retireTag,
+  setFileNote,
   setFileTags,
   setGroupTags,
   type FileMutationResult,
@@ -69,7 +74,6 @@ import {
 const MESSAGE_REQUEST_OBJECT = '请求体必须为对象';
 const MESSAGE_INDEX_UNAVAILABLE_WRITE = '索引不可用，请先重建索引后再修改项目';
 const MESSAGE_INDEX_UNAVAILABLE_QUERY = '索引不可用，请先重建索引后再查询';
-const MESSAGE_INDEX_UNAVAILABLE_FILE = '索引不可用，请先重建索引后再修改项目';
 const MESSAGE_REVISION_CONFLICT = '项目清单已被修改，请重新加载后再试';
 const MESSAGE_PROJECT_NOT_INITIALIZED = '项目尚未初始化，请先初始化项目';
 const MESSAGE_ALREADY_INITIALIZED = '项目已初始化，不能重复初始化';
@@ -109,17 +113,19 @@ export interface ProjectServiceLogger {
 
 /** 编排服务的依赖。 */
 export interface ProjectServiceOptions {
-  /** 注入的 Prisma Client；由入口创建并复用。 */
-  prisma: PrismaClient;
+  /** 仅隔离测试注入独立客户端；正常运行由项目持有连接。 */
+  prisma?: PrismaClient;
   /** 服务端显式配置的项目根目录。 */
   root: string;
   /** 当前时间来源，缺省取系统时间；测试可注入。 */
   now?: () => Date;
   /** 内部失败日志；缺省不记录。 */
   logger?: ProjectServiceLogger;
+  /** 用系统默认程序打开已核验的绝对路径；仅隔离测试注入，正常运行交给系统打开。 */
+  openFile?: (absolutePath: string) => Promise<void>;
 }
 
-/** 对前端暴露的逐文件视图：`tagIds` 只含可见的在用标签，旧停用引用不展示。 */
+/** 逐文件视图直接展示文件自身的名称，不在预设库中查找。 */
 export interface PublicFileMetadata {
   formatVersion: number;
   projectId: string;
@@ -128,7 +134,9 @@ export interface PublicFileMetadata {
   updatedAt: string;
   fileId: string;
   relativePath: string;
-  tagIds: string[];
+  tags: string[];
+  /** 文件备注；未设置时不出现该字段。 */
+  note?: string;
   observation?: FileObservation;
   source?: FileSource;
   /** 原件当前是否在线；缺失原件但元数据完好的文件为 false。 */
@@ -157,9 +165,9 @@ export interface ProjectStateReady {
   indexReady: boolean;
   /** 当前索引代次；没有投影时为 null。 */
   indexGeneration: number | null;
-  /** 最新项目清单，包含全部标签（含已停用）与快捷组。 */
+  /** 最新项目清单，包含全部预设标签与快捷组。 */
   manifest: ProjectManifest;
-  /** 逐文件视图，`tagIds` 仅含在用标签。 */
+  /** 文件元数据及其原件状态。 */
   files: PublicFileMetadata[];
   /** 缺少原件的文档标识，与 `files[].present` 一致。 */
   missingIds: string[];
@@ -183,13 +191,24 @@ export interface LexiconMutationResponse {
 /** 单个文件赋标后的响应。 */
 export interface FileTagMutationResponse {
   manifest: ProjectManifest;
-  /** 本次操作是否改动了清单（例如按名称新建了标签）。 */
-  manifestChanged: boolean;
+  /** 赋标只写文件，预设库不会随之改变。 */
+  manifestChanged: false;
   file: PublicFileMetadata;
   /** 文件元数据是否发生变化（修订号是否推进）。 */
   changed: boolean;
-  /** 按标签名赋标时返回涉及的在用标签，其他操作不出现该字段。 */
-  tags?: Tag[];
+  indexReady: boolean;
+  indexGeneration: number | null;
+}
+
+/** 永久删除在线原件后的响应：被删除文件不再出现在项目状态中。 */
+export interface FileDeleteResponse {
+  manifest: ProjectManifest;
+  /** 删除只写文件，预设库不会随之改变。 */
+  manifestChanged: false;
+  /** 被删除文件的标识。 */
+  fileId: string;
+  /** 固定为 true，表示原件、逐文件元数据与缩略图缓存已永久删除。 */
+  deleted: true;
   indexReady: boolean;
   indexGeneration: number | null;
 }
@@ -207,7 +226,7 @@ export interface BatchFileResult {
 /** 批量赋标的响应。 */
 export interface BatchAssignmentResponse {
   manifest: ProjectManifest;
-  manifestChanged: boolean;
+  manifestChanged: false;
   results: BatchFileResult[];
   indexReady: boolean;
   indexGeneration: number | null;
@@ -225,8 +244,7 @@ export interface ProjectQueryItem {
   modifiedAt: string | null;
   present: boolean;
   previewable: boolean;
-  tagIds: string[];
-  tags: Array<{ id: string; name: string }>;
+  tags: string[];
 }
 
 /** 查询响应。 */
@@ -246,6 +264,11 @@ export interface AdoptFileResponse {
   file: PublicFileMetadata;
 }
 
+/** 整批纳管响应：只返回完整最新项目状态。 */
+export interface AdoptBatchResponse {
+  state: ProjectStateReady;
+}
+
 /** 候选差异响应。 */
 export interface ProjectCandidatesResponse {
   newPaths: string[];
@@ -263,21 +286,6 @@ interface IndexStatus {
 /** 索引核对结果：除状态外附带同一次读取得到的检索快照；索引不可用时为 null。 */
 interface IndexCheck extends IndexStatus {
   searchSnapshot: ProjectIndexSearchSnapshot | null;
-}
-
-/** 单个文件赋标的内部执行结果。 */
-interface FileMutationExecution {
-  outcome: FileMutationResult;
-  manifest: ProjectManifest;
-  manifestChanged: boolean;
-  tags?: Tag[];
-}
-
-/** 批量赋标解析后的目标标签集合。 */
-interface ResolvedBatchTarget {
-  tagIds: Set<string>;
-  /** 为 true 表示本次批量新建了词典项，需要先单独提交清单。 */
-  manifestChangedDuringResolve: boolean;
 }
 
 /** 判断是否为非数组的普通对象。 */
@@ -329,6 +337,14 @@ function readPreviewMaxBytes(raw: unknown): number | undefined {
   throw invalidInput('预览字节上限必须为正整数');
 }
 
+/** 校验单文件写操作请求中的预期文件修订号，必须为正整数。 */
+function readExpectedFileRevision(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1) {
+    throw invalidInput('文件修订号必须为正整数');
+  }
+  return raw;
+}
+
 /** 取路径参数中的字符串标识并规范为小写比较形式。 */
 function readPathIdentifier(raw: unknown, label: string): string {
   if (typeof raw !== 'string' || raw.trim() === '') {
@@ -348,11 +364,25 @@ function fileNameOf(relativePath: string): string {
   return relativePath.slice(relativePath.lastIndexOf('/') + 1);
 }
 
-/** 由文件集合推导空间（目录）列表；根目录的显示名取项目名。 */
-function deriveSpaces(manifest: ProjectManifest, files: readonly FileMetadata[]): ProjectSpaceEntry[] {
+/**
+ * 由文件集合与原件目录下的真实目录推导空间列表；根目录的显示名取项目名。
+ * 真实目录包含空目录与外部已有目录，目录被外部删除后不会继续显示。
+ */
+function deriveSpaces(
+  manifest: ProjectManifest,
+  files: readonly FileMetadata[],
+  directories: readonly string[],
+): ProjectSpaceEntry[] {
   const directoryPaths = new Set<string>(['']);
   for (const file of files) {
     let current = parentDirectoryOf(file.relativePath);
+    while (current !== '') {
+      directoryPaths.add(current);
+      current = parentDirectoryOf(current);
+    }
+  }
+  for (const directory of directories) {
+    let current = directory;
     while (current !== '') {
       directoryPaths.add(current);
       current = parentDirectoryOf(current);
@@ -377,10 +407,9 @@ function deriveSpaces(manifest: ProjectManifest, files: readonly FileMetadata[])
   }));
 }
 
-/** 把逐文件文档转换为对外视图：隐藏已停用标签的旧引用并附上原件在线状态。 */
+/** 原样保留标签的顺序与写法，附上原件在线状态。 */
 function toPublicFile(
   file: FileMetadata,
-  manifest: ProjectManifest,
   missingIds: ReadonlySet<string>,
 ): PublicFileMetadata {
   const publicFile: PublicFileMetadata = {
@@ -391,7 +420,7 @@ function toPublicFile(
     updatedAt: file.updatedAt,
     fileId: file.fileId,
     relativePath: file.relativePath,
-    tagIds: getFileActiveTagIds(manifest, file),
+    tags: [...file.tags],
     present: !missingIds.has(file.fileId),
   };
   if (file.observation !== undefined) {
@@ -399,6 +428,9 @@ function toPublicFile(
   }
   if (file.source !== undefined) {
     publicFile.source = file.source;
+  }
+  if (file.note !== undefined) {
+    publicFile.note = file.note;
   }
   return publicFile;
 }
@@ -459,7 +491,11 @@ export class ProjectService {
   private readonly root: string;
   private readonly now: () => Date;
   private readonly logger: ProjectServiceLogger | undefined;
-  private readonly index: ProjectIndex;
+  private readonly injected?: PrismaClient;
+  /** 用系统默认程序打开原件；测试可注入替身避免真的弹出外部程序。 */
+  private readonly openPathWithSystem: (absolutePath: string) => Promise<void>;
+  private owned?: PrismaClient;
+  private index!: ProjectIndex;
   private files: ProjectFiles | null = null;
   private queue: Promise<void> = Promise.resolve();
 
@@ -467,7 +503,34 @@ export class ProjectService {
     this.root = options.root;
     this.now = options.now ?? ((): Date => new Date());
     this.logger = options.logger;
-    this.index = new ProjectIndex(options.prisma);
+    this.injected = options.prisma;
+    this.openPathWithSystem = options.openFile ?? openWithSystemDefault;
+  }
+
+  /** 先持锁再建库，副本缺库时直接使用本目录 JSON 恢复投影。 */
+  private async attach(files: ProjectFiles, initializing = false): Promise<void> {
+    try {
+      const database = this.injected
+        ? { prisma: this.injected, created: false }
+        : await openProjectDatabase(this.root);
+      if (!this.injected) this.owned = database.prisma;
+      this.index = new ProjectIndex(database.prisma);
+      const snapshot = this.snapshotOf(files);
+      if (initializing || database.created || (!this.injected &&
+          !(await this.index.readProject(snapshot.manifest.projectId)))) {
+        await this.tryReplaceIndex(snapshot);
+      }
+      this.files = files;
+    } catch (error) {
+      try {
+        await this.owned?.$disconnect();
+      } finally {
+        this.owned = undefined;
+        await files.close();
+      }
+      if ((error as { statusCode?: number }).statusCode === 409) throw error;
+      throw new ProjectError('CONFLICT', '无法打开项目索引，请检查目录权限与数据库完整性', 409);
+    }
   }
 
   /** 在当前队列尾部追加一个任务；任务失败不阻断后续任务。 */
@@ -507,7 +570,7 @@ export class ProjectService {
       return null;
     }
     try {
-      this.files = await ProjectFiles.open(this.root);
+      await this.attach(await ProjectFiles.open(this.root));
     } catch (error) {
       throw mapProjectFilesError(error);
     }
@@ -625,9 +688,9 @@ export class ProjectService {
       indexReady: indexStatus.indexReady,
       indexGeneration: indexStatus.indexGeneration,
       manifest: snapshot.manifest,
-      files: snapshot.files.map((file) => toPublicFile(file, snapshot.manifest, missing)),
+      files: snapshot.files.map((file) => toPublicFile(file, missing)),
       missingIds: [...snapshot.missingIds],
-      spaces: deriveSpaces(snapshot.manifest, snapshot.files),
+      spaces: deriveSpaces(snapshot.manifest, snapshot.files, snapshot.directories ?? []),
     };
   }
 
@@ -638,6 +701,7 @@ export class ProjectService {
       if (files === null) {
         return { status: 'uninitialized' } satisfies ProjectStateUninitialized;
       }
+      await this.withFiles(() => files.scanDirectories());
       return this.buildState(files);
     });
   }
@@ -663,9 +727,7 @@ export class ProjectService {
           projectId: body.projectId as string | undefined,
         }),
       );
-      this.files = files;
-      const snapshot = this.snapshotOf(files);
-      await this.tryReplaceIndex(snapshot);
+      await this.attach(files, true);
       return this.buildState(files);
     });
   }
@@ -704,20 +766,63 @@ export class ProjectService {
     return this.enqueue(async () => {
       const files = await this.requireOpened();
       const body = expectBody(rawBody);
-      assertAllowedKeys(body, ['relativePath', 'confirm', 'tagIds']);
+      assertAllowedKeys(body, ['relativePath', 'confirm', 'tags']);
       const snapshot = this.snapshotOf(files);
       await this.requireIndexReady(snapshot, 'write');
       const adopted = await this.withFiles(() =>
         files.adoptFile(body.relativePath as string, {
           confirm: body.confirm === true,
-          tagIds: body.tagIds as string[] | undefined,
+          tags: body.tags as string[] | undefined,
         }),
       );
       const afterAdopt = this.snapshotOf(files);
       await this.tryReplaceIndex(afterAdopt);
       const state = await this.buildState(files);
       const missing = new Set(state.missingIds);
-      return { state, file: toPublicFile(adopted, state.manifest, missing) };
+      return { state, file: toPublicFile(adopted, missing) };
+    });
+  }
+
+  /**
+   * 显式确认整批纳管原件：请求体只接受 relativePaths 与 confirm，必须显式 confirm: true。
+   * 整批在同一提交与恢复记录中写入，任一原件不合法则整批拒绝；成功后同步一次索引并返回完整状态。
+   */
+  adoptBatch(rawBody: unknown): Promise<AdoptBatchResponse> {
+    return this.enqueue(async () => {
+      const files = await this.requireOpened();
+      const body = expectBody(rawBody);
+      assertAllowedKeys(body, ['relativePaths', 'confirm']);
+      if (!Array.isArray(body.relativePaths)) {
+        throw invalidInput('relativePaths 必须为数组');
+      }
+      const snapshot = this.snapshotOf(files);
+      await this.requireIndexReady(snapshot, 'write');
+      await this.withFiles(() =>
+        files.adoptFiles(body.relativePaths as string[], {
+          confirm: body.confirm === true,
+          now: this.now(),
+        }),
+      );
+      const afterAdopt = this.snapshotOf(files);
+      await this.tryReplaceIndex(afterAdopt);
+      return { state: await this.buildState(files) };
+    });
+  }
+
+  /**
+   * 在原件目录下创建真实目录（支持嵌套），返回包含全部真实目录的最新状态。
+   * 只改变磁盘目录与空间视图，不修改清单与受管文件，因此不需要重建空间索引。
+   */
+  createSpace(rawBody: unknown): Promise<ProjectStateReady> {
+    return this.enqueue(async () => {
+      const files = await this.requireOpened();
+      const body = expectBody(rawBody);
+      assertAllowedKeys(body, ['path']);
+      if (typeof body.path !== 'string') {
+        throw invalidInput('目录路径必须为字符串');
+      }
+      await this.withFiles(() => files.createSpace(body.path as string));
+      return this.buildState(files);
     });
   }
 
@@ -806,10 +911,12 @@ export class ProjectService {
     return this.enqueue(async () => {
       const { snapshot, body, indexStatus } = await this.prepareLexiconWrite(rawBody, [
         'name',
+        'color',
         'expectedRevision',
       ]);
       const result = createTag(snapshot.manifest, {
         name: body.name as string,
+        color: body.color as TagColor | undefined,
         expectedRevision: body.expectedRevision as number,
         now: this.now(),
       });
@@ -825,11 +932,13 @@ export class ProjectService {
       const tagId = readPathIdentifier(tagIdRaw, '标签标识');
       const { snapshot, body, indexStatus } = await this.prepareLexiconWrite(rawBody, [
         'name',
+        'color',
         'expectedRevision',
       ]);
       const result = renameTag(snapshot.manifest, {
         tagId,
-        name: body.name as string,
+        name: body.name as string | undefined,
+        color: body.color as TagColor | undefined,
         expectedRevision: body.expectedRevision as number,
         now: this.now(),
       });
@@ -839,12 +948,12 @@ export class ProjectService {
     });
   }
 
-  /** 停用标签：保留词典项并移出所有快捷组；文件旧引用保留，读取时隐藏。 */
-  retireTag(tagIdRaw: unknown, rawBody: unknown): Promise<LexiconMutationResponse> {
+  /** 删除预设标签并从所有快捷组移出，不改动任何文件。 */
+  deleteTag(tagIdRaw: unknown, rawBody: unknown): Promise<LexiconMutationResponse> {
     return this.enqueue(async () => {
       const tagId = readPathIdentifier(tagIdRaw, '标签标识');
       const { snapshot, body, indexStatus } = await this.prepareLexiconWrite(rawBody, ['expectedRevision']);
-      const result = retireTag(snapshot.manifest, {
+      const result = deleteTag(snapshot.manifest, {
         tagId,
         expectedRevision: body.expectedRevision as number,
         now: this.now(),
@@ -957,7 +1066,7 @@ export class ProjectService {
       file: FileMetadata,
       body: Record<string, unknown>,
       now: Date,
-    ) => FileMutationExecution,
+    ) => FileMutationResult,
   ): Promise<FileTagMutationResponse> {
     return this.enqueue(async () => {
       const files = await this.requireOpened();
@@ -970,138 +1079,198 @@ export class ProjectService {
       if (file === undefined) {
         throw new ProjectError('NOT_FOUND', `文件不存在：${fileId}`, 404);
       }
-      const executed = execute(snapshot.manifest, file, body, this.now());
-      const extraTags = executed.tags === undefined ? {} : { tags: executed.tags };
-      if (!executed.outcome.changed && !executed.manifestChanged) {
-        const missing = new Set(snapshot.missingIds);
-        return {
-          manifest: snapshot.manifest,
-          manifestChanged: false,
-          file: toPublicFile(file, snapshot.manifest, missing),
-          changed: false,
-          ...extraTags,
-          indexReady: indexStatus.indexReady,
-          indexGeneration: indexStatus.indexGeneration,
-        };
-      }
-      const request: ProjectCommitRequest = {};
-      if (executed.manifestChanged) {
-        request.manifest = executed.manifest;
-      }
-      if (executed.outcome.changed) {
-        request.files = [executed.outcome.file];
-      }
-      const committed = await this.commitAndSync(request);
-      const finalSnapshot = committed.snapshot;
-      const updatedFile = finalSnapshot.files.find((item) => item.fileId === fileId) ?? executed.outcome.file;
-      const missing = new Set(finalSnapshot.missingIds);
+      const outcome = execute(snapshot.manifest, file, body, this.now());
+      const result = outcome.changed
+        ? await this.commitAndSync({ files: [outcome.file] })
+        : { snapshot, ...indexStatus };
       return {
-        manifest: finalSnapshot.manifest,
-        manifestChanged: executed.manifestChanged,
-        file: toPublicFile(updatedFile, finalSnapshot.manifest, missing),
-        changed: executed.outcome.changed,
-        ...extraTags,
-        indexReady: committed.indexReady,
-        indexGeneration: committed.indexGeneration,
+        manifest: result.snapshot.manifest,
+        manifestChanged: false,
+        file: toPublicFile(outcome.file, new Set(result.snapshot.missingIds)),
+        changed: outcome.changed,
+        indexReady: result.indexReady,
+        indexGeneration: result.indexGeneration,
       };
     });
   }
 
-  /** 向文件追加标签。 */
+  /** 追加标签。 */
   appendFileTags(fileIdRaw: unknown, rawBody: unknown): Promise<FileTagMutationResponse> {
     return this.runFileMutation(
       fileIdRaw,
       rawBody,
-      ['tagIds', 'expectedManifestRevision', 'expectedFileRevision'],
-      (manifest, file, body, now) => ({
-        outcome: assignTagsToFile(manifest, file, {
-          tagIds: body.tagIds as string[],
-          expectedManifestRevision: body.expectedManifestRevision as number,
-          expectedFileRevision: body.expectedFileRevision as number,
-          now,
-        }),
-        manifest,
-        manifestChanged: false,
+      ['tags', 'expectedManifestRevision', 'expectedFileRevision'],
+      (manifest, file, body, now) => assignTagsToFile(manifest, file, {
+        tags: body.tags as string[],
+        expectedManifestRevision: body.expectedManifestRevision as number,
+        expectedFileRevision: body.expectedFileRevision as number,
+        now,
       }),
     );
   }
 
-  /** 从文件移除标签。 */
+  /** 按名称移除标签。 */
   removeFileTags(fileIdRaw: unknown, rawBody: unknown): Promise<FileTagMutationResponse> {
     return this.runFileMutation(
       fileIdRaw,
       rawBody,
-      ['tagIds', 'expectedManifestRevision', 'expectedFileRevision'],
-      (manifest, file, body, now) => ({
-        outcome: removeTagsFromFile(manifest, file, {
-          tagIds: body.tagIds as string[],
-          expectedManifestRevision: body.expectedManifestRevision as number,
-          expectedFileRevision: body.expectedFileRevision as number,
-          now,
-        }),
-        manifest,
-        manifestChanged: false,
+      ['tags', 'expectedManifestRevision', 'expectedFileRevision'],
+      (manifest, file, body, now) => removeTagsFromFile(manifest, file, {
+        tags: body.tags as string[],
+        expectedManifestRevision: body.expectedManifestRevision as number,
+        expectedFileRevision: body.expectedFileRevision as number,
+        now,
       }),
     );
   }
 
-  /** 用给定在用标签集合整体替换文件标签。 */
+  /** 整体替换标签，空数组表示清空。 */
   replaceFileTags(fileIdRaw: unknown, rawBody: unknown): Promise<FileTagMutationResponse> {
     return this.runFileMutation(
       fileIdRaw,
       rawBody,
-      ['tagIds', 'expectedManifestRevision', 'expectedFileRevision'],
-      (manifest, file, body, now) => ({
-        outcome: setFileTags(manifest, file, {
-          tagIds: body.tagIds as string[],
-          expectedManifestRevision: body.expectedManifestRevision as number,
-          expectedFileRevision: body.expectedFileRevision as number,
-          now,
-        }),
-        manifest,
-        manifestChanged: false,
+      ['tags', 'expectedManifestRevision', 'expectedFileRevision'],
+      (manifest, file, body, now) => setFileTags(manifest, file, {
+        tags: body.tags as string[],
+        expectedManifestRevision: body.expectedManifestRevision as number,
+        expectedFileRevision: body.expectedFileRevision as number,
+        now,
       }),
     );
   }
 
-  /** 按标签名给文件赋标：同名在用标签复用，缺失名称新建并单独推进清单修订。 */
+  /** 修改文件备注：只核对文件修订；空备注清除字段，内容未变化时不推进修订。 */
+  setFileNote(fileIdRaw: unknown, rawBody: unknown): Promise<FileTagMutationResponse> {
+    return this.runFileMutation(
+      fileIdRaw,
+      rawBody,
+      ['note', 'expectedFileRevision'],
+      (manifest, file, body, now) => setFileNote(manifest, file, {
+        note: body.note as string,
+        expectedFileRevision: body.expectedFileRevision as number,
+        now,
+      }),
+    );
+  }
+
+  /** 手输标签不向预设库新增条目。 */
   assignFileTagNames(fileIdRaw: unknown, rawBody: unknown): Promise<FileTagMutationResponse> {
     return this.runFileMutation(
       fileIdRaw,
       rawBody,
       ['names', 'expectedManifestRevision', 'expectedFileRevision'],
-      (manifest, file, body, now) => {
-        const result = assignTagNamesToFile(manifest, file, {
-          names: body.names as string[],
-          expectedManifestRevision: body.expectedManifestRevision as number,
-          expectedFileRevision: body.expectedFileRevision as number,
-          now,
-        });
-        return {
-          outcome: { file: result.file, changed: result.fileChanged },
-          manifest: result.manifest,
-          manifestChanged: result.manifestChanged,
-          tags: result.tags,
-        };
-      },
+      (manifest, file, body, now) => assignTagNamesToFile(manifest, file, {
+        names: body.names as string[],
+        expectedManifestRevision: body.expectedManifestRevision as number,
+        expectedFileRevision: body.expectedFileRevision as number,
+        now,
+      }),
     );
   }
 
-  /** 按快捷组给文件赋标：组内标签展开为独立标签写入，后续组变化不影响已有赋标。 */
+  /** 按组内顺序展开名称，文件不记录组标识。 */
   assignFileGroup(fileIdRaw: unknown, rawBody: unknown): Promise<FileTagMutationResponse> {
     return this.runFileMutation(
       fileIdRaw,
       rawBody,
       ['groupId', 'expectedManifestRevision', 'expectedFileRevision'],
-      (manifest, file, body, now) => ({
-        outcome: assignGroupToFile(manifest, file, {
-          groupId: body.groupId as string,
-          expectedManifestRevision: body.expectedManifestRevision as number,
-          expectedFileRevision: body.expectedFileRevision as number,
-          now,
+      (manifest, file, body, now) => assignGroupToFile(manifest, file, {
+        groupId: body.groupId as string,
+        expectedManifestRevision: body.expectedManifestRevision as number,
+        expectedFileRevision: body.expectedFileRevision as number,
+        now,
+      }),
+    );
+  }
+
+  /**
+   * 重命名原件：只改文件名与文件元数据，保留文件标识、标签、备注与来源，成功后同步索引。
+   * 请求体只接受 name 与 expectedRevision；name 是单个完整文件名，不改变所在目录。
+   */
+  renameFile(fileIdRaw: unknown, rawBody: unknown): Promise<FileTagMutationResponse> {
+    return this.enqueue(async () => {
+      const files = await this.requireOpened();
+      const fileId = readPathIdentifier(fileIdRaw, '文件标识');
+      const body = expectBody(rawBody);
+      assertAllowedKeys(body, ['name', 'expectedRevision']);
+      if (typeof body.name !== 'string') {
+        throw invalidInput('文件名称必须为字符串');
+      }
+      const expectedRevision = readExpectedFileRevision(body.expectedRevision);
+      const snapshot = this.snapshotOf(files);
+      const indexStatus = await this.requireIndexReady(snapshot, 'write');
+      const renamed = await this.withFiles(() =>
+        files.renameFile(fileId, body.name as string, {
+          expectedRevision,
+          now: this.now(),
         }),
-        manifest,
+      );
+      if (!renamed.changed) {
+        return {
+          manifest: snapshot.manifest,
+          manifestChanged: false,
+          file: toPublicFile(renamed.file, new Set(snapshot.missingIds)),
+          changed: false,
+          indexReady: indexStatus.indexReady,
+          indexGeneration: indexStatus.indexGeneration,
+        };
+      }
+      const afterRename = this.snapshotOf(files);
+      const indexAfter = await this.tryReplaceIndex(afterRename);
+      return {
+        manifest: afterRename.manifest,
         manifestChanged: false,
+        file: toPublicFile(renamed.file, new Set(afterRename.missingIds)),
+        changed: true,
+        indexReady: indexAfter.indexReady,
+        indexGeneration: indexAfter.indexGeneration,
+      };
+    });
+  }
+
+  /**
+   * 永久删除在线原件、逐文件元数据与缩略图缓存；缺失原件或路径冲突时拒绝，不删除元数据。
+   * 请求体只接受 expectedRevision；成功后整体替换关系投影并返回被删除文件标识与索引状态。
+   */
+  deleteFile(fileIdRaw: unknown, rawBody: unknown): Promise<FileDeleteResponse> {
+    return this.enqueue(async () => {
+      const files = await this.requireOpened();
+      const fileId = readPathIdentifier(fileIdRaw, '文件标识');
+      const body = expectBody(rawBody);
+      assertAllowedKeys(body, ['expectedRevision']);
+      const expectedRevision = readExpectedFileRevision(body.expectedRevision);
+      const snapshot = this.snapshotOf(files);
+      await this.requireIndexReady(snapshot, 'write');
+      const removed = await this.withFiles(() =>
+        files.deleteFile(fileId, { expectedRevision }),
+      );
+      const afterDelete = this.snapshotOf(files);
+      const indexStatus = await this.tryReplaceIndex(afterDelete);
+      return {
+        manifest: afterDelete.manifest,
+        manifestChanged: false,
+        fileId: removed.fileId,
+        deleted: true,
+        indexReady: indexStatus.indexReady,
+        indexGeneration: indexStatus.indexGeneration,
+      };
+    });
+  }
+
+  /**
+   * 只重排文件当前已有标签的先后顺序：tags 必须恰好是当前文件标签集合的一个排列，
+   * 不允许新增、缺失、重复或改写写法；expectedRevision 为文件修订号，清单修订取当前快照。
+   */
+  reorderFileTags(fileIdRaw: unknown, rawBody: unknown): Promise<FileTagMutationResponse> {
+    return this.runFileMutation(
+      fileIdRaw,
+      rawBody,
+      ['tags', 'expectedRevision'],
+      (manifest, file, body, now) => reorderFileTags(manifest, file, {
+        tags: body.tags as string[],
+        expectedManifestRevision: manifest.revision,
+        expectedFileRevision: readExpectedFileRevision(body.expectedRevision),
+        now,
       }),
     );
   }
@@ -1138,103 +1307,36 @@ export class ProjectService {
     return displayNames;
   }
 
-  /** 把批量赋标的目标解析为在用标签标识集合；按名称赋标时顺带在内存中规划新标签。 */
-  private resolveBatchTarget(
-    manifest: ProjectManifest,
-    rawTarget: unknown,
-  ): { target: ResolvedBatchTarget; nextManifest: ProjectManifest; targetTagIds: string[] } {
+  /** 批量操作只解析一次目标；即使没有可写文件，也拒绝非法输入。 */
+  private resolveBatchTarget(manifest: ProjectManifest, rawTarget: unknown): string[] {
     const target = expectObject(rawTarget, '赋标目标必须为对象');
-    const kind = target.kind;
-    if (kind === 'tags') {
-      assertAllowedKeys(target, ['kind', 'tagIds']);
-      const rawTagIds = target.tagIds;
-      if (!Array.isArray(rawTagIds)) {
-        throw invalidInput('tagIds 必须为字符串数组');
-      }
-      const tagIds = new Set<string>();
-      for (const rawTagId of rawTagIds) {
-        if (typeof rawTagId !== 'string' || rawTagId.trim() === '') {
-          throw invalidInput('tagIds 必须为非空字符串数组');
-        }
-        const tagId = rawTagId.trim().toLowerCase();
-        const tag = manifest.tags.find((item) => item.id === tagId);
-        if (tag === undefined) {
-          throw new ProjectError('NOT_FOUND', `标签不存在：${tagId}`, 404);
-        }
-        if (tag.retired) {
-          throw new TagOperationError('TAG_RETIRED', `标签「${tag.name}」已停用，不能用于新的操作`);
-        }
-        tagIds.add(tag.id);
-      }
-      return {
-        target: { tagIds, manifestChangedDuringResolve: false },
-        nextManifest: manifest,
-        targetTagIds: [...tagIds],
-      };
-    }
-    if (kind === 'group') {
-      assertAllowedKeys(target, ['kind', 'groupId']);
-      if (typeof target.groupId !== 'string' || target.groupId.trim() === '') {
-        throw invalidInput('快捷组标识必须为非空字符串');
-      }
-      const groupId = target.groupId.trim().toLowerCase();
-      const group = manifest.groups.find((item) => item.id === groupId);
-      if (group === undefined) {
-        throw new ProjectError('NOT_FOUND', `快捷组不存在：${groupId}`, 404);
-      }
-      const activeIds = new Set(manifest.tags.filter((tag) => !tag.retired).map((tag) => tag.id));
-      const tagIds = group.tagIds.filter((id) => activeIds.has(id));
-      return {
-        target: { tagIds: new Set(tagIds), manifestChangedDuringResolve: false },
-        nextManifest: manifest,
-        targetTagIds: tagIds,
-      };
-    }
-    if (kind === 'names') {
+    if (target.kind === 'names') {
       assertAllowedKeys(target, ['kind', 'names']);
-      const displayNames = this.readTagDisplayNames(target.names);
-      const createdTags: Tag[] = [];
-      const tagIds = new Set<string>();
-      const timestamp = this.now();
-      for (const displayName of displayNames) {
-        const existing = findActiveTagByName(manifest, displayName);
-        if (existing !== undefined) {
-          tagIds.add(existing.id);
-          continue;
-        }
-        // 同一批新增的标签算作清单的一次内容变化，只推进一个修订号。
-        const created: Tag = { id: randomUUID(), name: displayName, retired: false };
-        createdTags.push(created);
-        tagIds.add(created.id);
-      }
-      const manifestChanged = createdTags.length > 0;
-      const nextManifest: ProjectManifest = manifestChanged
-        ? {
-            ...manifest,
-            revision: manifest.revision + 1,
-            updatedAt: timestamp.toISOString(),
-            tags: [...manifest.tags, ...createdTags],
-          }
-        : manifest;
-      return {
-        target: { tagIds, manifestChangedDuringResolve: manifestChanged },
-        nextManifest,
-        targetTagIds: [...tagIds],
-      };
+      return this.readTagDisplayNames(target.names);
     }
-    throw invalidInput('赋标目标的 kind 必须为 tags、names 或 group');
+    if (target.kind !== 'group') {
+      throw invalidInput('赋标目标必须为名称列表或快捷组');
+    }
+    assertAllowedKeys(target, ['kind', 'groupId']);
+    const groupId = readPathIdentifier(target.groupId, '快捷组标识');
+    const group = manifest.groups.find((item) => item.id === groupId);
+    if (!group) {
+      throw new ProjectError('NOT_FOUND', '快捷组不存在', 404);
+    }
+    const presets = new Map(manifest.tags.map((tag) => [tag.id, tag.name]));
+    return group.tagIds.map((id) => {
+      const name = presets.get(id);
+      if (!name) throw invalidInput('快捷组包含不存在的预设');
+      return name;
+    });
   }
 
-  /**
-   * 批量赋标：先核对清单修订与目标合法性；按名称新建的词典项先单独保存，
-   * 再逐个文件提交并逐次同步索引。每个文件独立给出 completed/conflict/unprocessed，
-   * 不承诺整批原子成功；索引同步失败后剩余文件标记为 unprocessed。
-   */
+  /** 先跳过修订冲突，再将有效变更写入同一恢复记录；整批只更新一次索引。 */
   assignBatch(rawBody: unknown): Promise<BatchAssignmentResponse> {
     return this.enqueue(async () => {
       const files = await this.requireOpened();
       const body = expectBody(rawBody);
-      assertAllowedKeys(body, ['expectedManifestRevision', 'target', 'files']);
+      assertAllowedKeys(body, ['expectedManifestRevision', 'target', 'files', 'mode']);
       const snapshot = this.snapshotOf(files);
       const initialIndex = await this.requireIndexReady(snapshot, 'write');
 
@@ -1277,44 +1379,19 @@ export class ProjectService {
         fileRequests.push({ fileId, expectedFileRevision: item.expectedFileRevision });
       }
 
-      const resolved = this.resolveBatchTarget(snapshot.manifest, body.target);
-      let workingManifest = resolved.nextManifest;
-      const manifestChanged = resolved.target.manifestChangedDuringResolve;
-      const targetTagIds = resolved.targetTagIds;
-      const results: BatchFileResult[] = [];
-      let indexStatus: IndexStatus = initialIndex;
-
-      if (manifestChanged) {
-        const committed = await this.commitAndSync({ manifest: workingManifest });
-        workingManifest = committed.snapshot.manifest;
-        indexStatus = { indexReady: committed.indexReady, indexGeneration: committed.indexGeneration };
-        if (!committed.indexReady) {
-          for (const request of fileRequests) {
-            results.push({
-              fileId: request.fileId,
-              status: 'unprocessed',
-              code: 'INDEX_UNAVAILABLE',
-              message: MESSAGE_INDEX_UNAVAILABLE_FILE,
-            });
-          }
-          return {
-            manifest: committed.snapshot.manifest,
-            manifestChanged: true,
-            results,
-            indexReady: indexStatus.indexReady,
-            indexGeneration: indexStatus.indexGeneration,
-          };
-        }
+      const mode = body.mode === undefined ? 'append' : body.mode;
+      if (mode !== 'append' && mode !== 'remove' && mode !== 'replace') {
+        throw invalidInput('请选择追加、移除或替换标签');
       }
-
+      const mutate = { append: assignTagsToFile, remove: removeTagsFromFile, replace: setFileTags }[mode];
+      const tags = this.resolveBatchTarget(snapshot.manifest, body.target);
+      const byId = new Map(snapshot.files.map((file) => [file.fileId, file]));
+      const missing = new Set(snapshot.missingIds);
+      const results: BatchFileResult[] = [];
+      const changedFiles: FileMetadata[] = [];
       const timestamp = this.now();
-      for (let index = 0; index < fileRequests.length; index += 1) {
-        const request = fileRequests[index];
-        if (request === undefined) {
-          continue;
-        }
-        const currentSnapshot = this.snapshotOf(files);
-        const file = currentSnapshot.files.find((item) => item.fileId === request.fileId);
+      for (const request of fileRequests) {
+        const file = byId.get(request.fileId);
         if (file === undefined) {
           results.push({
             fileId: request.fileId,
@@ -1326,9 +1403,9 @@ export class ProjectService {
         }
         let outcome: FileMutationResult;
         try {
-          outcome = assignTagsToFile(workingManifest, file, {
-            tagIds: targetTagIds,
-            expectedManifestRevision: workingManifest.revision,
+          outcome = mutate(snapshot.manifest, file, {
+            tags,
+            expectedManifestRevision,
             expectedFileRevision: request.expectedFileRevision,
             now: timestamp,
           });
@@ -1344,65 +1421,20 @@ export class ProjectService {
           }
           throw error;
         }
-        if (!outcome.changed) {
-          const missing = new Set(currentSnapshot.missingIds);
-          results.push({
-            fileId: request.fileId,
-            status: 'completed',
-            changed: false,
-            file: toPublicFile(file, workingManifest, missing),
-          });
-          continue;
-        }
-        try {
-          const committed = await this.commitAndSync({ files: [outcome.file] });
-          const finalSnapshot = committed.snapshot;
-          workingManifest = finalSnapshot.manifest;
-          indexStatus = { indexReady: committed.indexReady, indexGeneration: committed.indexGeneration };
-          const updatedFile =
-            finalSnapshot.files.find((item) => item.fileId === request.fileId) ?? outcome.file;
-          const missing = new Set(finalSnapshot.missingIds);
-          results.push({
-            fileId: request.fileId,
-            status: 'completed',
-            changed: true,
-            file: toPublicFile(updatedFile, workingManifest, missing),
-          });
-          if (!committed.indexReady) {
-            for (const remaining of fileRequests.slice(index + 1)) {
-              results.push({
-                fileId: remaining.fileId,
-                status: 'unprocessed',
-                code: 'INDEX_UNAVAILABLE',
-                message: MESSAGE_INDEX_UNAVAILABLE_FILE,
-              });
-            }
-            break;
-          }
-        } catch (error) {
-          const mapped = mapProjectFilesError(error);
-          if (mapped instanceof ProjectError && mapped.statusCode >= 400 && mapped.statusCode < 500) {
-            results.push({
-              fileId: request.fileId,
-              status: 'conflict',
-              code: mapped.code,
-              message: mapped.message,
-            });
-            continue;
-          }
-          this.logger?.error({ err: error }, '批量赋标提交失败');
-          results.push({
-            fileId: request.fileId,
-            status: 'unprocessed',
-            code: 'COMMIT_FAILED',
-            message: '文件保存失败，请稍后重试',
-          });
-        }
+        if (outcome.changed) changedFiles.push(outcome.file);
+        results.push({
+          fileId: request.fileId,
+          status: 'completed',
+          changed: outcome.changed,
+          file: toPublicFile(outcome.file, missing),
+        });
       }
-
+      const indexStatus = changedFiles.length === 0
+        ? initialIndex
+        : await this.commitAndSync({ files: changedFiles });
       return {
-        manifest: workingManifest,
-        manifestChanged,
+        manifest: snapshot.manifest,
+        manifestChanged: false,
         results,
         indexReady: indexStatus.indexReady,
         indexGeneration: indexStatus.indexGeneration,
@@ -1411,16 +1443,29 @@ export class ProjectService {
   }
 
   /**
-   * 在关系投影上执行条件树检索。请求体可给 `query`（条件树或 null）与可选 `space`
-   * （空间路径）；`space` 由服务端附加为必须同时满足的条件，然后重新校验完整条件树。
+   * 在关系投影上执行条件树检索。请求体可给 `query`（条件树或 null）、可选 `space`
+   * （目录范围，含自身与全部后代；省略、空串或 `/` 为根目录，返回全部文件）与可选 `untagged`
+   * （true 时只返回无标签文件，与查询和目录范围取交集），并支持排序与偏移跳页。
    */
   query(rawBody: unknown): Promise<ProjectQueryResponse> {
     return this.enqueue(async () => {
       const files = await this.requireOpened();
       const body = expectBody(rawBody);
-      assertAllowedKeys(body, ['query', 'space', 'limit', 'anchor']);
+      assertAllowedKeys(body, [
+        'query',
+        'space',
+        'untagged',
+        'limit',
+        'anchor',
+        'offset',
+        'sortBy',
+        'sortOrder',
+      ]);
       if (body.space !== undefined && typeof body.space !== 'string') {
-        throw invalidInput('空间参数必须为字符串');
+        throw invalidInput('目录参数必须为字符串');
+      }
+      if (body.untagged !== undefined && typeof body.untagged !== 'boolean') {
+        throw invalidInput('无标签筛选必须为布尔值');
       }
       const snapshot = this.snapshotOf(files);
       const indexCheck = await this.requireIndexReady(snapshot, 'query');
@@ -1431,28 +1476,22 @@ export class ProjectService {
         throw new ProjectError('INDEX_UNAVAILABLE', MESSAGE_INDEX_UNAVAILABLE_QUERY, 409);
       }
 
-      let queryTree: unknown = body.query === undefined ? null : body.query;
-      if (body.space !== undefined) {
-        const spaceNode: QueryNode = { kind: 'space', value: body.space };
-        if (queryTree === null) {
-          queryTree = spaceNode;
-        } else {
-          queryTree = { kind: 'and', children: [spaceNode, queryTree as QueryNode] } satisfies QueryNode;
-        }
-      }
+      const queryTree: unknown = body.query === undefined ? null : body.query;
 
       const page = searchFiles(searchSnapshot, {
         projectId,
         query: queryTree,
+        space: body.space as string | undefined,
+        untagged: body.untagged as boolean | undefined,
         limit: body.limit as number | undefined,
         anchor: body.anchor as SearchAnchor | undefined,
+        offset: body.offset as number | undefined,
+        sortBy: body.sortBy as SearchSortBy | undefined,
+        sortOrder: body.sortOrder as SearchSortOrder | undefined,
       });
 
       const missing = new Set(snapshot.missingIds);
       const fileById = new Map(snapshot.files.map((file) => [file.fileId, file]));
-      const activeTagNames = new Map(
-        snapshot.manifest.tags.filter((tag) => !tag.retired).map((tag) => [tag.id, tag.name]),
-      );
       const items: ProjectQueryItem[] = page.items.map((item: SearchResultItem) => {
         const file = fileById.get(item.fileId);
         return {
@@ -1466,8 +1505,7 @@ export class ProjectService {
           modifiedAt: file?.observation?.modifiedAt ?? null,
           present: file !== undefined && !missing.has(file.fileId),
           previewable: item.previewable,
-          tagIds: [...item.tagIds],
-          tags: item.tagIds.map((tagId) => ({ id: tagId, name: activeTagNames.get(tagId) ?? '' })),
+          tags: [...(file?.tags ?? [])],
         };
       });
 
@@ -1523,6 +1561,54 @@ export class ProjectService {
     });
   }
 
+  /**
+   * 用系统默认程序打开项目内的原件。
+   * 与预览共用项目、文件身份与安全路径核对，不接受客户端路径；
+   * 只把打开请求交给系统，响应不包含原件绝对路径。
+   */
+  openFile(fileIdRaw: unknown): Promise<{ opened: true }> {
+    return this.enqueue(async () => {
+      const files = await this.requireOpened();
+      const fileId = readPathIdentifier(fileIdRaw, '文件标识');
+      const snapshot = this.snapshotOf(files);
+      const target = await resolveProjectOriginal({
+        root: this.root,
+        projectId: snapshot.manifest.projectId,
+        snapshot,
+        fileId,
+      });
+      if (!canOpenDocument(target.relativePath)) {
+        throw new ProjectError('CONFLICT', '仅支持用系统默认程序打开常用文档和媒体文件', 409);
+      }
+      try {
+        await this.openPathWithSystem(target.absolutePath);
+      } catch (error) {
+        this.logger?.error({ fileId }, '调用系统默认程序打开原件失败');
+        throw new ProjectError('CONFLICT', '无法用系统默认程序打开这个文件', 409);
+      }
+      return { opened: true };
+    });
+  }
+
+  /**
+   * 仅服务端内部使用的桌面原件解析：按当前项目快照与预览共用的安全路径核对定位原件，
+   * 返回绝对路径与相对路径供桌面主进程经受限 IPC 使用；不暴露为 HTTP 路由。
+   */
+  resolveDesktopFile(fileIdRaw: unknown): Promise<{ absolutePath: string; relativePath: string }> {
+    return this.enqueue(async () => {
+      const files = await this.requireOpened();
+      const fileId = readPathIdentifier(fileIdRaw, '文件标识');
+      const snapshot = this.snapshotOf(files);
+      const located = await resolveProjectOriginal({
+        root: this.root,
+        projectId: snapshot.manifest.projectId,
+        snapshot,
+        fileId,
+      });
+      return { absolutePath: located.absolutePath, relativePath: located.relativePath };
+    });
+  }
+
   /** 关闭项目：等待队列中的操作结束，再释放写锁；可由应用关闭钩子调用。 */
   close(): Promise<void> {
     return this.enqueue(async () => {
@@ -1530,7 +1616,12 @@ export class ProjectService {
       this.files = null;
       if (files !== null) {
         try {
-          await files.close();
+          try {
+            await this.owned?.$disconnect();
+          } finally {
+            this.owned = undefined;
+            await files.close();
+          }
         } catch {
           // 关闭失败不阻断应用退出；目录层已在内部记录不可继续使用的状态。
         }

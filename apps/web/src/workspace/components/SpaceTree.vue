@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /**
- * 空间树：把示例里的空间路径整理成一棵可折叠的目录树。
- * 根行代表「全部空间」，选中后取消空间范围。
+ * 目录树：每个节点的文件数包含所有子目录，根目录覆盖整个项目。
  */
 import { computed, ref } from 'vue';
+import AppIcon from '../../components/AppIcon.vue';
 import { ROOT_SPACE_PATH } from '../constants';
 import type { SpaceNode } from '../types';
 
@@ -11,14 +11,16 @@ import type { SpaceNode } from '../types';
 const INDENT_PER_LEVEL = 14;
 
 const props = defineProps<{
-  /** 空间树的根节点。 */
+  /** 目录树的根节点。 */
   node: SpaceNode;
-  /** 当前空间范围；null 表示全部空间。 */
+  /** 当前目录范围；null 表示全部目录。 */
   selectedSpace: string | null;
+  addSpace: (path: string) => Promise<boolean>;
+  busy: boolean;
 }>();
 
 const emit = defineEmits<{
-  /** 选中某个空间；null 表示回到全部空间。 */
+  /** 选中某个目录；null 表示回到全部目录。 */
   select: [path: string | null];
 }>();
 
@@ -27,7 +29,7 @@ const collapsedPaths = ref<Set<string>>(new Set());
 
 /** 树里的一行。 */
 interface SpaceRow {
-  /** 空间路径。 */
+  /** 目录路径。 */
   path: string;
   /** 显示名。 */
   name: string;
@@ -46,7 +48,7 @@ function flatten(node: SpaceNode, depth: number, rows: SpaceRow[]): void {
   const collapsed = collapsedPaths.value.has(node.path);
   rows.push({
     path: node.path,
-    name: node.name,
+    name: node.path === ROOT_SPACE_PATH ? '根目录' : node.name,
     depth,
     fileCount: node.fileCount,
     hasChildren: node.children.length > 0,
@@ -79,21 +81,47 @@ function toggleCollapsed(path: string): void {
 
 /** 这一行是否是当前范围。 */
 function isCurrent(path: string): boolean {
-  return path === ROOT_SPACE_PATH ? props.selectedSpace === null : props.selectedSpace === path;
+  return (props.selectedSpace ?? ROOT_SPACE_PATH) === path;
 }
 
-/** 选中这一行；根行回到全部空间。 */
-function select(path: string): void {
-  emit('select', path === ROOT_SPACE_PATH ? null : path);
+/** 打开表单时固定父目录，避免选中项切换导致误建。 */
+const parent = ref<string | null>(null);
+const name = ref('');
+async function create(): Promise<void> {
+  const leaf = name.value.trim();
+  if (!leaf || parent.value === null || props.busy) return;
+  const path = parent.value ? `${parent.value}/${leaf}` : leaf;
+  if (await props.addSpace(path)) {
+    for (const key of collapsedPaths.value) {
+      if (!key || path.startsWith(`${key}/`)) collapsedPaths.value.delete(key);
+    }
+    parent.value = null;
+    name.value = '';
+  }
 }
 </script>
 
 <template>
-  <section class="space-tree" aria-label="空间">
-    <h2 class="space-tree__title">空间</h2>
+  <section class="space-tree side-section" aria-label="目录">
+    <header class="side-section__head">
+      <AppIcon name="folder" :size="14" />
+      <h2 class="side-section__title">目录</h2>
+      <button class="th-btn th-btn--ghost th-btn--sm" :disabled="busy"
+        @click="parent = selectedSpace ?? ''; name = ''"><AppIcon name="plus" :size="13" />新建目录</button>
+    </header>
+    <form v-if="parent !== null" class="create-space" @submit.prevent="create" @keydown.esc="parent = null">
+      <span>上级：{{ parent || '根目录' }}</span>
+      <input v-model="name" class="th-input" aria-label="目录名称" placeholder="目录名称" autocomplete="off" spellcheck="false" />
+      <div><button class="th-btn th-btn--primary th-btn--sm" :disabled="busy || !name.trim()">创建</button>
+        <button class="th-btn th-btn--ghost th-btn--sm" type="button" @click="parent = null">取消</button></div>
+    </form>
     <ul class="space-tree__list">
       <li v-for="row in rows" :key="row.path" class="space-tree__item">
-        <div class="space-tree__row" :style="{ paddingInlineStart: `${row.depth * INDENT_PER_LEVEL}px` }">
+        <div
+          class="space-tree__row"
+          :style="{ paddingInlineStart: `${row.depth * INDENT_PER_LEVEL}px` }"
+          :class="{ 'is-current': isCurrent(row.path), 'is-root': row.depth === 0 }"
+        >
           <button
             v-if="row.hasChildren"
             type="button"
@@ -102,7 +130,7 @@ function select(path: string): void {
             :aria-label="row.collapsed ? `展开「${row.name}」` : `折叠「${row.name}」`"
             @click="toggleCollapsed(row.path)"
           >
-            {{ row.collapsed ? '▸' : '▾' }}
+            <AppIcon :name="row.collapsed ? 'chevron-right' : 'chevron-down'" :size="12" />
           </button>
           <span v-else class="space-tree__toggle space-tree__toggle--empty" aria-hidden="true"></span>
           <button
@@ -110,8 +138,15 @@ function select(path: string): void {
             class="space-tree__name"
             :class="{ 'is-current': isCurrent(row.path) }"
             :aria-current="isCurrent(row.path) ? 'true' : undefined"
-            @click="select(row.path)"
+            :title="row.path || '根目录'"
+            @click="emit('select', row.path)"
           >
+            <span class="space-tree__icon" aria-hidden="true">
+              <AppIcon
+                :name="row.depth === 0 ? 'library' : row.collapsed ? 'folder' : 'folder-open'"
+                :size="15"
+              />
+            </span>
             <span class="space-tree__label">{{ row.name }}</span>
             <span class="space-tree__count">{{ row.fileCount }}</span>
           </button>
@@ -122,13 +157,8 @@ function select(path: string): void {
 </template>
 
 <style scoped>
-.space-tree__title {
-  margin: 0 0 8px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ws-color-muted);
-}
-
+.create-space { display: grid; gap: 6px; padding: 8px; font-size: 12px; overflow-wrap: anywhere; }
+.create-space input { min-width: 0; }
 .space-tree__list {
   margin: 0;
   padding: 0;
@@ -138,25 +168,30 @@ function select(path: string): void {
 .space-tree__row {
   display: flex;
   align-items: center;
-  gap: 2px;
-  border-radius: var(--ws-radius-sm);
+  gap: 0;
+  border-radius: var(--th-radius-sm);
 }
 
 .space-tree__row:hover {
-  background: var(--ws-color-surface-muted);
+  background: var(--th-nav-hover);
 }
 
 .space-tree__toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
-  width: 20px;
-  height: 24px;
+  width: 18px;
+  height: 28px;
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--ws-color-muted);
-  font-size: 12px;
-  line-height: 1;
+  color: var(--th-text-faint);
   cursor: pointer;
+}
+
+.space-tree__toggle:hover {
+  color: var(--th-text);
 }
 
 .space-tree__toggle--empty {
@@ -168,26 +203,39 @@ function select(path: string): void {
   display: flex;
   flex: 1;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
-  padding: 4px 8px;
+  height: 28px;
+  padding-inline-end: 8px;
   border: 0;
-  border-radius: var(--ws-radius-sm);
+  border-radius: var(--th-radius-sm);
   background: transparent;
-  color: inherit;
+  color: var(--th-text);
   font: inherit;
+  font-size: 13px;
   text-align: start;
   cursor: pointer;
 }
 
 .space-tree__name.is-current {
-  background: var(--ws-color-accent-soft);
-  color: var(--ws-color-accent);
+  background: var(--th-accent-soft);
+  color: var(--th-accent-strong);
   font-weight: 600;
 }
 
+.space-tree__icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--th-text-faint);
+}
+
+.space-tree__row.is-current .space-tree__icon,
+.space-tree__name.is-current .space-tree__icon {
+  color: var(--th-accent);
+}
+
 .space-tree__label {
+  flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -195,8 +243,12 @@ function select(path: string): void {
 
 .space-tree__count {
   flex: none;
-  color: var(--ws-color-muted);
-  font-size: 12px;
+  color: var(--th-text-faint);
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
+}
+
+.space-tree__name.is-current .space-tree__count {
+  color: var(--th-accent-strong);
 }
 </style>

@@ -1,19 +1,25 @@
 <script setup lang="ts">
 /**
- * 应用根组件：顶栏显示应用名与后端连接状态，主体是工作台页面。
+ * 应用根组件：顶栏显示品牌，主体是工作台页面，设置面板挂在根部供各页面打开。
  *
- * 连接状态分三种：
- * - 普通浏览器：没有桌面桥接，走相对 `/api`，失败显示「后端未连接」。
+ * 服务状态只在不可用时提示，正常时不显示任何状态标签：
+ * - 普通浏览器：没有桌面桥接，走相对 `/api`，失败显示暂时无法连接。
  * - Electron 开发态：每次检查都重新向预加载桥接取本机后端端口；端口为空、非十进制或调用失败
- *   都显示「本机后端未就绪或已退出」，并提供重试，绝不回退到相对 `/api`。
- * - 已连通：显示后端返回的应用名与状态。
+ *   都视为暂时不可用，并提供重试，绝不回退到相对 `/api`。
  *
  * 健康检查不受项目访问密钥影响，这里不附带任何凭据。
  */
 import { computed, onMounted, ref } from 'vue';
 import { APP_NAME, type HealthInfo } from '@tag-haven/shared';
-import { ApiNotReadyError, probeDesktopBridge, requestApi } from './api/client';
+import { ApiNotReadyError, requestApi } from './api/client';
+import AppIcon from './components/AppIcon.vue';
+import SettingsView from './components/SettingsView.vue';
 import WorkspaceView from './components/WorkspaceView.vue';
+import { initAppearance } from './styles/appearance';
+import './styles/theme.css';
+
+/** 在挂载前应用已保存的亮暗主题，避免首屏闪烁。 */
+initAppearance();
 
 /** 连接状态。 */
 type ConnectionState = 'checking' | 'connected' | 'offline' | 'not-ready';
@@ -21,50 +27,32 @@ type ConnectionState = 'checking' | 'connected' | 'offline' | 'not-ready';
 /** 当前连接状态。 */
 const state = ref<ConnectionState>('checking');
 
-/** 已连通时的文案。 */
-const connectedText = ref('');
-
-/** 失败时的原因。 */
-const failureText = ref('');
-
-/** 是否处在 Electron 桌面环境（存在桌面桥接）。 */
-const isDesktop = ref(false);
-
-/** 顶栏状态文案。 */
-const statusText = computed(() => {
-  if (state.value === 'checking') {
-    return '正在检查后端服务…';
-  }
-  if (state.value === 'connected') {
-    return connectedText.value;
-  }
+/** 不可用时的提示文案；连通与检查中为空。 */
+const noticeText = computed(() => {
   if (state.value === 'not-ready') {
-    return '本机后端未就绪或已退出';
+    return '暂时无法连接，请重启桌面应用后再试。';
   }
-  return '后端未连接';
+  if (state.value === 'offline') {
+    return '暂时无法连接，请稍后重试。';
+  }
+  return '';
 });
 
-/** 是否显示重试按钮：失败状态下都允许重新取端口并重试。 */
-const canRetry = computed(() => state.value === 'offline' || state.value === 'not-ready');
+/** 是否显示不可用提示与重试按钮：只在确认连不上时出现。 */
+const showNotice = computed(() => state.value === 'offline' || state.value === 'not-ready');
 
-/** 重新探测桥接并检查后端；每次调用都会重新取端口，后端恢复后可自动连通。 */
+/** 重新探测桥接并检查服务；每次调用都会重新取端口，服务恢复后可自动连通。 */
 async function checkHealth(): Promise<void> {
   state.value = 'checking';
-  failureText.value = '';
-  isDesktop.value = probeDesktopBridge().kind !== 'absent';
-
   try {
-    const { data } = await requestApi<HealthInfo>({ method: 'GET', url: '/health' });
-    connectedText.value = `${data.app} 后端连接正常（${data.status}）`;
+    await requestApi<HealthInfo>({ method: 'GET', url: '/health' });
     state.value = 'connected';
   } catch (err) {
     if (err instanceof ApiNotReadyError) {
-      // 桥接在但端口不可用：Electron 下后端没起来或已退出，不回退相对基址。
+      // 桥接在但端口不可用：桌面端服务没起来或已退出，不回退相对基址。
       state.value = 'not-ready';
-      failureText.value = err.message;
       return;
     }
-    failureText.value = err instanceof Error ? err.message : String(err);
     state.value = 'offline';
   }
 }
@@ -77,22 +65,22 @@ onMounted(() => {
 <template>
   <div class="app">
     <header class="app__header">
-      <h1 class="app__title">{{ APP_NAME }} 文件标签工作台</h1>
-      <div class="app__status">
-        <p
-          class="app__health"
-          :class="{ 'is-error': state === 'offline' || state === 'not-ready' }"
-          role="status"
-        >
-          {{ statusText }}
-        </p>
-        <button v-if="canRetry" type="button" class="app__retry" @click="checkHealth">重试</button>
+      <div class="app__brand">
+        <span class="app__mark" aria-hidden="true"><AppIcon name="tags" :size="18" /></span>
+        <h1 class="app__title">{{ APP_NAME }}</h1>
+        <span class="app__subtitle">文件标签工作台</span>
       </div>
     </header>
-    <p v-if="failureText" class="app__detail" role="alert">
-      {{ failureText }}<template v-if="state === 'not-ready'">；请重启桌面应用后再试。</template>
+    <p v-if="showNotice" class="app__notice" role="alert">
+      <AppIcon name="alert" :size="14" />
+      <span class="app__notice-text">{{ noticeText }}</span>
+      <button type="button" class="th-btn th-btn--sm app__retry" @click="checkHealth">
+        <AppIcon name="refresh" :size="13" />
+        重试
+      </button>
     </p>
     <WorkspaceView />
+    <SettingsView />
   </div>
 </template>
 
@@ -106,14 +94,16 @@ body,
 
 body {
   margin: 0;
-  background: #f5f6f8;
-  color: #1f2329;
+  overflow: hidden;
+  background: var(--th-bg);
+  color: var(--th-text);
   font-family:
     'Microsoft YaHei UI',
     'PingFang SC',
     'Segoe UI',
     system-ui,
     sans-serif;
+  font-size: 13px;
   -webkit-font-smoothing: antialiased;
 }
 </style>
@@ -122,64 +112,83 @@ body {
 .app {
   display: flex;
   flex-direction: column;
-  min-height: 100%;
+  height: 100%;
+  min-height: 0;
 }
 
 .app__header {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 4px 16px;
-  padding: 12px 16px;
-  border-bottom: 1px solid #dcdfe6;
-  background: #ffffff;
+  gap: 12px;
+  flex: none;
+  height: var(--th-topbar-height);
+  padding: 0 12px 0 10px;
+  border-bottom: 1px solid var(--th-border);
+  background: var(--th-surface);
+}
+
+.app__brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.app__mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--th-accent-gradient);
+  color: var(--th-on-accent);
+  box-shadow: var(--th-mark-shadow);
 }
 
 .app__title {
   margin: 0;
-  font-size: 16px;
-  font-weight: 600;
+  color: var(--th-text);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
 }
 
-.app__status {
+.app__subtitle {
+  padding-inline-start: 9px;
+  border-inline-start: 1px solid var(--th-border);
+  color: var(--th-text-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.app__notice {
   display: flex;
   align-items: center;
-  gap: 12px;
-}
-
-.app__health {
+  gap: 6px;
+  flex: none;
   margin: 0;
-  color: #646a73;
-  font-size: 13px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--th-danger-border);
+  background: var(--th-danger-soft);
+  color: var(--th-danger);
+  font-size: 12px;
+  line-height: 1.5;
 }
 
-.app__health.is-error {
-  color: #c45656;
+.app__notice > .app-icon {
+  flex: none;
+}
+
+.app__notice-text {
+  flex: 1;
+  min-width: 0;
 }
 
 .app__retry {
-  padding: 2px 10px;
-  border: 1px solid #dcdfe6;
-  border-radius: 4px;
-  background: #ffffff;
-  color: inherit;
-  font: inherit;
-  font-size: 13px;
-  cursor: pointer;
-}
-
-.app__retry:hover {
-  border-color: #2f6fde;
-  color: #2f6fde;
-}
-
-.app__detail {
-  margin: 0;
-  padding: 8px 16px;
-  border-bottom: 1px solid #dcdfe6;
-  background: #fdecec;
-  color: #c45656;
-  font-size: 13px;
+  flex: none;
 }
 </style>

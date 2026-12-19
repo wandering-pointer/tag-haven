@@ -2,7 +2,7 @@
  * 缺失原件重新绑定的状态层与请求契约回归。
  *
  * 覆盖范围：`missingFiles` 与 `rebindCandidates` 的来源、只在真实模式且原件缺失时可选、
- * 新路径必须来自已扫描的候选、请求体与密钥的契约（POST /api/project/rebind，带 fileId、
+ * 新路径必须来自已扫描的候选、请求体与项目请求头的契约（POST /api/project/rebind，带 fileId、
  * relativePath、expectedRevision 与 confirm:true）、成功后的状态更新与候选作废、
  * 修订冲突后重新载入、其它失败如实显示，以及会话切换（切换模式、换项目、后端断开）后
  * 迟到的响应不回写状态。最后确认整套流程里没有任何自动绑定。
@@ -28,11 +28,11 @@ import type {
 import { useWorkspaceReal, type RealWorkspace } from '../src/workspace/useWorkspaceReal';
 import { useWorkspaceDemo } from '../src/workspace/useWorkspaceDemo';
 
-/** 测试用项目访问密钥（占位，不是真实密钥）。 */
-const TOKEN = 'rebind-test-project-token-123456';
+/** 项目 A 的项目根（占位绝对路径，不是真实目录）。 */
+const ROOT_A = 'C:\\Projects\\rebind-project-a';
 
-/** 另一个项目的密钥（占位）。 */
-const OTHER_TOKEN = 'rebind-test-other-token-123456';
+/** 项目 B 的项目根（占位绝对路径，不是真实目录）。 */
+const ROOT_B = 'C:\\Projects\\rebind-project-b';
 
 /** 项目 A 的标识。 */
 const PROJECT_A = 'aaaaaaaa-0000-4000-8000-000000000001';
@@ -90,8 +90,10 @@ interface RecordedRequest {
   path: string;
   /** 请求体；没有时为 undefined。 */
   body: unknown;
-  /** 实际发出的 Authorization 头。 */
-  authorization: unknown;
+  /** 实际发出的客户端标识头。 */
+  client: unknown;
+  /** 实际发出的项目根头。 */
+  root: unknown;
 }
 
 /** 一次被拦下等待手动放行的请求。 */
@@ -142,7 +144,7 @@ function fileOf(
     updatedAt: '2025-01-02T00:00:00.000Z',
     fileId,
     relativePath,
-    tagIds: [],
+    tags: [],
     present,
   };
 }
@@ -219,7 +221,6 @@ function pageOf(project: FakeProject) {
     modifiedAt: null,
     present: file.present,
     previewable: file.present,
-    tagIds: [],
     tags: [],
   }));
   return {
@@ -259,6 +260,13 @@ function failError(
   };
   error.config = config;
   return error;
+}
+
+/** 按名称不区分大小写地读取请求头。 */
+function headerOf(config: InternalAxiosRequestConfig, name: string): unknown {
+  const headers = config.headers as unknown as Record<string, unknown>;
+  const key = Object.keys(headers).find((item) => item.toLowerCase() === name);
+  return key === undefined ? undefined : headers[key];
 }
 
 /** 服务端对重新绑定请求的最小校验：只接受约定的四个字段，并核对修订与候选。 */
@@ -324,7 +332,8 @@ function installFakeBackend(project: FakeProject): FakeBackend {
       method: (config.method ?? 'get').toUpperCase(),
       path,
       body,
-      authorization: (config.headers as unknown as Record<string, unknown>).Authorization,
+      client: headerOf(config, 'x-taghaven-client'),
+      root: headerOf(config, 'x-taghaven-root'),
     });
     const queue = overrides.get(path);
     const override = queue?.shift();
@@ -419,7 +428,7 @@ async function connect(
 ): Promise<{ real: RealWorkspace; backend: FakeBackend }> {
   const backend = installFakeBackend(project);
   const real = useWorkspaceReal();
-  await real.connect(TOKEN);
+  await real.connect(ROOT_A);
   assert.equal(real.phase.value, 'ready', real.failure.value);
   await real.loadCandidates();
   assert.deepEqual(real.rebindCandidates.value, project.newPaths, '候选扫描结果已写入');
@@ -431,7 +440,8 @@ function rebindBody(backend: FakeBackend): Record<string, unknown> {
   const request = backend.recorded.find((item) => item.path === REBIND_PATH);
   assert.ok(request, '没有发出重新绑定请求');
   assert.equal(request.method, 'POST');
-  assert.equal(request.authorization, `Bearer ${TOKEN}`);
+  assert.equal(request.client, '1');
+  assert.equal(request.root, encodeURIComponent(ROOT_A));
   return request.body as Record<string, unknown>;
 }
 
@@ -456,7 +466,7 @@ describe('重新绑定：可选范围', () => {
   it('没有扫描候选时没有可选路径，也不会自动绑定', async () => {
     const backend = installFakeBackend(createProjectA());
     const real = useWorkspaceReal();
-    await real.connect(TOKEN);
+    await real.connect(ROOT_A);
     assert.deepEqual(real.rebindCandidates.value, []);
 
     assert.equal(await real.rebind(MISSING_FILE, NEW_PATH), false);
@@ -560,7 +570,7 @@ describe('重新绑定：请求与状态', () => {
     const project = createProjectA();
     const backend = installFakeBackend(project);
     const real = useWorkspaceReal();
-    await real.connect(TOKEN);
+    await real.connect(ROOT_A);
     await real.loadCandidates();
     real.queryText.value = '报告';
     await settle();
@@ -605,10 +615,13 @@ describe('重新绑定：会话切换后的迟到响应', () => {
     // 换成项目 B：假后端改为应答项目 B 的状态与查询。
     const projectB = createProjectB();
     backend.switchProject(projectB);
-    const connecting = real.connect(OTHER_TOKEN);
+    const connecting = real.connect(ROOT_B);
     await settle(2);
     await connecting;
     await settle();
+
+    const lastState = [...backend.recorded].reverse().find((item) => item.path === STATE_PATH);
+    assert.equal(lastState?.root, encodeURIComponent(ROOT_B), '切换项目后请求带新的项目根');
 
     stale.resolve(stateOf(projectA));
     assert.equal(await pending, false);

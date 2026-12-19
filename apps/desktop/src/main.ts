@@ -1,14 +1,21 @@
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import path from 'node:path';
 import {
   createDesktopServerLauncher,
-  isTrustedDevOrigin,
   normalizeDevServerUrl,
   SERVER_HOST,
   type ManagedServer,
 } from './server-host';
+import { registerDesktopFileHandlers } from './desktop-file-bridge';
+import { isTrustedPageUrl, pickSelectedDirectory, type TrustedPageOptions } from './window-security';
 
 const APP_NAME = 'TagHaven';
+
+/** 受限 IPC 通道：查询本机后端端口；与 preload 内联常量保持一致。 */
+const GET_SERVER_PORT_CHANNEL = 'app:get-server-port';
+
+/** 受限 IPC 通道：选择项目目录；与 preload 内联常量保持一致。 */
+const SELECT_PROJECT_DIRECTORY_CHANNEL = 'app:select-project-directory';
 
 let mainWindow: BrowserWindow | null = null;
 
@@ -21,6 +28,20 @@ let devPageUrl = normalizeDevServerUrl(process.env.VITE_DEV_SERVER_URL);
 /** 是否已进入退出回收流程，避免 before-quit 重复拦截 */
 let quitting = false;
 
+/** 打包态加载的本地页面文件绝对路径 */
+function packagedPagePath(): string {
+  return path.join(__dirname, '../../web/dist/index.html');
+}
+
+/** 当前窗口的可信页面配置：开发态信任 devPageUrl 同源，打包态信任加载的本地文件 */
+function trustedPageOptions(): TrustedPageOptions {
+  return {
+    packaged: app.isPackaged,
+    devPageUrl,
+    packagedPagePath: packagedPagePath(),
+  };
+}
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1200,
@@ -30,13 +51,15 @@ function createWindow(): void {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      // 关闭 Chromium 拼写与语法检查，输入框不再出现红色波浪线。
+      spellcheck: false,
     },
   });
 
   if (!app.isPackaged) {
     void mainWindow.loadURL(devPageUrl);
   } else {
-    void mainWindow.loadFile(path.join(__dirname, '../../web/dist/index.html'));
+    void mainWindow.loadFile(packagedPagePath());
   }
 
   mainWindow.on('closed', () => {
@@ -51,16 +74,47 @@ function currentServerPort(): string {
   return address ? String(address.port) : '';
 }
 
-/** 注册受限端口查询：只接受主窗口主框架且来源为可信开发页面 */
+/**
+ * 校验 IPC 调用来源：必须是主窗口主框架，且页面来源为可信页面。
+ * 子框架、其它窗口与不可信来源一律拒绝。
+ */
+function isTrustedIpcSender(event: Electron.IpcMainInvokeEvent): boolean {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (event.sender !== mainWindow.webContents) return false;
+  const frame = event.senderFrame;
+  if (!frame || frame !== event.sender.mainFrame) return false;
+  return isTrustedPageUrl(frame.url, trustedPageOptions());
+}
+
+/**
+ * 注册受限 IPC：只向主窗口主框架且可信来源提供端口查询、目录选择、
+ * 原件复制与缩略图；复制和缩略图只接收文件标识，原件位置由后端子进程解析。
+ */
 function registerIpcHandlers(): void {
-  ipcMain.handle('app:get-server-port', (event): string => {
+  ipcMain.handle(GET_SERVER_PORT_CHANNEL, (event): string => {
     if (app.isPackaged) return '';
-    if (!mainWindow || event.sender !== mainWindow.webContents) return '';
-    const frame = event.senderFrame;
-    // 只允许主窗口的主框架查询，子框架与其它窗口一律返回空串。
-    if (!frame || frame !== event.sender.mainFrame) return '';
-    if (!isTrustedDevOrigin(frame.url, devPageUrl)) return '';
+    if (!isTrustedIpcSender(event)) return '';
     return currentServerPort();
+  });
+
+  ipcMain.handle(SELECT_PROJECT_DIRECTORY_CHANNEL, async (event): Promise<string | null> => {
+    if (!isTrustedIpcSender(event) || !mainWindow || mainWindow.isDestroyed()) return null;
+    try {
+      const result = await dialog.showOpenDialog(mainWindow, {
+        title: '选择项目目录',
+        properties: ['openDirectory'],
+      });
+      return pickSelectedDirectory(result.canceled, result.filePaths);
+    } catch {
+      // 选择框不可用时不暴露任何路径细节，按未选择处理。
+      console.error('打开目录选择框失败');
+      return null;
+    }
+  });
+
+  registerDesktopFileHandlers(ipcMain, {
+    isTrustedSender: isTrustedIpcSender,
+    resolveFile: (fileId) => managedServer?.requestDesktopFile(fileId) ?? Promise.resolve(null),
   });
 }
 
@@ -70,6 +124,8 @@ async function startDevServer(): Promise<void> {
   const desktopDir = path.join(__dirname, '..');
   try {
     const server = createDesktopServerLauncher(desktopDir, {
+      // 只把开发页面来源作为可信跨域来源传给后端，不放行任意回环端口。
+      env: { TAGHAVEN_TRUSTED_ORIGINS: new URL(devPageUrl).origin },
       onLog: (source, text) => {
         process.stdout.write(`[后端${source === 'stderr' ? '错误' : '输出'}] ${text}`);
       },

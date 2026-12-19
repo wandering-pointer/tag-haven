@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   DEFAULT_IMAGE_PREVIEW_MAX_BYTES,
+  MAX_IMAGE_PREVIEW_MAX_BYTES,
   MAX_PREVIEW_MAX_BYTES,
   PreviewError,
   previewImageFile,
@@ -100,7 +101,7 @@ function createMetadata(overrides: Partial<FileMetadata> = {}): FileMetadata {
     updatedAt: TIME_TEXT,
     fileId: FILE_A1,
     relativePath: 'images/photo.png',
-    tagIds: [],
+    tags: [],
     ...overrides,
   });
 }
@@ -236,15 +237,28 @@ test('纯文本与未知二进制不被当作图片返回', async (t) => {
   await capturePreviewError(createRequest(projectRoot, 'images/partial.png'), 'UNSUPPORTED_IMAGE', 415);
 });
 
-test('图片默认上限为 1 MiB，正好等于上限时完整返回', async (t) => {
+test('图片默认上限为 32 MiB，正好等于上限时完整返回，文本上限保持 1 MiB', async (t) => {
   const { projectRoot } = await createSandbox(t);
-  assert.equal(DEFAULT_IMAGE_PREVIEW_MAX_BYTES, MAX_PREVIEW_MAX_BYTES);
+  assert.equal(MAX_PREVIEW_MAX_BYTES, 1024 * 1024, '文本上限保持 1 MiB');
+  assert.equal(MAX_IMAGE_PREVIEW_MAX_BYTES, 32 * 1024 * 1024);
+  assert.equal(DEFAULT_IMAGE_PREVIEW_MAX_BYTES, MAX_IMAGE_PREVIEW_MAX_BYTES);
   const header = pngBytes();
   const bytes = Buffer.concat([header, Buffer.alloc(DEFAULT_IMAGE_PREVIEW_MAX_BYTES - header.length, 0x41)]);
   await writeOriginal(projectRoot, 'images/big.png', bytes);
   const preview = await previewImageFile(createRequest(projectRoot, 'images/big.png'));
   assert.equal(preview.contentType, 'image/png');
   assert.equal(preview.bytes.length, DEFAULT_IMAGE_PREVIEW_MAX_BYTES);
+});
+
+test('超过文本上限但未超过图片上限的图片完整返回', async (t) => {
+  const { projectRoot } = await createSandbox(t);
+  const header = pngBytes();
+  const size = MAX_PREVIEW_MAX_BYTES + 1024;
+  const bytes = Buffer.concat([header, Buffer.alloc(size - header.length, 0x41)]);
+  await writeOriginal(projectRoot, 'images/large.png', bytes);
+  const preview = await previewImageFile(createRequest(projectRoot, 'images/large.png'));
+  assert.equal(preview.contentType, 'image/png');
+  assert.equal(preview.bytes.length, size);
 });
 
 test('图片超过字节上限时拒绝，不截断返回', async (t) => {
@@ -258,7 +272,7 @@ test('图片超过字节上限时拒绝，不截断返回', async (t) => {
     413,
   );
   // 上限非法（0、非整数、越界）仍按参数错误处理。
-  for (const maxBytes of [0, 1.5, MAX_PREVIEW_MAX_BYTES + 1]) {
+  for (const maxBytes of [0, 1.5, MAX_IMAGE_PREVIEW_MAX_BYTES + 1]) {
     await capturePreviewError(
       createRequest(projectRoot, 'images/big.png', { maxBytes }),
       'INVALID_INPUT',
@@ -495,4 +509,71 @@ test('图片读取只读，不修改快照与磁盘文件', async (t) => {
   assert.equal(JSON.stringify(snapshot), before);
   const diskAfter = await fs.readFile(path.join(projectRoot, FILES_DIRECTORY, 'images', 'photo.png'));
   assert.deepEqual(diskAfter, bytes);
+});
+
+/** 构造带完整文件头与已知 DIB 头长度的最小 BMP 字节。 */
+function bmpBytes(): Buffer {
+  const bytes = Buffer.alloc(26);
+  bytes.write('BM', 0, 'latin1');
+  bytes.writeUInt32LE(26, 2);
+  bytes.writeUInt32LE(40, 14);
+  return bytes;
+}
+
+/** 构造 ftyp 主品牌为 avif 的最小 AVIF 容器头。 */
+function avifBytes(): Buffer {
+  const bytes = Buffer.alloc(20);
+  bytes.writeUInt32BE(20, 0);
+  bytes.write('ftyp', 4, 'latin1');
+  bytes.write('avif', 8, 'latin1');
+  bytes.write('mif1', 16, 'latin1');
+  return bytes;
+}
+
+/** 构造带一个目录项头的 ICO 字节。 */
+function icoBytes(): Buffer {
+  const bytes = Buffer.alloc(6 + 16);
+  bytes.writeUInt16LE(0, 0);
+  bytes.writeUInt16LE(1, 2);
+  bytes.writeUInt16LE(1, 4);
+  return bytes;
+}
+
+test('JFIF/JPE 扩展名的 JPEG 内容识别为 image/jpeg', async (t) => {
+  const { projectRoot } = await createSandbox(t);
+  const bytes = jpegBytes([0x00, 0x10]);
+  for (const relativePath of ['images/photo.jfif', 'images/photo.JPE', 'images/photo.jpeg']) {
+    await writeOriginal(projectRoot, relativePath, bytes);
+    const preview = await previewImageFile(createRequest(projectRoot, relativePath));
+    assert.equal(preview.contentType, 'image/jpeg');
+    assert.deepEqual(preview.bytes, bytes);
+  }
+});
+
+test('BMP、AVIF 与 ICO 按文件头识别并返回明确 MIME', async (t) => {
+  const { projectRoot } = await createSandbox(t);
+  const cases: Array<{ relativePath: string; bytes: Buffer; contentType: string }> = [
+    { relativePath: 'images/bitmap.bmp', bytes: bmpBytes(), contentType: 'image/bmp' },
+    { relativePath: 'images/photo.avif', bytes: avifBytes(), contentType: 'image/avif' },
+    { relativePath: 'images/icon.ico', bytes: icoBytes(), contentType: 'image/x-icon' },
+  ];
+  for (const item of cases) {
+    await writeOriginal(projectRoot, item.relativePath, item.bytes);
+    const preview = await previewImageFile(createRequest(projectRoot, item.relativePath));
+    assert.equal(preview.contentType, item.contentType);
+    assert.deepEqual(preview.bytes, item.bytes);
+  }
+
+  // 只有 BM 字样、缺少合法 BMP 头的输入仍被拒绝
+  await writeOriginal(projectRoot, 'images/fake.bmp', Buffer.from('BM-not-a-bitmap', 'latin1'));
+  await capturePreviewError(createRequest(projectRoot, 'images/fake.bmp'), 'UNSUPPORTED_IMAGE', 415);
+  // 非 AVIF 的 ftyp 容器与不完整 ICO 头也不识别
+  const otherFtyp = Buffer.alloc(20);
+  otherFtyp.writeUInt32BE(20, 0);
+  otherFtyp.write('ftyp', 4, 'latin1');
+  otherFtyp.write('isom', 8, 'latin1');
+  await writeOriginal(projectRoot, 'images/other.avif', otherFtyp);
+  await capturePreviewError(createRequest(projectRoot, 'images/other.avif'), 'UNSUPPORTED_IMAGE', 415);
+  await writeOriginal(projectRoot, 'images/broken.ico', Buffer.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00]));
+  await capturePreviewError(createRequest(projectRoot, 'images/broken.ico'), 'UNSUPPORTED_IMAGE', 415);
 });
