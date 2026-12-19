@@ -7,6 +7,7 @@
  */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AppIcon from './AppIcon.vue';
+import { t } from '../i18n';
 
 /** 缺失文件的最小展示信息；界面只需要标识与旧路径。 */
 interface MissingFileItem {
@@ -133,7 +134,7 @@ function confirmRebind(): void {
 
 /** 缺失文件旧路径的显示文案。 */
 function missingPathText(relativePath: string): string {
-  return relativePath === '' ? '（文件根）' : relativePath;
+  return relativePath === '' ? t('maint.root') : relativePath;
 }
 
 /** 按 Esc 关闭对话框。 */
@@ -159,18 +160,18 @@ onBeforeUnmount(() => {
         class="th-modal__panel maint-panel"
         role="dialog"
         aria-modal="true"
-        aria-label="项目维护"
+        :aria-label="t('maint.aria')"
       >
         <header class="th-modal__head">
           <h2 class="th-modal__title">
             <AppIcon name="wrench" :size="16" />
-            项目维护
+            {{ t('maint.title') }}
           </h2>
           <button
             type="button"
             class="th-icon-btn"
-            aria-label="关闭项目维护"
-            title="关闭"
+            :aria-label="t('maint.closeAria')"
+            :title="t('maint.close')"
             @click="emit('close')"
           >
             <AppIcon name="x" :size="15" />
@@ -188,18 +189,18 @@ onBeforeUnmount(() => {
             <span>{{ props.feedback.message }}</span>
           </div>
 
-          <section class="maint-block" aria-label="索引状态">
+          <section class="maint-block" :aria-label="t('maint.index.aria')">
             <div class="maint-block__head">
-              <h3>索引状态</h3>
+              <h3>{{ t('maint.index.title') }}</h3>
               <span class="th-badge" :class="{ 'th-badge--warn': !props.indexReady }">
-                {{ props.indexReady ? '可用' : '不可用' }}
+                {{ props.indexReady ? t('maint.index.ready') : t('maint.index.notReady') }}
               </span>
             </div>
             <p v-if="props.indexReady" class="maint-text">
-              可以正常搜索和编辑文件信息。
+              {{ t('maint.index.readyText') }}
             </p>
             <p v-else class="maint-warn" role="alert">
-              文件信息有变化，请先重建索引再搜索或编辑。
+              {{ t('maint.index.notReadyText') }}
             </p>
             <div class="maint-actions">
               <button
@@ -210,22 +211,22 @@ onBeforeUnmount(() => {
                 @click="emit('rebuild')"
               >
                 <AppIcon name="refresh" :size="13" />
-                重建索引
+                {{ t('maint.index.rebuild') }}
               </button>
             </div>
           </section>
 
-          <section class="maint-block" aria-label="扫描原件">
+          <section class="maint-block" :aria-label="t('maint.scan.aria')">
             <div class="maint-block__head">
-              <h3>扫描与纳管</h3>
+              <h3>{{ t('maint.scan.title') }}</h3>
             </div>
             <p class="maint-text">
-              扫描项目的 files 目录及其子目录。只会将你勾选的文件纳入管理，不会移动原件。
+              {{ t('maint.scan.text') }}
             </p>
             <div class="maint-actions">
               <button type="button" class="th-btn th-btn--sm" :disabled="props.busy" @click="emit('refresh')">
                 <AppIcon name="refresh" :size="13" />
-                重新扫描原件
+                {{ t('maint.scan.refresh') }}
               </button>
               <button
                 type="button"
@@ -234,28 +235,28 @@ onBeforeUnmount(() => {
                 @click="emit('loadCandidates')"
               >
                 <AppIcon name="inbox" :size="13" />
-                扫描未管理文件
+                {{ t('maint.scan.load') }}
               </button>
             </div>
 
             <div class="maint-sub">
               <h4 class="maint-sub__title">
-                未管理文件
+                {{ t('maint.scan.unmanaged') }}
                 <span v-if="props.candidates.length > 0" class="th-badge">{{ props.candidates.length }}</span>
               </h4>
               <p v-if="!props.candidatesScanned" class="maint-text">
-                点击「扫描未管理文件」查看可添加的文件。
+                {{ t('maint.scan.hint') }}
               </p>
               <p v-else-if="props.candidates.length === 0" class="maint-text">
-                没有发现未纳管原件。
+                {{ t('maint.scan.empty') }}
               </p>
               <template v-else>
                 <div class="maint-block__head">
                   <label><input type="checkbox" :checked="checked.size === candidates.length"
                     :indeterminate.prop="checked.size > 0 && checked.size < candidates.length"
-                    :disabled="busy" @change="toggleAll" /> 全选（已选 {{ checked.size }}）</label>
+                    :disabled="busy" @change="toggleAll" /> {{ t('maint.scan.selectAll', { count: checked.size }) }}</label>
                   <button class="th-btn th-btn--primary th-btn--sm" :disabled="busy || !indexReady || !checked.size"
-                    @click="emit('adopt', [...checked])">纳入管理
+                    @click="emit('adopt', [...checked])">{{ t('maint.scan.adopt') }}
                   </button>
                 </div>
                 <ul class="maint-list" style="max-height: 32vh; overflow: auto">
@@ -270,28 +271,28 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <section class="maint-block" aria-label="缺失原件重新绑定">
+          <section class="maint-block" :aria-label="t('maint.rebind.aria')">
             <div class="maint-block__head">
-              <h3>缺失原件重新绑定</h3>
+              <h3>{{ t('maint.rebind.title') }}</h3>
               <span v-if="props.missingFiles.length > 0" class="th-badge th-badge--warn">
                 {{ props.missingFiles.length }}
               </span>
             </div>
             <p class="maint-text">
-              这些文件的原件不在原位置，标签与采集来源仍然保留。重新绑定只改文件身份指向的位置，不移动也不删除任何原件；请先扫描未纳管原件，再为每个文件明确选择新路径并确认。
+              {{ t('maint.rebind.text') }}
             </p>
             <p v-if="props.missingFiles.length === 0" class="maint-text">
-              当前没有缺失原件的文件。
+              {{ t('maint.rebind.empty') }}
             </p>
             <template v-else>
               <p v-if="props.candidates.length === 0" class="maint-text">
-                还没有可选的新路径：点上面的「查看未纳管原件」扫描后再选。
+                {{ t('maint.rebind.noCandidates') }}
               </p>
               <ul class="maint-list">
                 <li v-for="file in props.missingFiles" :key="file.fileId" class="maint-rebind">
-                  <p class="maint-rebind__old">旧路径：{{ missingPathText(file.relativePath) }}</p>
+                  <p class="maint-rebind__old">{{ t('maint.rebind.oldPath', { path: missingPathText(file.relativePath) }) }}</p>
                   <div class="maint-rebind__row">
-                    <label class="maint-label" :for="`rebind-${file.fileId}`">新路径</label>
+                    <label class="maint-label" :for="`rebind-${file.fileId}`">{{ t('maint.rebind.newPath') }}</label>
                     <select
                       :id="`rebind-${file.fileId}`"
                       class="maint-select"
@@ -299,7 +300,7 @@ onBeforeUnmount(() => {
                       :disabled="props.busy || props.candidates.length === 0"
                       @change="setRebindChoice(file.fileId, $event)"
                     >
-                      <option value="">选择未纳管原件</option>
+                      <option value="">{{ t('maint.rebind.select') }}</option>
                       <option v-for="path in props.candidates" :key="path" :value="path">
                         {{ path }}
                       </option>
@@ -310,19 +311,20 @@ onBeforeUnmount(() => {
                       :disabled="props.busy || rebindChoiceOf(file.fileId) === ''"
                       @click="askRebind(file.fileId, rebindChoiceOf(file.fileId))"
                     >
-                      重新绑定
+                      {{ t('maint.rebind.action') }}
                     </button>
                   </div>
                   <div
                     v-if="pendingRebind?.fileId === file.fileId"
                     class="maint-confirm"
                     role="group"
-                    :aria-label="`确认重新绑定「${file.relativePath}」`"
+                    :aria-label="t('maint.rebind.confirmAria', { path: missingPathText(file.relativePath) })"
                   >
                     <p class="maint-confirm__text">
-                      确认把「{{ missingPathText(file.relativePath) }}」重新绑定到「{{
-                        pendingRebind.relativePath
-                      }}」？文件标识、标签与采集来源保持不变，原件不会被移动或删除。
+                      {{ t('maint.rebind.confirmText', {
+                        oldPath: missingPathText(file.relativePath),
+                        newPath: pendingRebind.relativePath,
+                      }) }}
                     </p>
                     <div class="maint-actions">
                       <button
@@ -331,9 +333,9 @@ onBeforeUnmount(() => {
                         :disabled="props.busy"
                         @click="confirmRebind"
                       >
-                        确认重新绑定
+                        {{ t('maint.rebind.confirm') }}
                       </button>
-                      <button type="button" class="th-btn th-btn--sm" @click="cancelRebind">取消</button>
+                      <button type="button" class="th-btn th-btn--sm" @click="cancelRebind">{{ t('maint.rebind.cancel') }}</button>
                     </div>
                   </div>
                 </li>
@@ -343,7 +345,7 @@ onBeforeUnmount(() => {
         </div>
 
         <footer class="th-modal__foot">
-          <button type="button" class="th-btn" @click="emit('close')">关闭</button>
+          <button type="button" class="th-btn" @click="emit('close')">{{ t('maint.footer.close') }}</button>
         </footer>
       </section>
     </div>

@@ -7,6 +7,7 @@
  */
 import axios, { type AxiosRequestConfig } from 'axios';
 import { ApiNotReadyError, requestApi, withProjectClient } from './client';
+import { t } from '../i18n';
 
 /** 项目接口在 API 基址下的路径前缀。 */
 const PROJECT_PREFIX = '/project';
@@ -358,13 +359,13 @@ async function toProjectError(error: unknown): Promise<unknown> {
   if (axios.isAxiosError(error)) {
     const response = error.response;
     if (response === undefined) {
-      return new ProjectRequestError(0, '无法连接本机后端服务');
+      return new ProjectRequestError(0, t('api.connectFailed'));
     }
     const body = await readErrorBody(response.data);
     const message =
       typeof body.message === 'string' && body.message !== ''
         ? body.message
-        : `请求失败（${response.status}）`;
+        : t('api.requestFailed', { status: response.status });
     return new ProjectRequestError(response.status, message);
   }
   return new ProjectRequestError(0, error instanceof Error ? error.message : String(error));
@@ -733,7 +734,7 @@ export function isAllowedImageMimeType(mimeType: unknown): boolean {
 /** 图片预览请求被取消时抛出的错误。 */
 export class PreviewCancelledError extends Error {
   constructor() {
-    super('预览请求已取消');
+    super(t('api.previewCancelled'));
     this.name = 'PreviewCancelledError';
   }
 }
@@ -771,7 +772,9 @@ export async function fetchImagePreview(
     if (!isAllowedImageMimeType(mimeType)) {
       throw new ProjectRequestError(
         HTTP_UNSUPPORTED_MEDIA_TYPE,
-        `不支持预览这种图片类型${mimeType === '' ? '' : `：${mimeType}`}`,
+        mimeType === ''
+          ? t('api.imageUnsupported')
+          : t('api.imageUnsupportedWithMime', { mimeType }),
       );
     }
     return { blob, mimeType };

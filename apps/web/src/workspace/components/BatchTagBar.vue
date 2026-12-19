@@ -5,6 +5,7 @@
  */
 import { computed, ref } from 'vue';
 import { splitTagNames } from '../../components/ui';
+import { t } from '../../i18n';
 
 const props = defineProps<{
   selectedCount: number;
@@ -40,18 +41,18 @@ async function submit(): Promise<void> {
 </script>
 
 <template>
-  <form class="batch-bar" aria-label="批量标签操作" @submit.prevent="submit">
+  <form class="batch-bar" :aria-label="t('batch.aria')" @submit.prevent="submit">
     <div class="batch-bar__row">
-      <strong>已选 {{ selectedCount }} 个文件</strong>
-      <select v-model="mode" class="th-input" aria-label="标签操作" :disabled="busy">
-        <option value="append">添加</option><option value="remove">移除</option>
+      <strong>{{ t('batch.selected', { count: selectedCount }) }}</strong>
+      <select v-model="mode" class="th-input" :aria-label="t('batch.modeAria')" :disabled="busy">
+        <option value="append">{{ t('batch.add') }}</option><option value="remove">{{ t('batch.remove') }}</option>
       </select>
-      <input ref="field" v-model="input" class="th-input batch-bar__input" aria-label="批量标签名" :disabled="busy"
-        placeholder="输入标签，多个用逗号分隔" autocomplete="off" spellcheck="false" />
+      <input ref="field" v-model="input" class="th-input batch-bar__input" :aria-label="t('batch.inputAria')" :disabled="busy"
+        :placeholder="t('batch.placeholder')" autocomplete="off" spellcheck="false" />
       <button class="th-btn th-btn--primary th-btn--sm" :disabled="busy || !names.length">
-        {{ mode === 'append' ? '批量添加' : '批量移除' }}{{ names.length ? ` (${names.length})` : '' }}
+        {{ mode === 'append' ? t('batch.submitAdd') : t('batch.submitRemove') }}{{ names.length ? ` (${names.length})` : '' }}
       </button>
-      <button type="button" class="th-btn th-btn--ghost th-btn--sm" @click="$emit('clearSelection')">取消选择</button>
+      <button type="button" class="th-btn th-btn--ghost th-btn--sm" @click="$emit('clearSelection')">{{ t('batch.clear') }}</button>
     </div>
     <div v-if="picked.length" class="batch-bar__tags">
       <button v-for="name in picked" :key="name" type="button" class="picked" :disabled="busy"

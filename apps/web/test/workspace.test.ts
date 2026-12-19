@@ -47,6 +47,10 @@ import {
 import { createDemoProject } from '../src/workspace/demoData';
 import { useWorkspaceDemo } from '../src/workspace/useWorkspaceDemo';
 import type { WorkspaceController } from '../src/workspace/model';
+import { setLocalePreference } from './test-languages';
+
+// 既有断言针对中文文案；显式固定为中文，避免依赖 Node 环境的语言回退。
+setLocalePreference('zh-CN');
 
 /** 示例文件标识：季度经营报告，带「报告」「重要」。 */
 const FILE_QUARTER_REPORT = 'file-01';

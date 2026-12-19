@@ -24,10 +24,13 @@ Get-ChildItem -LiteralPath $runtime -Force | Where-Object Name -notin 'electron.
 Copy-Item -LiteralPath (Join-Path $runtime 'electron.exe') -Destination (Join-Path $dest 'TagHaven.exe')
 Copy-Item LICENSE (Join-Path $dest 'LICENSE-TagHaven.txt')
 Copy-Item scripts/portable-main.cjs $app.FullName
-foreach ($file in 'preload.js','server-host.js','window-security.js','desktop-files.js','desktop-file-bridge.js','windows-clipboard.js') {
+# 程序只使用可执行文件旁的语言包目录。
+Copy-Item apps/desktop/dist/languages (Join-Path $dest 'languages') -Recurse
+foreach ($file in 'preload.js','server-host.js','window-security.js','desktop-files.js','desktop-file-bridge.js','windows-clipboard.js','locale-config.js') {
   Copy-Item (Join-Path 'apps/desktop/dist' $file) $app.FullName
 }
-Copy-Item apps/web/dist (Join-Path $app.FullName 'web') -Recurse
+$web = New-Item -ItemType Directory -Path (Join-Path $app.FullName 'web')
+Get-ChildItem apps/web/dist -Exclude languages,language-files.json | Copy-Item -Destination $web.FullName -Recurse
 @{name='TagHaven'; version=(node -p "require('./apps/desktop/package.json').version"); main='portable-main.cjs'} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $app.FullName 'package.json') -Encoding utf8NoBOM
 Copy-Item -LiteralPath $modules,'apps/server/dist','apps/server/package.json' -Destination $server.FullName -Recurse
 Copy-Item packages/shared/dist/* (Join-Path $server.FullName 'node_modules/@tag-haven/shared/dist') -Recurse -Force

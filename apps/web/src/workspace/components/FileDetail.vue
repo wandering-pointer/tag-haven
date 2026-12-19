@@ -13,9 +13,10 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue';
 import AppIcon from '../../components/AppIcon.vue';
 import { canOpenDocument } from '@tag-haven/shared';
-import { FILE_KIND_LABELS, fileKindOf } from '../../components/ui';
+import { fileKindLabel, fileKindOf } from '../../components/ui';
+import { t } from '../../i18n';
 import type { ProjectTag } from '../../api/project';
-import { ROOT_SPACE_PATH, ROOT_SPACE_TEXT } from '../constants';
+import { ROOT_SPACE_PATH, rootSpaceText } from '../constants';
 import { clearDragPayload, startNameDrag, takeDragPayload, type DragPayload } from '../dragState';
 import {
   formatImageZoom,
@@ -214,12 +215,12 @@ const draggingTagName = ref<string | null>(null);
 /** 内部拖动时的落点：目标标签名与落在目标之前还是之后。 */
 const reorderTarget = ref<{ name: string; after: boolean } | null>(null);
 
-/** 文件类型中文名。 */
-const kindLabel = computed(() => (props.file ? FILE_KIND_LABELS[fileKindOf(props.file.name)] : ''));
+/** 当前界面语言下的文件类型名。 */
+const kindLabel = computed(() => (props.file ? fileKindLabel(fileKindOf(props.file.name)) : ''));
 
 /** 文件所在目录的显示名。 */
 const spaceText = computed(() =>
-  props.file && props.file.space !== ROOT_SPACE_PATH ? props.file.space : ROOT_SPACE_TEXT,
+  props.file && props.file.space !== ROOT_SPACE_PATH ? props.file.space : rootSpaceText(),
 );
 
 /** 详情行。 */
@@ -229,16 +230,19 @@ const details = computed(() => {
     return [];
   }
   const rows = [
-    { label: '目录', value: spaceText.value },
-    { label: '大小', value: file.sizeText },
-    { label: '原件修改时间', value: file.modifiedText },
-    { label: '信息更新时间', value: file.updatedText },
-    { label: '原件', value: file.present ? '在线' : '缺失（只显示元数据）' },
+    { label: t('detail.field.space'), value: spaceText.value },
+    { label: t('detail.field.size'), value: file.sizeText },
+    { label: t('detail.field.modified'), value: file.modifiedText },
+    { label: t('detail.field.updated'), value: file.updatedText },
+    {
+      label: t('detail.field.present'),
+      value: file.present ? t('detail.field.online') : t('detail.field.missing'),
+    },
   ];
   if (file.source) {
-    rows.push({ label: '采集标题', value: file.source.title });
-    rows.push({ label: '采集地址', value: file.source.url });
-    rows.push({ label: '采集时间', value: file.source.capturedText });
+    rows.push({ label: t('detail.field.sourceTitle'), value: file.source.title });
+    rows.push({ label: t('detail.field.sourceUrl'), value: file.source.url });
+    rows.push({ label: t('detail.field.sourceTime'), value: file.source.capturedText });
   }
   return rows;
 });
@@ -395,15 +399,15 @@ function reorderClass(name: string): Record<string, boolean> {
   <section
     class="detail"
     :class="{ 'is-drop-target': dragOver }"
-    aria-label="预览与快速赋标"
+    :aria-label="t('detail.aria')"
     @dragover.prevent="onDragOver"
     @dragleave="onDragLeave"
     @drop.prevent="onDrop"
   >
     <div v-if="!props.file" class="detail__empty-state">
       <span class="detail__empty-icon" aria-hidden="true"><AppIcon name="eye" :size="28" /></span>
-      <p class="detail__empty-title">未选择文件</p>
-      <p class="detail__empty-hint">点击文件后在这里预览内容、快速赋标或移除标签。</p>
+      <p class="detail__empty-title">{{ t('detail.empty.title') }}</p>
+      <p class="detail__empty-hint">{{ t('detail.empty.hint') }}</p>
     </div>
 
     <template v-else>
@@ -417,7 +421,7 @@ function reorderClass(name: string): Record<string, boolean> {
             <span class="detail__space" :title="spaceText">{{ spaceText }}</span>
             <span v-if="!props.file.present" class="detail__missing">
               <AppIcon name="alert" :size="11" />
-              原件缺失
+              {{ t('file.originalMissing') }}
             </span>
           </p>
         </div>
@@ -426,24 +430,24 @@ function reorderClass(name: string): Record<string, boolean> {
           type="button"
           class="th-btn th-btn--sm detail__open"
           :disabled="props.busy"
-          title="用系统默认程序打开原件"
+          :title="t('detail.openTitle')"
           @click="emit('open')"
         >
           <AppIcon name="folder-open" :size="14" />
-          打开
+          {{ t('detail.open') }}
         </button>
       </header>
 
-      <section class="detail__preview" aria-label="预览">
+      <section class="detail__preview" :aria-label="t('workspace.previewAria')">
         <div class="detail__section-head">
-          <h3>预览</h3>
+          <h3>{{ t('detail.preview.title') }}</h3>
           <span v-if="props.preview.kind === 'ready' && props.preview.truncated" class="detail__hint">
-            内容较长，只显示开头部分
+            {{ t('detail.preview.truncated') }}
           </span>
         </div>
         <div v-if="props.preview.kind === 'loading'" class="detail__preview-message">
           <span class="detail__spinner" aria-hidden="true"></span>
-          正在读取预览…
+          {{ t('detail.preview.loading') }}
         </div>
         <p v-else-if="props.preview.kind === 'failed'" class="detail__preview-message">
           <AppIcon name="alert" :size="14" />
@@ -451,13 +455,13 @@ function reorderClass(name: string): Record<string, boolean> {
         </p>
         <pre v-else-if="props.preview.kind === 'ready'" class="detail__preview-text">{{ props.preview.text }}</pre>
         <figure v-else-if="props.preview.kind === 'image'" class="detail__preview-image">
-          <div class="detail__zoom" role="group" aria-label="图片缩放">
+          <div class="detail__zoom" role="group" :aria-label="t('detail.zoom.aria')">
             <button
               type="button"
               class="th-icon-btn detail__zoom-btn"
               :disabled="!canZoomOut"
-              title="缩小图片"
-              aria-label="缩小图片"
+              :title="t('detail.zoom.outTitle')"
+              :aria-label="t('detail.zoom.outTitle')"
               @click="changeZoom(-1)"
             >
               <AppIcon name="minus" :size="14" />
@@ -467,8 +471,8 @@ function reorderClass(name: string): Record<string, boolean> {
               type="button"
               class="th-icon-btn detail__zoom-btn"
               :disabled="!canZoomIn"
-              title="放大图片"
-              aria-label="放大图片"
+              :title="t('detail.zoom.inTitle')"
+              :aria-label="t('detail.zoom.inTitle')"
               @click="changeZoom(1)"
             >
               <AppIcon name="plus" :size="14" />
@@ -477,30 +481,30 @@ function reorderClass(name: string): Record<string, boolean> {
               type="button"
               class="th-btn th-btn--sm"
               :disabled="zoom === 1"
-              title="恢复适应面板"
-              aria-label="重置图片缩放"
+              :title="t('detail.zoom.resetTitle')"
+              :aria-label="t('detail.zoom.resetAria')"
               @click="resetZoom"
             >
-              适应
+              {{ t('detail.zoom.fit') }}
             </button>
           </div>
           <div ref="imageStageEl" class="detail__image-stage" @wheel.ctrl.prevent="onImageWheel">
             <img
               :src="props.preview.objectUrl"
-              :alt="`「${props.file.name}」的图片预览`"
+              :alt="t('detail.zoom.alt', { name: props.file.name })"
               :style="imageStyle"
               @load="onImageLoad"
             />
           </div>
           <figcaption>{{ props.preview.mimeType }}</figcaption>
         </figure>
-        <p v-else class="detail__preview-message">这个文件没有可显示的预览。</p>
+        <p v-else class="detail__preview-message">{{ t('detail.preview.none') }}</p>
       </section>
 
-      <section class="detail__tags" aria-label="快速赋标">
+      <section class="detail__tags" :aria-label="t('detail.tags.aria')">
         <div class="detail__section-head">
-          <h3>{{ selectedCount > 1 ? `为所选 ${selectedCount} 个文件添加标签` : '快速赋标' }}</h3>
-          <span v-if="props.busy" class="detail__hint">正在保存…</span>
+          <h3>{{ selectedCount > 1 ? t('detail.tags.titleMany', { count: selectedCount }) : t('detail.tags.title') }}</h3>
+          <span v-if="props.busy" class="detail__hint">{{ t('detail.saving') }}</span>
         </div>
 
         <form class="detail__tag-form" @submit.prevent="onSubmitAdd">
@@ -510,15 +514,15 @@ function reorderClass(name: string): Record<string, boolean> {
             type="text"
             autocomplete="off"
             spellcheck="false"
-            placeholder="输入标签名，回车添加"
-            aria-label="输入标签名添加标签"
+            :placeholder="t('detail.tagInputPlaceholder')"
+            :aria-label="t('detail.tagInputAria')"
           />
           <button
             type="submit"
             class="th-btn th-btn--soft detail__tag-submit"
             :disabled="props.busy || quickInput.trim() === ''"
-            title="添加标签"
-            aria-label="添加标签"
+            :title="t('detail.addTagTitle')"
+            :aria-label="t('detail.addTagTitle')"
           >
             <AppIcon name="plus" :size="14" />
           </button>
@@ -539,28 +543,28 @@ function reorderClass(name: string): Record<string, boolean> {
               removable
               draggable
               :interactive="false"
-              :title="`拖动调整顺序，或拖到搜索栏、常用组；点 × 移除`"
+              :title="t('detail.tagDragTitle')"
               @dragstart="onTagDragStart($event, tag.name)"
               @dragend="onTagDragEnd"
               @remove="emit('removeTag', tag.name)"
             />
           </li>
-          <li v-if="props.tags.length === 0" class="detail__no-tags">这个文件还没有标签</li>
+          <li v-if="props.tags.length === 0" class="detail__no-tags">{{ t('detail.noTags') }}</li>
         </ul>
 
         <p class="detail__hint detail__drop-hint">
-          可以拖动标签调整顺序，也可拖到搜索栏或常用组；把左侧标签或常用组拖到这里赋标。
+          {{ t('detail.tagsHint') }}
         </p>
       </section>
 
       <form class="detail__tags" @submit.prevent="commitNote">
         <div class="detail__section-head">
-          <h3>文件备注</h3>
+          <h3>{{ t('detail.note.title') }}</h3>
           <button type="submit" class="th-btn th-btn--sm th-btn--soft"
-            :disabled="busy || note === (file?.note ?? '')">保存备注</button>
+            :disabled="busy || note === (file?.note ?? '')">{{ t('detail.note.save') }}</button>
         </div>
-        <textarea v-model="note" class="th-input" rows="3" aria-label="文件备注" spellcheck="false"
-          placeholder="为当前文件添加备注…" style="width:100%; height:auto; resize:vertical; padding:8px"
+        <textarea v-model="note" class="th-input" rows="3" :aria-label="t('detail.note.aria')" spellcheck="false"
+          :placeholder="t('detail.note.placeholder')" style="width:100%; height:auto; resize:vertical; padding:8px"
           @keydown.ctrl.enter.prevent="commitNote" />
       </form>
 
@@ -572,7 +576,7 @@ function reorderClass(name: string): Record<string, boolean> {
           @click="detailsOpen = !detailsOpen"
         >
           <AppIcon :name="detailsOpen ? 'chevron-down' : 'chevron-right'" :size="13" />
-          详细信息
+          {{ t('detail.info') }}
         </button>
         <dl v-if="detailsOpen" class="detail__list">
           <div v-for="item in details" :key="item.label" class="detail__pair">

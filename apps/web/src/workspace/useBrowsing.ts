@@ -3,6 +3,7 @@
  * WorkspaceView 持有实际状态并传给 FileList；FileList 只读取 `browsing`，
  * 通过 `browse` 事件提交要改动的字段，不直接修改状态。
  */
+import { t } from '../i18n';
 
 /** 排序字段：名称、大小、原件修改时间、业务更新时间、路径与文件类型。 */
 export type BrowsingSortBy = 'name' | 'size' | 'modifiedAt' | 'updatedAt' | 'path' | 'type';
@@ -29,14 +30,14 @@ export interface BrowsingState {
   pageSize: number;
 }
 
-/** 排序字段选项与中文标签。 */
+/** 排序字段选项与当前界面语言下的标签；label 为读取器，切换语言后重新求值。 */
 export const BROWSING_SORT_OPTIONS: ReadonlyArray<{ value: BrowsingSortBy; label: string }> = [
-  { value: 'updatedAt', label: '更新时间' },
-  { value: 'modifiedAt', label: '修改时间' },
-  { value: 'name', label: '名称' },
-  { value: 'size', label: '大小' },
-  { value: 'path', label: '路径' },
-  { value: 'type', label: '类型' },
+  { value: 'updatedAt', get label() { return t('browsing.sort.updatedAt'); } },
+  { value: 'modifiedAt', get label() { return t('browsing.sort.modifiedAt'); } },
+  { value: 'name', get label() { return t('browsing.sort.name'); } },
+  { value: 'size', get label() { return t('browsing.sort.size'); } },
+  { value: 'path', get label() { return t('browsing.sort.path'); } },
+  { value: 'type', get label() { return t('browsing.sort.type'); } },
 ];
 
 /** 默认每页条数，与列表默认载入条数保持一致。 */
@@ -45,10 +46,14 @@ export const DEFAULT_BROWSING_PAGE_SIZE = 50;
 /** 分页可选每页条数。 */
 export const BROWSING_PAGE_SIZE_OPTIONS: readonly number[] = [20, DEFAULT_BROWSING_PAGE_SIZE, 100];
 
-/** 排序方向的中文文案。 */
+/** 排序方向的当前界面语言文案；读取时求值，切换语言后更新。 */
 export const BROWSING_SORT_ORDER_LABELS: Readonly<Record<BrowsingSortOrder, string>> = {
-  asc: '升序',
-  desc: '降序',
+  get asc() {
+    return t('browsing.order.asc');
+  },
+  get desc() {
+    return t('browsing.order.desc');
+  },
 };
 
 /** 默认浏览状态：按原件修改时间降序、无限滚动、第一页、每页 50 条。 */

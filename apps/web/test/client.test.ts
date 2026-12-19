@@ -29,6 +29,10 @@ import {
   type ApiBaseUrl,
   type BridgeProbe,
 } from '../src/api/client';
+import { setLocalePreference } from './test-languages';
+
+// 既有断言针对中文文案；显式固定为中文，避免依赖 Node 环境的语言回退。
+setLocalePreference('zh-CN');
 
 /** 测试开始前的默认适配器，测试结束后还原。 */
 const DEFAULT_ADAPTER = apiClient.defaults.adapter;

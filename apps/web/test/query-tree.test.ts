@@ -58,6 +58,10 @@ import {
   type DropPosition,
   type EditNode,
 } from '../src/query/tree';
+import { setLocalePreference } from './test-languages';
+
+// 既有断言针对中文文案；显式固定为中文，避免依赖 Node 环境的语言回退。
+setLocalePreference('zh-CN');
 
 /** 构造测试用的树：根（全部）下 [标签 A, 分组（任一）[关键词 x, 关键词 y], 标签 B]。 */
 function makeTree(): EditNode {

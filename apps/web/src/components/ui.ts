@@ -2,6 +2,7 @@
  * 界面层共用的纯函数与小类型：图标名、标签配色、文件类型与查询文本匹配。
  * 不依赖组件实例，方便被多个展示组件复用，也方便单独核对。
  */
+import { t, type MessageKey } from '../i18n';
 
 /** 统一图标集合的名称。 */
 export type IconName =
@@ -163,21 +164,26 @@ export const FILE_KIND_ICONS: Readonly<Record<FileKind, IconName>> = {
   file: 'file',
 };
 
-/** 文件大类的中文名，用作图标提示文字。 */
-export const FILE_KIND_LABELS: Readonly<Record<FileKind, string>> = {
-  image: '图片',
-  pdf: 'PDF 文档',
-  markdown: 'Markdown',
-  doc: '文档',
-  sheet: '表格',
-  slide: '演示文稿',
-  archive: '压缩包',
-  code: '代码',
-  video: '视频',
-  audio: '音频',
-  text: '文本',
-  file: '文件',
+/** 文件大类对应的文案键。 */
+const FILE_KIND_LABEL_KEYS: Readonly<Record<FileKind, MessageKey>> = {
+  image: 'fileKind.image',
+  pdf: 'fileKind.pdf',
+  markdown: 'fileKind.markdown',
+  doc: 'fileKind.doc',
+  sheet: 'fileKind.sheet',
+  slide: 'fileKind.slide',
+  archive: 'fileKind.archive',
+  code: 'fileKind.code',
+  video: 'fileKind.video',
+  audio: 'fileKind.audio',
+  text: 'fileKind.text',
+  file: 'fileKind.file',
 };
+
+/** 取文件大类在当前界面语言下的显示名，用作图标提示与详情展示。 */
+export function fileKindLabel(kind: FileKind): string {
+  return t(FILE_KIND_LABEL_KEYS[kind]);
+}
 
 /** 标签配色数量。 */
 export const TAG_TONE_COUNT = 10;

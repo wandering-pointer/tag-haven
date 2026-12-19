@@ -8,6 +8,7 @@
  */
 import { computed, inject, provide, type ComputedRef, type InjectionKey } from 'vue';
 import type { ProjectTag, TagColor } from '../api/project';
+import type { MessageKey } from '../i18n';
 import { normalizeText } from './normalize';
 
 /** RGB 三元组，取值 0 到 255。 */
@@ -121,22 +122,24 @@ const HEX_BASE_PATTERN = /^[0-9a-f]{6}$/;
 
 /** 预设色板里的一个主色。 */
 export interface TagColorPreset {
-  /** 预设中文名。 */
+  /** 预设中文规范名，作为稳定标识与测试键，不随界面语言变化。 */
   name: string;
+  /** 界面展示名称的文案键；展示时按当前语言翻译，避免切换语言改变保存的数据。 */
+  labelKey: MessageKey;
   /** 预设主色，规范写法。 */
   base: string;
 }
 
 /** 预设主色色板，取参考页的示例主色；亮黄比金黄更亮、更偏黄绿，用来明显区分两者。 */
 export const TAG_COLOR_PRESETS: readonly TagColorPreset[] = [
-  { name: '金黄', base: '#F1B800' },
-  { name: '橙色', base: '#FF832A' },
-  { name: '青蓝', base: '#09B3D0' },
-  { name: '靛紫', base: '#7367EF' },
-  { name: '亮黄', base: '#FFE600' },
-  { name: '翠绿', base: '#50B343' },
-  { name: '墨黑', base: '#000000' },
-  { name: '纯白', base: '#FFFFFF' },
+  { name: '金黄', labelKey: 'palette.color.gold', base: '#F1B800' },
+  { name: '橙色', labelKey: 'palette.color.orange', base: '#FF832A' },
+  { name: '青蓝', labelKey: 'palette.color.cyan', base: '#09B3D0' },
+  { name: '靛紫', labelKey: 'palette.color.indigo', base: '#7367EF' },
+  { name: '亮黄', labelKey: 'palette.color.brightYellow', base: '#FFE600' },
+  { name: '翠绿', labelKey: 'palette.color.green', base: '#50B343' },
+  { name: '墨黑', labelKey: 'palette.color.black', base: '#000000' },
+  { name: '纯白', labelKey: 'palette.color.white', base: '#FFFFFF' },
 ];
 
 /** 把数值限制在 0 到 1 之间。 */

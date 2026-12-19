@@ -1,12 +1,19 @@
 <script setup lang="ts">
 /**
- * 设置面板：集中放置应用级偏好，当前提供亮色、暗黑与跟随系统三种外观。
+ * 设置面板：集中放置外观、内置语言与外置语言包等应用级偏好。
  *
  * 面板以全局浮层渲染到 body，任何页面都可通过 `openSettings()` 打开；
  * 打开时把焦点移到关闭按钮，关闭后还给触发它的元素，Esc 与点击遮罩均可关闭。
  */
-import { nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import AppIcon from './AppIcon.vue';
+import {
+  languagePacks,
+  localeState,
+  setLocalePreference,
+  t,
+  type LocalePreference,
+} from '../i18n';
 import {
   appearance,
   closeSettings,
@@ -14,22 +21,47 @@ import {
   type ThemePreference,
 } from '../styles/appearance';
 
-/** 主题选项：按展示顺序列出取值、名称与说明。 */
-const THEME_OPTIONS: readonly {
+/** 主题选项：按展示顺序列出取值、名称与说明，随界面语言变化。 */
+const themeOptions = computed<readonly {
   value: ThemePreference;
   label: string;
   description: string;
-}[] = [
-  { value: 'light', label: '亮色', description: '始终使用明亮的界面' },
-  { value: 'dark', label: '暗黑', description: '始终使用深色界面' },
-  { value: 'system', label: '跟随系统', description: '随系统外观自动切换' },
-];
+}[]>(() => [
+  { value: 'light', label: t('settings.theme.light'), description: t('settings.theme.lightDesc') },
+  { value: 'dark', label: t('settings.theme.dark'), description: t('settings.theme.darkDesc') },
+  {
+    value: 'system',
+    label: t('settings.theme.system'),
+    description: t('settings.theme.systemDesc'),
+  },
+]);
 
-/** 当前生效主题的中文名，用于说明文字。 */
-const resolvedLabels: Readonly<Record<'light' | 'dark', string>> = {
-  light: '亮色',
-  dark: '暗黑',
-};
+/** 当前生效主题的名称，用于说明文字。 */
+const resolvedLabels = computed<Readonly<Record<'light' | 'dark', string>>>(() => ({
+  light: t('settings.theme.light'),
+  dark: t('settings.theme.dark'),
+}));
+
+/** 每张语言卡片用自身语言，只有跟随系统选项使用当前界面语言。 */
+const languageOptions = computed<readonly {
+  value: LocalePreference;
+  label: string;
+  description: string;
+}[]>(() => [
+  {
+    value: 'system',
+    label: t('settings.language.system'),
+    description: t('settings.language.systemDesc'),
+  },
+  ...Array.from(languagePacks, ([value, pack]) => ({
+    value, label: pack.name, description: pack.description,
+  })),
+]);
+
+/** 当前生效语言的名称，用于说明文字。 */
+const currentLanguageLabel = computed(() =>
+  languagePacks.get(localeState.locale)?.name ?? localeState.locale,
+);
 
 /** 关闭按钮，打开面板后聚焦到它。 */
 const closeButton = ref<HTMLButtonElement | null>(null);
@@ -90,14 +122,14 @@ onBeforeUnmount(() => {
         <header class="th-modal__head">
           <h2 id="settings-title" class="th-modal__title">
             <AppIcon name="settings" :size="16" />
-            设置
+            {{ t('settings.title') }}
           </h2>
           <button
             ref="closeButton"
             type="button"
             class="th-icon-btn"
-            title="关闭"
-            aria-label="关闭设置"
+            :title="t('settings.close')"
+            :aria-label="t('settings.closeAria')"
             @click="closeSettings"
           >
             <AppIcon name="x" :size="15" />
@@ -107,15 +139,15 @@ onBeforeUnmount(() => {
         <div class="th-modal__body settings__body">
           <section class="settings__section" aria-labelledby="settings-appearance-title">
             <div class="settings__section-head">
-              <h3 id="settings-appearance-title" class="settings__section-title">外观</h3>
+              <h3 id="settings-appearance-title" class="settings__section-title">{{ t('settings.appearance.title') }}</h3>
               <p class="settings__section-desc">
-                选择界面的显示方式，当前正在使用{{ resolvedLabels[appearance.resolvedTheme] }}。
+                {{ t('settings.appearance.desc', { theme: resolvedLabels[appearance.resolvedTheme] }) }}
               </p>
             </div>
 
-            <div class="settings__themes" role="radiogroup" aria-label="外观主题">
+            <div class="settings__themes" role="radiogroup" :aria-label="t('settings.appearance.themeGroup')">
               <button
-                v-for="option in THEME_OPTIONS"
+                v-for="option in themeOptions"
                 :key="option.value"
                 type="button"
                 role="radio"
@@ -149,9 +181,44 @@ onBeforeUnmount(() => {
                 </span>
               </button>
             </div>
+            <p class="settings__hint">{{ t('settings.appearance.hint') }}</p>
           </section>
 
-          <p class="settings__hint">外观选择保存在这台设备上，下次打开时自动生效。</p>
+          <section class="settings__section" aria-labelledby="settings-language-title">
+            <div class="settings__section-head">
+              <h3 id="settings-language-title" class="settings__section-title">{{ t('settings.language.title') }}</h3>
+              <p class="settings__section-desc">{{ t('settings.language.desc') }}</p>
+            </div>
+
+            <div class="settings__languages" role="radiogroup" :aria-label="t('settings.language.groupAria')">
+              <button
+                v-for="option in languageOptions"
+                :key="option.value"
+                type="button"
+                role="radio"
+                class="settings-language"
+                :lang="option.value === 'system' ? localeState.locale : option.value"
+                :class="{ 'is-active': localeState.preference === option.value }"
+                :aria-checked="localeState.preference === option.value"
+                @click="setLocalePreference(option.value)"
+              >
+                <span class="settings-language__name">{{ option.label }}</span>
+                <span class="settings-language__desc">{{ option.description }}</span>
+                <span class="settings-language__mark" aria-hidden="true">
+                  <AppIcon
+                    v-if="localeState.preference === option.value"
+                    name="check"
+                    :size="12"
+                    :stroke-width="2.2"
+                  />
+                </span>
+              </button>
+            </div>
+            <p class="settings__language-current">
+              {{ t('settings.language.current', { language: currentLanguageLabel }) }}
+            </p>
+            <p class="settings__hint">{{ t('settings.language.hint') }}</p>
+          </section>
         </div>
       </section>
     </div>
@@ -199,6 +266,88 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
+}
+
+.settings__languages {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.settings-language {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--th-border);
+  border-radius: 12px;
+  background: var(--th-surface);
+  color: var(--th-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.12s ease,
+    background-color 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.settings-language:hover {
+  border-color: var(--th-border-strong);
+  background: var(--th-surface-muted);
+}
+
+.settings-language.is-active {
+  border-color: var(--th-accent);
+  background: var(--th-accent-softer);
+  box-shadow: 0 0 0 3px var(--th-accent-ring);
+}
+
+.settings-language__name {
+  overflow-wrap: anywhere;
+  padding-right: 22px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.settings-language__desc {
+  overflow-wrap: anywhere;
+  color: var(--th-text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.settings-language__mark {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--th-border-strong);
+  border-radius: 50%;
+  background: var(--th-surface);
+  color: transparent;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.settings-language.is-active .settings-language__mark {
+  border-color: var(--th-accent);
+  background: var(--th-accent);
+  color: #ffffff;
+}
+
+.settings__language-current {
+  margin: 0;
+  color: var(--th-text-muted);
+  font-size: 12px;
 }
 
 .settings-theme {
@@ -394,6 +543,10 @@ onBeforeUnmount(() => {
 
 @media (max-width: 520px) {
   .settings__themes {
+    grid-template-columns: 1fr;
+  }
+
+  .settings__languages {
     grid-template-columns: 1fr;
   }
 

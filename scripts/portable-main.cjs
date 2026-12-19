@@ -7,6 +7,7 @@ const http = require('node:http');
 const { startLocalServer, SERVER_HOST } = require('./server-host.js');
 const { pickSelectedDirectory } = require('./window-security.js');
 const { registerDesktopFileHandlers } = require('./desktop-file-bridge.js');
+const { resolveDesktopLocaleContext } = require('./locale-config.js');
 
 /** 只发布首页与构建后的静态资源，不对外提供任意路径读取。 */
 const web = path.join(__dirname, 'web');
@@ -19,6 +20,22 @@ let main;
 let origin;
 let closing = false;
 let closed = false;
+
+/** 解析便携版语言上下文：优先 exe 同级目录，兼容应用目录与 cwd。 */
+function detectLocale(systemLocale) {
+  return resolveDesktopLocaleContext({
+    packaged: true,
+    execPath: process.execPath,
+    cwd: process.cwd(),
+    appPath: app.getAppPath(),
+    repoRoot: '',
+    env: process.env,
+    systemLocale,
+  });
+}
+
+/** 应用就绪后只读取一次语言配置与语言包。 */
+let locale;
 
 /** 仅接受静态页面自身的回环 Host。 */
 const page = http.createServer((req, res) => {
@@ -47,6 +64,8 @@ function trusted(event) {
 
 /** 全局只保存最近记录，项目数据库由后端在用户选择的项目内建立。 */
 async function start() {
+  // 应用就绪后补上系统语言，用于未配置 locale.json 时的兜底文案。
+  locale = detectLocale(app.getPreferredSystemLanguages()[0] ?? app.getLocale());
   await new Promise((resolve, reject) => {
     page.once('error', reject);
     page.listen(0, SERVER_HOST, resolve);
@@ -55,15 +74,23 @@ async function start() {
   backend = startLocalServer({
     serverDir, entryPath: path.join(serverDir, 'dist', 'index.js'),
     nodePath: process.execPath, electronNode: true,
-    env: { TAGHAVEN_CONFIG_DIR: path.join(app.getPath('userData'), 'config'), TAGHAVEN_TRUSTED_ORIGINS: origin },
+    env: {
+      TAGHAVEN_CONFIG_DIR: path.join(app.getPath('userData'), 'config'),
+      TAGHAVEN_TRUSTED_ORIGINS: origin,
+      TAGHAVEN_LOCALE: locale.configured ?? '',
+    },
   });
   await backend.waitUntilReady();
   if (closing) return;
   ipcMain.handle('app:get-server-port', (event) => trusted(event) ? String(backend.getAddress()?.port ?? '') : '');
+  ipcMain.handle('app:get-locale', (event, request) => {
+    if (!trusted(event)) return null;
+    return request === 'packs' ? locale.packs : locale.effective;
+  });
   ipcMain.handle('app:select-project-directory', async (event) => {
     if (!trusted(event)) return null;
     const result = await dialog.showOpenDialog(main, {
-      title: '选择项目目录', properties: ['openDirectory', 'createDirectory'],
+      title: locale.texts.selectDirectoryTitle, properties: ['openDirectory', 'createDirectory'],
     });
     return trusted(event) ? pickSelectedDirectory(result.canceled, result.filePaths) : null;
   });
@@ -102,6 +129,13 @@ app.on('before-quit', (event) => {
 app.on('window-all-closed', () => app.quit());
 if (!app.requestSingleInstanceLock()) app.quit();
 else app.whenReady().then(start).catch(() => {
-  if (!closing) dialog.showErrorBox('启动失败', '请检查程序目录是否完整、用户数据目录是否可写。');
+  if (!closing) {
+    if (!locale) {
+      dialog.showErrorBox('TagHaven', '未找到有效语言包。请检查 languages/ 目录。\nNo valid language packs in languages/.');
+      app.exit(1);
+      return;
+    }
+    dialog.showErrorBox(locale.texts.startupFailedTitle, locale.texts.startupFailedMessage);
+  }
   app.quit();
 });

@@ -4,6 +4,7 @@
  * 所有操作都不修改传入的节点，而是返回新的根节点；操作不合法时原样返回传入的根节点。
  */
 import type { QueryNode } from '@tag-haven/shared';
+import { t, type MessageKey } from '../i18n';
 
 /** 根节点标识：根节点是隐含的顶层分组，始终存在，不可删除、移动或包裹。 */
 export const ROOT_ID = 0;
@@ -36,16 +37,36 @@ export interface KindMeta {
   placeholder: string;
 }
 
-/** 节点种类的界面文案与说明。 */
-export const KIND_META: Readonly<Record<EditKind, KindMeta>> = {
-  tag: { label: '标签', hint: '精确匹配一个在用标签', placeholder: '标签名' },
-  keyword: { label: '关键词', hint: '在文件名、目录或标题中做子串匹配', placeholder: '关键词' },
-  space: { label: '目录及子目录', hint: '该目录及其后代', placeholder: '目录路径' },
-  dir: { label: '仅此目录', hint: '仅该目录本身', placeholder: '目录路径' },
-  and: { label: '全部', hint: '子条件都要满足', placeholder: '' },
-  or: { label: '任一', hint: '子条件满足其一', placeholder: '' },
-  not: { label: '非', hint: '排除满足子条件的文件', placeholder: '' },
+/** 各类节点对应的文案键；分隔开的占位文案为空串表示没有取值输入框。 */
+const KIND_META_KEYS: Readonly<
+  Record<EditKind, { label: MessageKey; hint: MessageKey; placeholder: MessageKey | null }>
+> = {
+  tag: { label: 'query.kind.tag', hint: 'query.kind.tagHint', placeholder: 'query.kind.tagPlaceholder' },
+  keyword: {
+    label: 'query.kind.keyword',
+    hint: 'query.kind.keywordHint',
+    placeholder: 'query.kind.keywordPlaceholder',
+  },
+  space: {
+    label: 'query.kind.space',
+    hint: 'query.kind.spaceHint',
+    placeholder: 'query.kind.spacePlaceholder',
+  },
+  dir: { label: 'query.kind.dir', hint: 'query.kind.dirHint', placeholder: 'query.kind.dirPlaceholder' },
+  and: { label: 'query.kind.and', hint: 'query.kind.andHint', placeholder: null },
+  or: { label: 'query.kind.or', hint: 'query.kind.orHint', placeholder: null },
+  not: { label: 'query.kind.not', hint: 'query.kind.notHint', placeholder: null },
 };
+
+/** 取节点种类在当前界面语言下的名称、说明与取值提示；在模板与计算属性中调用会随语言切换更新。 */
+export function kindMetaOf(kind: EditKind): KindMeta {
+  const keys = KIND_META_KEYS[kind];
+  return {
+    label: t(keys.label),
+    hint: t(keys.hint),
+    placeholder: keys.placeholder === null ? '' : t(keys.placeholder),
+  };
+}
 
 /** 可编辑条件节点：叶子用 value，分组与非用 children。 */
 export interface EditNode {
@@ -169,7 +190,7 @@ function toLeafQuery(node: EditNode): QueryNode {
   if (isLeafKind(kind)) {
     return { kind, value: node.value };
   }
-  throw new Error('节点不是叶子条件');
+  throw new Error(t('query.error.notLeaf'));
 }
 
 /** 可编辑节点 → 共享条件树。 */
@@ -180,7 +201,7 @@ export function toQueryNode(node: EditNode): QueryNode {
   if (node.kind === 'not') {
     const child = node.children[0];
     if (!child) {
-      throw new Error('「非」缺少子条件');
+      throw new Error(t('query.error.notChild'));
     }
     return { kind: 'not', child: toQueryNode(child) };
   }
@@ -620,11 +641,16 @@ export function listRows(root: EditNode): RowEntry[] {
 /** 节点的读屏与提示文案。 */
 export function describeNode(node: EditNode): string {
   if (isLeafKind(node.kind)) {
-    const label = KIND_META[node.kind].label;
-    return node.value.trim() ? `${label}：${node.value}` : `${label}（未填写）`;
+    const label = kindMetaOf(node.kind).label;
+    return node.value.trim()
+      ? t('query.describe.leaf', { label, value: node.value })
+      : t('query.describe.leafEmpty', { label });
   }
   if (node.kind === 'not') {
-    return '非';
+    return t('query.kind.not');
   }
-  return `${KIND_META[node.kind].label}（${node.children.length} 个子条件）`;
+  return t('query.describe.group', {
+    label: kindMetaOf(node.kind).label,
+    count: node.children.length,
+  });
 }

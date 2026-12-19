@@ -2,6 +2,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { enqueueThumbnail } from '../src/workspace/thumbnailQueue';
+import { setLocalePreference } from './test-languages';
+
+// 既有断言针对中文文案；显式固定为中文，避免依赖 Node 环境的语言回退。
+setLocalePreference('zh-CN');
 
 test('只解码视口内待处理项，取消后不展示迟到结果，失败仍释放队列', async () => {
   const started: number[] = [];

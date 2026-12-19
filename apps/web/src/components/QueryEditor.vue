@@ -8,7 +8,6 @@ import { computed, nextTick, ref, useId, watch } from 'vue';
 import { parseQuery, serializeQuery, type QueryNode } from '@tag-haven/shared';
 import {
   GROUP_KINDS,
-  KIND_META,
   LEAF_KINDS,
   ROOT_ID,
   buildRoot,
@@ -32,6 +31,7 @@ import {
   insertRelative,
   isGroupKind,
   isLeafKind,
+  kindMetaOf,
   listRows,
   moveDownNode,
   moveNode,
@@ -53,6 +53,7 @@ import {
   type GroupKind,
   type RowEntry,
 } from '../query/tree';
+import { t } from '../i18n';
 
 /** 编辑方式：文本或可视化。 */
 type EditorMode = 'text' | 'visual';
@@ -167,7 +168,7 @@ const alertText = computed(() => {
       return '';
     }
     return switchBlocked.value
-      ? `${textError.value}，修正后才能切换到可视化编辑`
+      ? t('query.alert.fixBeforeVisual', { error: textError.value })
       : textError.value;
   }
   return visualError.value;
@@ -227,13 +228,13 @@ const canUnwrap = computed(
 /** 状态说明文案。 */
 const statusText = computed(() => {
   if (mode.value === 'text') {
-    return props.modelValue.trim() ? '' : '空查询：浏览当前范围';
+    return props.modelValue.trim() ? '' : t('query.status.empty');
   }
   const count = countLeaves(root.value);
   if (count === 0) {
-    return '还没有条件：浏览当前范围。把条件拖进来，或点上面的按钮添加。';
+    return t('query.status.noConditions');
   }
-  return `共 ${count} 个条件`;
+  return t('query.status.count', { count });
 });
 
 /** 行的元素标识，供读屏软件定位当前选中项。 */
@@ -290,7 +291,7 @@ function setRoot(next: EditNode): void {
 function syncFromTree(next: EditNode): void {
   const incomplete = collectIncomplete(next);
   if (incomplete.length > 0) {
-    visualError.value = `还有 ${incomplete.length} 个条件没有填完，填完后才会更新查询文本`;
+    visualError.value = t('query.visual.incomplete', { count: incomplete.length });
     return;
   }
   try {
@@ -649,7 +650,7 @@ function onPaletteDragStart(event: DragEvent, kind: EditKind): void {
   dropHint.value = null;
   if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = 'copy';
-    event.dataTransfer.setData('text/plain', KIND_META[kind].label);
+  event.dataTransfer.setData('text/plain', kindMetaOf(kind).label);
   }
 }
 
@@ -759,7 +760,7 @@ function onRowClick(event: MouseEvent, id: number): void {
 <template>
   <div class="query-editor" :data-mode="mode">
     <div class="query-editor__header">
-      <div class="query-editor__modes" role="group" aria-label="编辑方式">
+      <div class="query-editor__modes" role="group" :aria-label="t('query.modesAria')">
         <button
           type="button"
           class="query-editor__mode"
@@ -767,7 +768,7 @@ function onRowClick(event: MouseEvent, id: number): void {
           :aria-pressed="mode === 'text'"
           @click="switchMode('text')"
         >
-          文本
+          {{ t('query.modeText') }}
         </button>
         <button
           type="button"
@@ -776,14 +777,14 @@ function onRowClick(event: MouseEvent, id: number): void {
           :aria-pressed="mode === 'visual'"
           @click="switchMode('visual')"
         >
-          可视化
+          {{ t('query.modeVisual') }}
         </button>
       </div>
       <p class="query-editor__status">{{ statusText }}</p>
     </div>
 
     <div v-if="mode === 'text'" class="query-editor__text">
-      <label class="query-editor__label" :for="textAreaId">查询文本</label>
+      <label class="query-editor__label" :for="textAreaId">{{ t('query.textareaLabel') }}</label>
       <textarea
         :id="textAreaId"
         ref="textAreaEl"
@@ -793,20 +794,15 @@ function onRowClick(event: MouseEvent, id: number): void {
         :value="modelValue"
         :aria-invalid="textError ? 'true' : undefined"
         spellcheck="false"
-        placeholder="例如：tag:重要 + 报告"
+        :placeholder="t('query.placeholder')"
         @input="onTextInput"
       ></textarea>
-      <p class="query-editor__syntax">
-        语法：<code>tag:重要</code>、<code>space:目录</code>、<code>dir:目录</code>。
-        <code>+ 报告</code>、<code>a | b</code>、<code>-x</code>、<code>( )</code>。
-      </p>
-      <p class="query-editor__syntax">
-        双引号保留空白与运算符；空查询浏览当前范围。
-      </p>
+      <p class="query-editor__syntax">{{ t('query.syntax.example') }}</p>
+      <p class="query-editor__syntax">{{ t('query.syntax.quotes') }}</p>
     </div>
 
     <div v-else class="query-editor__visual">
-      <div class="query-editor__palette" role="group" aria-label="添加条件">
+      <div class="query-editor__palette" role="group" :aria-label="t('query.addGroupAria')">
         <button
           v-for="kind in PALETTE_KINDS"
           :key="kind"
@@ -814,23 +810,23 @@ function onRowClick(event: MouseEvent, id: number): void {
           class="query-editor__chip"
           :class="`query-editor__chip--${kind}`"
           draggable="true"
-          :title="`${KIND_META[kind].hint}；点一下添加，或拖到条件树里`"
+          :title="t('query.kindTitle', { hint: kindMetaOf(kind).hint })"
           @click="addCondition(kind)"
           @dragstart="onPaletteDragStart($event, kind)"
           @dragend="onDragEnd"
         >
-          {{ KIND_META[kind].label }}
+          {{ kindMetaOf(kind).label }}
         </button>
       </div>
 
-      <div class="query-editor__toolbar" role="group" aria-label="对选中的条件操作">
+      <div class="query-editor__toolbar" role="group" :aria-label="t('query.toolbarAria')">
         <button
           type="button"
           class="query-editor__action"
           :disabled="!canMoveUp"
           @click="runMove(moveUpNode)"
         >
-          上移
+          {{ t('query.action.moveUp') }}
         </button>
         <button
           type="button"
@@ -838,7 +834,7 @@ function onRowClick(event: MouseEvent, id: number): void {
           :disabled="!canMoveDown"
           @click="runMove(moveDownNode)"
         >
-          下移
+          {{ t('query.action.moveDown') }}
         </button>
         <button
           type="button"
@@ -846,7 +842,7 @@ function onRowClick(event: MouseEvent, id: number): void {
           :disabled="!canIndent"
           @click="runMove(indentNode)"
         >
-          缩进
+          {{ t('query.action.indent') }}
         </button>
         <button
           type="button"
@@ -854,7 +850,7 @@ function onRowClick(event: MouseEvent, id: number): void {
           :disabled="!canOutdent"
           @click="runMove(outdentNode)"
         >
-          提升
+          {{ t('query.action.outdent') }}
         </button>
         <button
           type="button"
@@ -862,7 +858,7 @@ function onRowClick(event: MouseEvent, id: number): void {
           :disabled="!canNegate"
           @click="negateActive"
         >
-          加「非」
+          {{ t('query.action.negate') }}
         </button>
         <button
           type="button"
@@ -870,7 +866,7 @@ function onRowClick(event: MouseEvent, id: number): void {
           :disabled="!hasSelection"
           @click="wrapActive"
         >
-          包进分组
+          {{ t('query.action.wrap') }}
         </button>
         <button
           type="button"
@@ -878,7 +874,7 @@ function onRowClick(event: MouseEvent, id: number): void {
           :disabled="!canUnwrap"
           @click="unwrapActive"
         >
-          解除分组
+          {{ t('query.action.unwrap') }}
         </button>
         <button
           type="button"
@@ -886,7 +882,7 @@ function onRowClick(event: MouseEvent, id: number): void {
           :disabled="!hasSelection"
           @click="removeActive"
         >
-          删除
+          {{ t('query.action.remove') }}
         </button>
       </div>
 
@@ -895,7 +891,7 @@ function onRowClick(event: MouseEvent, id: number): void {
         class="query-editor__tree"
         :class="{ 'is-drop-inside': dropHint?.targetId === ROOT_ID }"
         tabindex="0"
-        aria-label="条件树"
+        :aria-label="t('query.treeAria')"
         @keydown="onTreeKeydown"
         @click.self="activate(ROOT_ID)"
         @dragover="onTreeDragOver"
@@ -921,7 +917,7 @@ function onRowClick(event: MouseEvent, id: number): void {
             class="query-node__handle"
             draggable="true"
             tabindex="-1"
-            :aria-label="`拖动${describeNode(actionNode(row.node.id))}，也可以用 Alt+↑ 或 Alt+↓ 移动`"
+            :aria-label="t('query.dragAria', { node: describeNode(actionNode(row.node.id)) })"
             @dragstart="onNodeDragStart($event, row.node.id)"
             @dragend="onDragEnd"
           >
@@ -932,25 +928,25 @@ function onRowClick(event: MouseEvent, id: number): void {
             v-if="isLeafKind(row.node.kind)"
             class="query-node__kind"
             :value="row.node.kind"
-            :aria-label="`${KIND_META[row.node.kind].label}条件的种类`"
+            :aria-label="t('query.kindSelectAria', { label: kindMetaOf(row.node.kind).label })"
             @change="onKindChange(row.node.id, $event)"
           >
             <option v-for="kind in LEAF_KINDS" :key="kind" :value="kind">
-              {{ KIND_META[kind].label }}
+              {{ kindMetaOf(kind).label }}
             </option>
           </select>
           <select
             v-else-if="isGroupKind(row.node.kind)"
             class="query-node__kind"
             :value="row.node.kind"
-            :aria-label="`${KIND_META[row.node.kind].label}分组的连接方式`"
+            :aria-label="t('query.groupSelectAria', { label: kindMetaOf(row.node.kind).label })"
             @change="onKindChange(row.node.id, $event)"
           >
             <option v-for="kind in GROUP_KINDS" :key="kind" :value="kind">
-              {{ KIND_META[kind].label }}
+              {{ kindMetaOf(kind).label }}
             </option>
           </select>
-          <span v-else class="query-node__badge">非</span>
+          <span v-else class="query-node__badge">{{ t('query.kind.not') }}</span>
 
           <input
             v-if="isLeafKind(row.node.kind)"
@@ -958,48 +954,48 @@ function onRowClick(event: MouseEvent, id: number): void {
             type="text"
             :value="row.node.value"
             :list="suggestionListId(row.node.kind)"
-            :placeholder="KIND_META[row.node.kind].placeholder"
-            :aria-label="`${KIND_META[row.node.kind].label}条件的取值`"
+            :placeholder="kindMetaOf(row.node.kind).placeholder"
+            :aria-label="t('query.valueAria', { label: kindMetaOf(row.node.kind).label })"
             :aria-invalid="row.node.value.trim() === '' ? 'true' : undefined"
             spellcheck="false"
             @input="onValueInput(row.node.id, $event)"
             @keydown.esc.stop="focusTree"
           />
-          <span v-else class="query-node__summary">{{ KIND_META[row.node.kind].hint }}</span>
+          <span v-else class="query-node__summary">{{ kindMetaOf(row.node.kind).hint }}</span>
 
-          <span class="query-editor__visually-hidden">第 {{ row.depth }} 层</span>
+          <span class="query-editor__visually-hidden">{{ t('query.level', { depth: row.depth }) }}</span>
 
           <button
             type="button"
             class="query-node__remove"
             tabindex="-1"
-            :aria-label="`删除${describeNode(actionNode(row.node.id))}`"
+            :aria-label="t('query.deleteAria', { node: describeNode(actionNode(row.node.id)) })"
             @click.stop="removeById(row.node.id)"
           >
             ×
           </button>
         </li>
         <li v-if="rows.length === 0" class="query-editor__empty" data-tree-empty>
-          把上面的条件拖到这里，或点一下按钮添加。
+          {{ t('query.emptyTree') }}
         </li>
       </ul>
 
       <div class="query-editor__root">
         <label class="query-editor__root-label">
-          <span>顶层关系</span>
+          <span>{{ t('query.rootRelation') }}</span>
           <select class="query-node__kind" :value="rootKind" @change="onRootKindChange">
             <option v-for="kind in GROUP_KINDS" :key="kind" :value="kind">
-              {{ KIND_META[kind].label }}
+              {{ kindMetaOf(kind).label }}
             </option>
           </select>
         </label>
         <p class="query-editor__preview">
-          等价文本：<code>{{ modelValue || '（空）' }}</code>
+          {{ t('query.equivalentText') }}<code>{{ modelValue || t('query.emptyText') }}</code>
         </p>
       </div>
 
       <p class="query-editor__help">
-        键盘：↑↓ 选择，→ 缩进，← 提升，Alt+↑↓ 上下移动，Delete 删除，Enter 编辑取值，Esc 回到列表。
+        {{ t('query.keyboardHelp') }}
       </p>
 
       <datalist :id="tagListId">

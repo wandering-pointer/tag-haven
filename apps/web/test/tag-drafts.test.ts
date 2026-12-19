@@ -31,6 +31,10 @@ import {
   type TagDraft,
 } from '../src/components/tagDrafts';
 import { createTagColor } from '../src/workspace/tagPalette';
+import { setLocalePreference } from './test-languages';
+
+// 既有断言针对中文文案；显式固定为中文，避免依赖 Node 环境的语言回退。
+setLocalePreference('zh-CN');
 
 /** 测试用标签颜色：红。 */
 const RED: TagColor = createTagColor('#D93025');

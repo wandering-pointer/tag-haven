@@ -37,14 +37,14 @@ import {
   type WorkspaceController,
 } from './model';
 import { normalizeText, sanitizeTagName } from './normalize';
-import { ROOT_SPACE_TEXT } from './constants';
+import { rootSpaceText } from './constants';
+import { t } from '../i18n';
 import type { Feedback, PreviewState } from './types';
 
 /** 没有文件被选中时的提示。 */
-const NO_TARGET_MESSAGE = '没有选中文件：请先选中文件，或把标签拖到某个文件行上。';
-
-/** 替换标签时没有给出任何名称的展示文案。 */
-const EMPTY_TAG_LABEL = '（空）';
+function noTargetMessage(): string {
+  return t('common.noTarget');
+}
 
 /** 赋标结果：是否成功与给用户看的文案。 */
 interface DemoOutcome {
@@ -62,14 +62,14 @@ type GroupNamesLookup =
   | { ok: true; name: string; names: string[] }
   | { ok: false; message: string };
 
-/** 给标签名加上中文引号，便于在反馈文案里辨认。 */
+/** 给标签名加上当前语言的引号，便于在反馈文案里辨认。 */
 function quoteName(name: string): string {
-  return `「${name}」`;
+  return t('tagManager.groupQuoted', { name });
 }
 
-/** 把多个名称写成「A」「B」的形式。 */
+/** 把多个名称按当前语言连接。 */
 function quoteNames(names: readonly string[]): string {
-  return names.map(quoteName).join('、');
+  return names.map(quoteName).join(t('common.listSeparator'));
 }
 
   /** 取相对路径的文件名。 */
@@ -84,13 +84,13 @@ function quoteNames(names: readonly string[]): string {
   function cleanFileName(raw: string): { ok: true; name: string } | { ok: false; message: string } {
     const name = raw.trim();
     if (name === '') {
-      return { ok: false, message: '文件名不能为空。' };
+      return { ok: false, message: t('common.fileNameEmpty') };
     }
     if (name === '.' || name === '..') {
-      return { ok: false, message: '文件名不能是 . 或 ..。' };
+      return { ok: false, message: t('common.fileNameDots') };
     }
     if (/[\u0000-\u001f\u007f-\u009f/\\:]/.test(name)) {
-      return { ok: false, message: '文件名不能包含路径分隔符、冒号或控制字符。' };
+      return { ok: false, message: t('common.fileNameInvalid') };
     }
     return { ok: true, name };
   }
@@ -127,29 +127,36 @@ function toOutcome(
   total: number,
 ): DemoOutcome {
   if (total === 0) {
-    return { ok: false, message: NO_TARGET_MESSAGE };
+    return { ok: false, message: noTargetMessage() };
   }
   const skipped = total - changedCount;
   const suffix =
     skipped > 0
-      ? `，另有 ${skipped} 个${mode === 'remove' ? '没有' : mode === 'replace' ? '不变' : '已有'}`
+      ? t(
+          mode === 'remove'
+            ? 'batchOutcome.suffixNo'
+            : mode === 'replace'
+              ? 'batchOutcome.suffixUnchanged'
+              : 'batchOutcome.suffixHas',
+          { count: skipped },
+        )
       : '';
   if (changedCount === 0) {
     if (mode === 'remove') {
-      return { ok: true, message: `${total} 个文件都没有${label}，无需移除` };
+      return { ok: true, message: t('batchOutcome.allNoRemove', { total, label }) };
     }
     if (mode === 'replace') {
-      return { ok: true, message: `${total} 个文件的标签没有变化` };
+      return { ok: true, message: t('batchOutcome.noneChanged', { total }) };
     }
-    return { ok: true, message: `${total} 个文件都已有${label}，重复赋标无变化` };
+    return { ok: true, message: t('batchOutcome.allHad', { total, label }) };
   }
   if (mode === 'remove') {
-    return { ok: true, message: `已从 ${changedCount} 个文件移除${label}${suffix}` };
+    return { ok: true, message: t('batchOutcome.removed', { count: changedCount, label, suffix }) };
   }
   if (mode === 'replace') {
-    return { ok: true, message: `已把 ${changedCount} 个文件的标签设为${label}${suffix}` };
+    return { ok: true, message: t('batchOutcome.set', { count: changedCount, label, suffix }) };
   }
-  return { ok: true, message: `已给 ${changedCount} 个文件赋上${label}${suffix}` };
+  return { ok: true, message: t('batchOutcome.added', { count: changedCount, label, suffix }) };
 }
 
 /** 创建一份独立的内存示例状态。 */
@@ -227,7 +234,7 @@ export function useWorkspaceDemo(): WorkspaceController {
     buildSpaceTree(
       allSpaces.value,
       countFilesBySpace(files.value),
-      ROOT_SPACE_TEXT,
+      rootSpaceText(),
     ),
   );
 
@@ -248,7 +255,7 @@ export function useWorkspaceDemo(): WorkspaceController {
     }
     const text = getDemoPreviewText(fileId);
     return text === null
-      ? { kind: 'failed', message: '这个格式暂不支持预览，只展示基本信息。' }
+      ? { kind: 'failed', message: t('common.previewUnsupported') }
       : { kind: 'ready', text, truncated: false };
   });
 
@@ -263,18 +270,18 @@ export function useWorkspaceDemo(): WorkspaceController {
     labelOverride?: string,
   ): DemoOutcome {
     if (names.some((name) => sanitizeTagName(name) === null)) {
-      return { ok: false, message: '标签名不能为空或包含控制字符。' };
+      return { ok: false, message: t('common.tagNameInvalid') };
     }
     if (mode !== 'replace' && names.length === 0) {
-      return { ok: false, message: '标签名不能为空。' };
+      return { ok: false, message: t('common.tagNameEmpty') };
     }
     const cleaned = cleanNames(names, mode);
     if (cleaned === null) {
-      return { ok: false, message: '标签名不能为空。' };
+      return { ok: false, message: t('common.tagNameEmpty') };
     }
     const targets = fileIds ?? selectedIds.value;
     if (targets.length === 0) {
-      return { ok: false, message: NO_TARGET_MESSAGE };
+      return { ok: false, message: noTargetMessage() };
     }
     const targetSet = new Set(targets);
     const now = new Date().toISOString();
@@ -292,7 +299,7 @@ export function useWorkspaceDemo(): WorkspaceController {
       changedCount += 1;
       return { ...file, tags: nextTags, updatedAt: now, revision: file.revision + 1 };
     });
-    const label = labelOverride ?? (quoteNames(cleaned) || EMPTY_TAG_LABEL);
+    const label = labelOverride ?? (quoteNames(cleaned) || t('common.empty'));
     return toOutcome(mode, label, changedCount, matched);
   }
 
@@ -300,11 +307,11 @@ export function useWorkspaceDemo(): WorkspaceController {
   function groupNamesOf(groupId: string): GroupNamesLookup {
     const entry = groupsOf(manifest.value).find((item) => item.group.id === groupId);
     if (!entry) {
-      return { ok: false, message: '这个快捷组不存在。' };
+      return { ok: false, message: t('common.groupMissing') };
     }
     const names = entry.tags.map((tag) => tag.name);
     if (names.length === 0) {
-      return { ok: false, message: `快捷组「${entry.group.name}」里没有预设标签。` };
+      return { ok: false, message: t('common.groupNoTags', { name: entry.group.name }) };
     }
     return { ok: true, name: entry.group.name, names };
   }
@@ -313,7 +320,7 @@ export function useWorkspaceDemo(): WorkspaceController {
   function presetNameOf(tagId: string): PresetNameLookup {
     const tag = presetTags.value.find((item) => item.id === tagId);
     if (!tag) {
-      return { ok: false, message: '这个标签不存在。' };
+      return { ok: false, message: t('common.tagMissing') };
     }
     return { ok: true, name: tag.name };
   }
@@ -322,16 +329,16 @@ export function useWorkspaceDemo(): WorkspaceController {
   function removeTagFromFile(fileId: string, name: string): DemoOutcome {
     const file = files.value.find((item) => item.fileId === fileId);
     if (!file) {
-      return { ok: false, message: '找不到这个文件。' };
+      return { ok: false, message: t('common.fileNotFound') };
     }
     const trimmed = name.trim();
     if (trimmed === '') {
-      return { ok: false, message: '标签名不能为空。' };
+      return { ok: false, message: t('common.tagNameEmpty') };
     }
     const nextTags = file.tags.filter((tag) => normalizeText(tag) !== normalizeText(trimmed));
     const fileName = nameOfPath(file.relativePath);
     if (nextTags.length === file.tags.length) {
-      return { ok: true, message: `「${fileName}」上没有「${trimmed}」` };
+      return { ok: true, message: t('common.tagNotOnFile', { file: fileName, tag: trimmed }) };
     }
     files.value = files.value.map((item) =>
       item.fileId === fileId
@@ -343,7 +350,7 @@ export function useWorkspaceDemo(): WorkspaceController {
           }
         : item,
     );
-    return { ok: true, message: `已从「${fileName}」解除「${trimmed}」` };
+    return { ok: true, message: t('common.removedTag', { file: fileName, tag: trimmed }) };
   }
 
   return {
@@ -362,13 +369,13 @@ export function useWorkspaceDemo(): WorkspaceController {
       if (!file) return false;
       file.note = note.trim();
       file.updatedAt = new Date().toISOString();
-      feedback.value = { ok: true, message: '备注已更新' };
+      feedback.value = { ok: true, message: t('common.noteUpdated') };
       return true;
     },
     async renameFile(fileId, name) {
       const file = files.value.find((item) => item.fileId === fileId);
       if (!file) {
-        feedback.value = { ok: false, message: '这个文件已不在当前项目里，请重新加载。' };
+        feedback.value = { ok: false, message: t('common.fileMissing') };
         return false;
       }
       const cleaned = cleanFileName(name);
@@ -377,12 +384,12 @@ export function useWorkspaceDemo(): WorkspaceController {
         return false;
       }
       if (file.present === false) {
-        feedback.value = { ok: false, message: '原件缺失，无法重命名。' };
+        feedback.value = { ok: false, message: t('common.originalMissingRename') };
         return false;
       }
       const oldName = fileNameOf(file.relativePath);
       if (cleaned.name === oldName) {
-        feedback.value = { ok: true, message: '文件名没有变化' };
+        feedback.value = { ok: true, message: t('common.fileNameUnchanged') };
         return true;
       }
       const directory = parentDirectoryOf(file.relativePath);
@@ -392,7 +399,7 @@ export function useWorkspaceDemo(): WorkspaceController {
         (item) => item.fileId !== fileId && item.relativePath === relativePath,
       );
       if (duplicate) {
-        feedback.value = { ok: false, message: '同一目录下已有同名文件。' };
+        feedback.value = { ok: false, message: t('common.renameConflict') };
         return false;
       }
       files.value = files.value.map((item) =>
@@ -405,37 +412,37 @@ export function useWorkspaceDemo(): WorkspaceController {
             }
           : item,
       );
-      feedback.value = { ok: true, message: `已把「${oldName}」重命名为「${cleaned.name}」` };
+      feedback.value = { ok: true, message: t('common.renamed', { oldName, newName: cleaned.name }) };
       return true;
     },
     async deleteFile(fileId) {
       const file = files.value.find((item) => item.fileId === fileId);
       if (!file) {
-        feedback.value = { ok: false, message: '这个文件已不在当前项目里，请重新加载。' };
+        feedback.value = { ok: false, message: t('common.fileMissing') };
         return false;
       }
       if (file.present === false) {
-        feedback.value = { ok: false, message: '原件缺失，无法删除。' };
+        feedback.value = { ok: false, message: t('common.originalMissingDelete') };
         return false;
       }
       const name = fileNameOf(file.relativePath);
       files.value = files.value.filter((item) => item.fileId !== fileId);
       selectedIds.value = selectedIds.value.filter((id) => id !== fileId);
-      feedback.value = { ok: true, message: `已永久删除「${name}」` };
+      feedback.value = { ok: true, message: t('common.deleted', { name }) };
       return true;
     },
     async reorderTags(fileId, tags) {
       const file = files.value.find((item) => item.fileId === fileId);
       if (!file) {
-        feedback.value = { ok: false, message: '这个文件已不在当前项目里，请重新加载。' };
+        feedback.value = { ok: false, message: t('common.fileMissing') };
         return false;
       }
       if (!isTagPermutation(file.tags, tags)) {
-        feedback.value = { ok: false, message: '标签顺序与当前文件标签不一致，请重新载入后再试。' };
+        feedback.value = { ok: false, message: t('common.tagOrderMismatch') };
         return false;
       }
       if (sameTagOrder(file.tags, tags)) {
-        feedback.value = { ok: true, message: '标签顺序没有变化' };
+        feedback.value = { ok: true, message: t('common.tagOrderUnchanged') };
         return true;
       }
       files.value = files.value.map((item) =>
@@ -448,7 +455,7 @@ export function useWorkspaceDemo(): WorkspaceController {
             }
           : item,
       );
-      feedback.value = { ok: true, message: '已保存标签顺序' };
+      feedback.value = { ok: true, message: t('common.tagOrderSaved') };
       return true;
     },
     queryText,
@@ -519,19 +526,19 @@ export function useWorkspaceDemo(): WorkspaceController {
         group.names,
         'append',
         selectedIds.value,
-        `快捷组「${group.name}」的 ${group.names.length} 个标签`,
+        t('common.groupPresetTags', { name: group.name, count: group.names.length }),
       );
     },
     async addTagToGroup(groupId, name) {
       const trimmed = sanitizeTagName(name);
       if (trimmed === null) {
-        feedback.value = { ok: false, message: '标签名不能为空或包含控制字符。' };
+        feedback.value = { ok: false, message: t('common.tagNameInvalid') };
         return false;
       }
       const current = manifest.value;
       const group = current.groups.find((item) => item.id === groupId);
       if (group === undefined) {
-        feedback.value = { ok: false, message: '这个快捷组不存在。' };
+        feedback.value = { ok: false, message: t('common.groupMissing') };
         return false;
       }
       const key = normalizeText(trimmed);
@@ -543,7 +550,7 @@ export function useWorkspaceDemo(): WorkspaceController {
         tags = [...current.tags, tag];
       }
       if (group.tagIds.includes(tag.id)) {
-        feedback.value = { ok: true, message: `标签「${tag.name}」已在快捷组「${group.name}」中` };
+        feedback.value = { ok: true, message: t('common.alreadyInGroup', { tag: tag.name, group: group.name }) };
         return true;
       }
       const groups = current.groups.map((item) =>
@@ -556,7 +563,7 @@ export function useWorkspaceDemo(): WorkspaceController {
         revision: current.revision + 1,
         updatedAt: new Date().toISOString(),
       };
-      feedback.value = { ok: true, message: `已把标签「${tag.name}」加入快捷组「${group.name}」` };
+      feedback.value = { ok: true, message: t('common.addedToGroup', { tag: tag.name, group: group.name }) };
       return true;
     },
     async applyNames(names, mode = 'append', fileIds) {
@@ -567,7 +574,7 @@ export function useWorkspaceDemo(): WorkspaceController {
     submitDraft() {
       const name = sanitizeTagName(tagDraft.value);
       if (name === null) {
-        feedback.value = { ok: false, message: '标签名不能为空。' };
+        feedback.value = { ok: false, message: t('common.tagNameEmpty') };
         return;
       }
       tagDraft.value = '';
@@ -597,7 +604,7 @@ export function useWorkspaceDemo(): WorkspaceController {
         group.names,
         'append',
         [fileId],
-        `快捷组「${group.name}」的 ${group.names.length} 个标签`,
+        t('common.groupPresetTags', { name: group.name, count: group.names.length }),
       );
     },
     filterByTag(name) {

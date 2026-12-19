@@ -26,6 +26,10 @@ import {
   pageCountOf,
   pageSizeOptionsOf,
 } from '../src/workspace/useBrowsing';
+import { setLocalePreference } from './test-languages';
+
+// 既有断言针对中文文案；显式固定为中文，避免依赖 Node 环境的语言回退。
+setLocalePreference('zh-CN');
 
 describe('列表浏览：本地时间格式化', () => {
   it('把 UTC 时间换算成本地时区的年/月/日 时:分', () => {

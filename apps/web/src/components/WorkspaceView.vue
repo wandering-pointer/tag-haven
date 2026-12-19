@@ -18,7 +18,8 @@ import AppIcon from './AppIcon.vue';
 import MaintenanceDialog from './MaintenanceDialog.vue';
 import ProjectPicker from './ProjectPicker.vue';
 import { closeProjectDirectory } from '../api/recent';
-import { DEMO_NOTICE_SUFFIX, DEMO_NOTICE_TEXT } from '../workspace/constants';
+import { t } from '../i18n';
+import { demoNoticeSuffix, demoNoticeText } from '../workspace/constants';
 import { getDragPayload, takeDragPayload, type DragPayload } from '../workspace/dragState';
 import {
   clampPreviewWidth,
@@ -184,21 +185,23 @@ const feedbackText = computed(() => {
   if (!current) {
     return '';
   }
-  return mode.value === 'demo' ? `${current.message}${DEMO_NOTICE_SUFFIX}` : current.message;
+  return mode.value === 'demo' ? `${current.message}${demoNoticeSuffix()}` : current.message;
 });
 
 /** 没有反馈时状态栏的提示文案。 */
 const idleHint = computed(() =>
   mode.value === 'demo'
-    ? '内存示例：改动只在本次会话内存中，刷新即丢失'
-    : '点击左侧标签编辑，点击放大镜筛选；把标签拖到文件上可添加标签',
+    ? t('workspace.idle.demo')
+    : t('workspace.idle.real'),
 );
 
 /** 结果统计文案。 */
 const countText = computed(() => {
   const loaded = active.value.visibleCount.value;
   const total = active.value.totalCount.value;
-  return loaded === total ? `共 ${total} 个文件` : `已载入 ${loaded} 个，共 ${total} 个`;
+  return loaded === total
+    ? t('workspace.count.all', { total })
+    : t('workspace.count.partial', { loaded, total });
 });
 
 /** 是否部分选中（用于全选框的半选状态）。 */
@@ -209,7 +212,7 @@ const someSelected = computed(
 /** 目录面包屑从文件根开始。 */
 const crumbs = computed<SpaceCrumb[]>(() => {
   const space = active.value.selectedSpace.value;
-  const list: SpaceCrumb[] = [{ label: '根目录', path: '' }];
+  const list: SpaceCrumb[] = [{ label: t('space.root'), path: '' }];
   if (space === null || space === '') {
     return list;
   }
@@ -237,7 +240,7 @@ watch(managerOpen, (open) => { if (!open) editName.value = undefined; });
 /** 已用标签可直接打开同名预设，未建预设时自动预填名称。 */
 function onEditTag(name: string): void {
   if (!lexicon.value) {
-    active.value.feedback.value = { ok: false, message: '请打开本机项目后编辑标签。' };
+    active.value.feedback.value = { ok: false, message: t('workspace.editTagNoProject') };
     return;
   }
   editName.value = name;
@@ -581,7 +584,7 @@ function onDropTagOnGroup(groupId: string, payload: DragPayload): void {
     active.value.tagsInUse.value.map((entry) => entry.tag),
   );
   if (name === null) {
-    active.value.feedback.value = { ok: false, message: '只能把单个标签加入常用组。' };
+    active.value.feedback.value = { ok: false, message: t('workspace.singleTagOnly') };
     return;
   }
   void active.value.addTagToGroup(groupId, name);
@@ -643,7 +646,7 @@ async function onSwitchProject(): Promise<void> {
   try {
     await closeProjectDirectory(switcher.projectPath.value);
   } catch {
-    window.alert('无法确认项目已关闭。打包前请退出应用并检查项目写锁。');
+    window.alert(t('workspace.closeConfirmFailed'));
   } finally {
     closingProject.value = false;
     clearTagDrafts();
@@ -780,8 +783,8 @@ onBeforeUnmount(() => {
             class="ws-project"
             :title="
               switcher.projectPath.value
-                ? `切换项目目录（当前：${switcher.projectPath.value}）`
-                : '切换项目目录'
+                ? t('workspace.switchProjectTitle', { path: switcher.projectPath.value })
+                : t('workspace.switchProject')
             "
             @click="onSwitchProject"
           >
@@ -792,7 +795,7 @@ onBeforeUnmount(() => {
           <div v-else class="ws-project ws-project--demo" :title="switcher.projectName.value">
             <span class="ws-project__icon" aria-hidden="true"><AppIcon name="monitor" :size="16" /></span>
             <span class="ws-project__name">{{ switcher.projectName.value }}</span>
-            <span class="ws-project__tag">仅内存</span>
+            <span class="ws-project__tag">{{ t('workspace.demoOnly') }}</span>
           </div>
         </div>
 
@@ -811,34 +814,34 @@ onBeforeUnmount(() => {
             :value="active.queryText.value"
             autocomplete="off"
             spellcheck="false"
-            placeholder="搜索文件名、标签、目录，如 tag:重要 + 报告"
-            aria-label="搜索文件"
+            :placeholder="t('workspace.searchPlaceholder')"
+            :aria-label="t('workspace.searchAria')"
             @input="onQueryInput"
           />
           <button
             v-if="active.queryText.value || active.untagged.value"
             type="button"
             class="ws-search__clear"
-            title="清空搜索"
-            aria-label="清空搜索"
+            :title="t('workspace.clearSearch')"
+            :aria-label="t('workspace.clearSearch')"
             @click="clearQuery"
           >
             <AppIcon name="x" :size="13" />
           </button>
           <button type="button" class="ws-search__advanced ws-untagged"
             :class="{ 'is-active': active.untagged.value }" :aria-pressed="active.untagged.value"
-            title="只显示没有任何标签的文件" @click="active.setUntagged(!active.untagged.value)">无标签</button>
+            :title="t('workspace.untaggedTitle')" @click="active.setUntagged(!active.untagged.value)">{{ t('workspace.untagged') }}</button>
           <button
             type="button"
             class="ws-search__advanced"
             :class="{ 'is-active': queryOpen }"
             :aria-expanded="queryOpen"
             aria-controls="ws-query-panel"
-            title="高级查询"
+            :title="t('workspace.advancedQuery')"
             @click="toggleQueryPanel"
           >
             <AppIcon name="sliders" :size="14" />
-            <span>高级查询</span>
+            <span>{{ t('workspace.advancedQuery') }}</span>
             <span v-if="active.queryError.value" class="ws-search__dot" aria-hidden="true"></span>
           </button>
         </div>
@@ -848,20 +851,20 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="th-btn th-btn--ghost th-btn--sm"
-              title="管理预设标签与快捷组"
+              :title="t('workspace.manageTagsTitle')"
               @click="editName = undefined; managerOpen = true"
             >
               <AppIcon name="tag" :size="14" />
-              <span>标签管理</span>
+              <span>{{ t('workspace.manageTags') }}</span>
             </button>
             <button
               type="button"
               class="th-btn th-btn--ghost th-btn--sm"
-              title="重新扫描、纳管原件、重建索引与缺失原件重绑定"
+              :title="t('workspace.maintenanceTitle')"
               @click="maintenanceOpen = true"
             >
               <AppIcon name="wrench" :size="14" />
-              <span>维护</span>
+              <span>{{ t('workspace.maintenance') }}</span>
               <span v-if="maintenanceBadge > 0" class="th-badge th-badge--warn">{{ maintenanceBadge }}</span>
             </button>
           </template>
@@ -869,20 +872,20 @@ onBeforeUnmount(() => {
             v-else
             type="button"
             class="th-btn th-btn--sm"
-            title="连接本机项目"
+            :title="t('workspace.connectProjectTitle')"
             @click="switcher.enterReal()"
           >
             <AppIcon name="hard-drive" :size="14" />
-            <span>连接本机项目</span>
+            <span>{{ t('workspace.connectProject') }}</span>
           </button>
-          <button class="th-btn th-btn--ghost th-btn--sm" title="设置" @click="openSettings()">
-            <AppIcon name="settings" :size="14" />设置
+          <button class="th-btn th-btn--ghost th-btn--sm" :title="t('workspace.settings')" @click="openSettings()">
+            <AppIcon name="settings" :size="14" />{{ t('workspace.settings') }}
           </button>
         </div>
       </header>
 
       <div ref="bodyEl" class="ws-body" :class="{ 'is-resizing': resizing !== null }">
-        <aside class="ws-sidebar" aria-label="导航" :style="{ width: `${widths.sidebar}px` }">
+        <aside class="ws-sidebar" :aria-label="t('workspace.navAria')" :style="{ width: `${widths.sidebar}px` }">
           <SpaceTree
             :node="active.spaceTree.value"
             :selected-space="active.selectedSpace.value"
@@ -908,7 +911,7 @@ onBeforeUnmount(() => {
           :class="{ 'is-active': resizing === 'left' }"
           role="separator"
           aria-orientation="vertical"
-          aria-label="调整左侧栏宽度"
+          :aria-label="t('workspace.resizerLeft')"
           :aria-valuenow="widths.sidebar"
           :aria-valuemin="SIDEBAR_MIN_WIDTH"
           :aria-valuemax="SIDEBAR_MAX_WIDTH"
@@ -926,18 +929,18 @@ onBeforeUnmount(() => {
             v-if="queryOpen"
             id="ws-query-panel"
             class="ws-query-panel"
-            aria-label="高级查询"
+            :aria-label="t('workspace.advancedQuery')"
           >
             <div class="ws-query-panel__head">
               <h2 class="ws-query-panel__title">
                 <AppIcon name="sliders" :size="14" />
-                高级查询
+                {{ t('workspace.advancedQuery') }}
               </h2>
               <button
                 type="button"
                 class="th-icon-btn"
-                title="收起高级查询"
-                aria-label="收起高级查询"
+                :title="t('workspace.collapseAdvanced')"
+                :aria-label="t('workspace.collapseAdvanced')"
                 @click="queryOpen = false"
               >
                 <AppIcon name="x" :size="14" />
@@ -949,13 +952,13 @@ onBeforeUnmount(() => {
               :spaces="active.spaceOptions.value"
             />
             <p v-if="active.queryError.value" class="ws-query-panel__error" role="alert">
-              {{ active.queryError.value }}；查询未发送，列表保留上一次的结果。请修正查询，或清空查询浏览全部。
+              {{ t('workspace.queryErrorSuffix', { error: active.queryError.value }) }}
             </p>
           </section>
 
           <div v-if="mode === 'demo'" class="ws-banner ws-banner--demo">
             <AppIcon name="info" :size="15" />
-            <span><strong>内存示例</strong> {{ DEMO_NOTICE_TEXT }}</span>
+            <span><strong>{{ t('workspace.demoBannerTitle') }}</strong> {{ demoNoticeText() }}</span>
           </div>
 
           <div
@@ -964,20 +967,20 @@ onBeforeUnmount(() => {
             role="alert"
           >
             <AppIcon name="alert" :size="15" />
-            <span>文件信息有变化，请先重建索引再搜索或编辑。</span>
+            <span>{{ t('maint.index.notReadyText') }}</span>
             <button
               type="button"
               class="th-btn th-btn--sm"
               :disabled="active.busy.value"
               @click="onMaintenanceRebuild"
             >
-              重建索引
+              {{ t('maint.index.rebuild') }}
             </button>
           </div>
 
-          <section class="ws-files" aria-label="文件区">
+          <section class="ws-files" :aria-label="t('workspace.filesAria')">
             <header class="ws-files__head">
-              <nav class="ws-crumbs" aria-label="当前位置">
+              <nav class="ws-crumbs" :aria-label="t('workspace.crumbsAria')">
                 <template v-for="(crumb, index) in crumbs" :key="crumb.path ?? 'root'">
                   <AppIcon
                     v-if="index > 0"
@@ -989,7 +992,7 @@ onBeforeUnmount(() => {
                     type="button"
                     class="ws-crumbs__item"
                     :class="{ 'is-current': index === crumbs.length - 1 }"
-                    :title="crumb.path || '根目录'"
+                    :title="crumb.path || t('space.root')"
                     @click="onSelectCrumb(crumb.path)"
                   >
                     {{ crumb.label }}
@@ -999,25 +1002,25 @@ onBeforeUnmount(() => {
 
               <span class="ws-files__count">{{ countText }}</span>
 
-              <label class="ws-select-all" title="全选当前结果">
+              <label class="ws-select-all" :title="t('workspace.selectAllTitle')">
                 <input
                   type="checkbox"
                   :checked="active.allVisibleSelected.value"
                   :indeterminate.prop="someSelected"
                   :disabled="active.rows.value.length === 0"
-                  aria-label="全选当前结果"
+                  :aria-label="t('workspace.selectAllTitle')"
                   @change="onToggleAll"
                 />
-                <span>全选</span>
+                <span>{{ t('workspace.selectAll') }}</span>
               </label>
 
-              <div class="ws-view-toggle" role="group" aria-label="视图方式">
+              <div class="ws-view-toggle" role="group" :aria-label="t('workspace.viewGroupAria')">
                 <button
                   type="button"
                   :class="{ 'is-active': viewMode === 'list' }"
                   :aria-pressed="viewMode === 'list'"
-                  title="列表视图"
-                  aria-label="列表视图"
+                  :title="t('workspace.viewList')"
+                  :aria-label="t('workspace.viewList')"
                   @click="setViewMode('list')"
                 >
                   <AppIcon name="list" :size="15" />
@@ -1026,8 +1029,8 @@ onBeforeUnmount(() => {
                   type="button"
                   :class="{ 'is-active': viewMode === 'grid' }"
                   :aria-pressed="viewMode === 'grid'"
-                  title="网格视图"
-                  aria-label="网格视图"
+                  :title="t('workspace.viewGrid')"
+                  :aria-label="t('workspace.viewGrid')"
                   @click="setViewMode('grid')"
                 >
                   <AppIcon name="grid" :size="15" />
@@ -1058,11 +1061,11 @@ onBeforeUnmount(() => {
               @load-more="active.loadMore"
             >
               <template v-if="real && !active.selectedSpace.value && !active.untagged.value && !active.queryText.value && switcher.indexReady.value" #empty>
-                <strong>添加第一份文件</strong>
-                <p>将文件放入项目的 files 目录，然后扫描并确认要纳管的文件。</p>
+                <strong>{{ t('workspace.empty.title') }}</strong>
+                <p>{{ t('workspace.empty.text') }}</p>
                 <button type="button" class="th-btn th-btn--primary" :disabled="active.busy.value"
                   @click="maintenanceOpen = true; onMaintenanceLoadCandidates()">
-                  <AppIcon name="folder-open" :size="16" /> 扫描文件
+                  <AppIcon name="folder-open" :size="16" /> {{ t('workspace.empty.scan') }}
                 </button>
               </template>
             </FileList>
@@ -1078,7 +1081,7 @@ onBeforeUnmount(() => {
           :class="{ 'is-active': resizing === 'right' }"
           role="separator"
           aria-orientation="vertical"
-          aria-label="调整右侧预览栏宽度"
+          :aria-label="t('workspace.resizerRight')"
           :aria-valuenow="widths.preview"
           :aria-valuemin="PREVIEW_MIN_WIDTH"
           :aria-valuemax="PREVIEW_MAX_WIDTH"
@@ -1091,7 +1094,7 @@ onBeforeUnmount(() => {
           @keydown="onResizeKeydown('right', $event)"
         ></div>
 
-        <aside class="ws-preview" aria-label="预览" :style="{ width: `${widths.preview}px` }">
+        <aside class="ws-preview" :aria-label="t('workspace.previewAria')" :style="{ width: `${widths.preview}px` }">
           <FileDetail
             :save-note="active.saveNote"
             :selected-count="active.selectedCount.value"
@@ -1121,7 +1124,7 @@ onBeforeUnmount(() => {
         </p>
         <span class="ws-statusbar__meta">
           <span v-if="active.selectedCount.value > 0" class="ws-statusbar__sel">
-            已选 {{ active.selectedCount.value }} 项
+            {{ t('workspace.selectedCount', { count: active.selectedCount.value }) }}
           </span>
           <span>{{ countText }}</span>
         </span>
@@ -1138,18 +1141,18 @@ onBeforeUnmount(() => {
             class="th-modal__panel th-modal__panel--wide"
             role="dialog"
             aria-modal="true"
-            aria-label="标签与常用组管理"
+            :aria-label="t('workspace.managerAria')"
           >
             <header class="th-modal__head">
               <h2 class="th-modal__title">
                 <AppIcon name="settings" :size="16" />
-                标签与常用组管理
+                {{ t('workspace.managerAria') }}
               </h2>
               <button
                 type="button"
                 class="th-icon-btn"
-                title="关闭"
-                aria-label="关闭标签与常用组管理"
+                :title="t('workspace.close')"
+                :aria-label="t('workspace.managerCloseAria')"
                 @click="managerOpen = false"
               >
                 <AppIcon name="x" :size="15" />

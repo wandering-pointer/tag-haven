@@ -22,6 +22,7 @@
  */
 import { computed, nextTick, ref, useId, watch } from 'vue';
 import type { ProjectGroup, ProjectTag, TagColor } from '../api/project';
+import { t } from '../i18n';
 import type { LexiconController } from '../workspace/useWorkspaceReal';
 import { normalizeText } from '../workspace/normalize';
 import { DEFAULT_TAG_COLOR, tagColorStyleVariables } from '../workspace/tagPalette';
@@ -261,7 +262,7 @@ function memberEntryName(entry: MemberDraftEntry): string {
   if (entry.kind === 'tag') {
     return tagName(entry.tagId);
   }
-  return draftOf(entry.draftId)?.name ?? '已移除的暂存标签';
+  return draftOf(entry.draftId)?.name ?? t('tagManager.removedDraft');
 }
 
 /** 成员草稿项的颜色预览样式。 */
@@ -301,7 +302,9 @@ function parseMemberCandidate(value: string): MemberDraftEntry | null {
 /** 标签的同名文件数文案；预设与文件标签相互独立，这里只统计同名数量。 */
 function fileCountText(tagId: string): string {
   const count = props.tagFileCounts[tagId] ?? 0;
-  return count === 0 ? '没有同名文件标签' : `${count} 个文件带同名标签`;
+  return count === 0
+    ? t('tagManager.fileCount.zero')
+    : t('tagManager.fileCount.count', { count });
 }
 
 /** 删除影响文案：只影响常用组与预设建议，不改动文件上已有的标签。 */
@@ -309,12 +312,16 @@ const deleteImpactText = computed(() => {
   const impact = deletingImpact.value;
   const groups =
     impact.groupNames.length === 0
-      ? '它不在任何常用组里。'
-      : `它会从常用组${impact.groupNames.map((name) => `「${name}」`).join('、')}里移出。`;
+      ? t('tagManager.impact.notInGroups')
+      : t('tagManager.impact.inGroups', {
+          groups: impact.groupNames
+            .map((name) => t('tagManager.groupQuoted', { name }))
+            .join(t('common.listSeparator')),
+        });
   const files =
     impact.fileCount === 0
-      ? '当前没有文件带着同名标签。'
-      : `当前有 ${impact.fileCount} 个文件带着同名标签；删除预设不会改动这些文件上的标签。`;
+      ? t('tagManager.impact.noFiles')
+      : t('tagManager.impact.files', { count: impact.fileCount });
   return `${groups}${files}`;
 });
 
@@ -332,7 +339,7 @@ function submitNewTag(): void {
   newTagColor.value = DEFAULT_TAG_COLOR;
   draftNotice.value = {
     ok: true,
-    message: `已暂存标签「${result.draft.name}」；加入常用组后才会保存为项目预设。`,
+    message: t('tagManager.staged', { name: result.draft.name }),
   };
 }
 
@@ -390,7 +397,7 @@ function submitDraftEdit(): void {
     draftNotice.value = { ok: false, message: result.message };
     return;
   }
-  draftNotice.value = { ok: true, message: `已更新暂存标签「${result.draft.name}」。` };
+  draftNotice.value = { ok: true, message: t('tagManager.updatedDraft', { name: result.draft.name }) };
   cancelDraftEdit();
 }
 
@@ -489,7 +496,7 @@ function dropDrafts(draftIds: readonly string[]): void {
 /** 从暂存区移出一个暂存标签。 */
 function removeDraft(draft: TagDraft): void {
   dropDrafts([draft.id]);
-  draftNotice.value = { ok: true, message: `已把「${draft.name}」移出暂存区。` };
+  draftNotice.value = { ok: true, message: t('tagManager.removedFromStage', { name: draft.name }) };
 }
 
 /** 读取暂存标签在快捷加入里选中的常用组标识。 */
@@ -514,7 +521,7 @@ async function joinDraftFromStage(draft: TagDraft, groupId: string): Promise<voi
   const current = draftOf(draft.id) ?? draft;
   const group = props.groups.find((item) => item.id === groupId);
   if (group === undefined) {
-    draftNotice.value = { ok: false, message: '这个快捷组已不存在，请重新选择。' };
+    draftNotice.value = { ok: false, message: t('draft.groupMissing') };
     return;
   }
   const memberOpenForGroup = memberGroupId.value === groupId;
@@ -531,7 +538,7 @@ async function joinDraftFromStage(draft: TagDraft, groupId: string): Promise<voi
         ok: false,
         message:
           result.message ||
-          `加入常用组「${group.name}」失败，暂存标签仍保留在暂存区，可重试。`,
+          t('tagManager.joinFailed', { name: group.name }),
       };
       return;
     }
@@ -558,10 +565,10 @@ async function joinDraftFromStage(draft: TagDraft, groupId: string): Promise<voi
     draftNotice.value = {
       ok: true,
       message: result.alreadyMember
-        ? `标签「${current.name}」已在常用组「${groupName}」中，已移出暂存区。`
+        ? t('tagManager.alreadyMember', { tag: current.name, group: groupName })
         : result.reused
-          ? `已复用同名预设「${current.name}」并加入常用组「${groupName}」。`
-          : `已保存标签「${current.name}」并加入常用组「${groupName}」。`,
+          ? t('tagManager.reusedPreset', { tag: current.name, group: groupName })
+          : t('tagManager.savedPreset', { tag: current.name, group: groupName }),
     };
   } finally {
     joiningDraftId.value = '';
@@ -677,14 +684,14 @@ async function saveMembers(): Promise<void> {
     if (!resolved.ok) {
       groupNotice.value = {
         ok: false,
-        message: resolved.message || '保存成员失败，暂存标签仍保留在暂存区，可重试。',
+        message: resolved.message || t('tagManager.saveMembersFailed'),
       };
       return;
     }
     if (!(await props.lexicon.setGroupTags(groupId, resolved.tagIds))) {
       groupNotice.value = {
         ok: false,
-        message: '保存成员失败，暂存标签仍保留在暂存区，可重试。',
+        message: t('tagManager.saveMembersFailed'),
       };
       return;
     }
@@ -766,17 +773,17 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
 </script>
 
 <template>
-  <section class="tag-manager" aria-label="标签与快捷组管理">
+  <section class="tag-manager" :aria-label="t('tagManager.aria')">
     <div class="tag-manager__intro">
       <p class="tag-manager__hint">
         <AppIcon name="info" :size="14" />
         <span>
-          颜色应用于项目内的同名标签。新建标签先暂存在内存里，加入常用组后才保存为项目预设；关闭本窗口暂存仍在，退出项目时清空。修改或删除预设，不会改动文件上已有的标签。
+          {{ t('tagManager.intro') }}
         </span>
       </p>
       <p v-if="!indexReady" class="tag-manager__warning" role="alert">
         <AppIcon name="alert" :size="14" />
-        <span>请先在「维护」中重建索引，再保存标签到常用组。</span>
+        <span>{{ t('tagManager.indexWarning') }}</span>
       </p>
     </div>
 
@@ -787,31 +794,31 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
         </span>
         <div class="tag-manager__panel-titles">
           <h3 :id="fieldId('tags-title')" class="tag-manager__panel-title">
-            预设标签
+            {{ t('tagManager.presets') }}
             <span class="tag-manager__badge">{{ tags.length }}</span>
             <span v-if="drafts.length > 0" class="tag-manager__badge tag-manager__badge--draft">
-              暂存 {{ drafts.length }}
+              {{ t('tagManager.stagedBadge', { count: drafts.length }) }}
             </span>
           </h3>
           <p class="tag-manager__panel-desc">
-            项目内可复用的标签与配色；文件上已有的同名标签只取颜色，不依赖预设存在。
+            {{ t('tagManager.presetsDesc') }}
           </p>
         </div>
       </header>
 
       <div class="tag-manager__subhead">
         <h4 class="tag-manager__subtitle">
-          暂存区
+          {{ t('tagManager.stageTitle') }}
           <span class="tag-manager__badge">{{ drafts.length }}</span>
         </h4>
         <p class="tag-manager__subdesc">
-          新建的标签先留在这里，可改名改色；加入常用组时才会保存为项目预设并自动移出暂存区。
+          {{ t('tagManager.stageDesc') }}
         </p>
       </div>
 
       <form ref="newTagFormEl" class="tag-manager__creator" @submit.prevent="submitNewTag">
         <label class="tag-manager__label" :for="fieldId('new-tag')">
-          {{ editName && newTagName === editName ? '新建暂存标签 · 加入常用组后保存' : '新建标签（先暂存）' }}
+          {{ editName && newTagName === editName ? t('tagManager.newTagLabelEditing') : t('tagManager.newTagLabel') }}
         </label>
         <div class="tag-manager__row">
           <input
@@ -821,9 +828,9 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
             type="text"
             autocomplete="off"
             spellcheck="false"
-            placeholder="标签名"
+            :placeholder="t('tagManager.tagNamePlaceholder')"
           />
-          <button type="submit" class="th-btn th-btn--primary" :disabled="!canStage">暂存</button>
+          <button type="submit" class="th-btn th-btn--primary" :disabled="!canStage">{{ t('tagManager.stage') }}</button>
         </div>
         <TagPalette v-model="newTagColor" :name="newTagName" :disabled="!canStage" />
       </form>
@@ -832,17 +839,17 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
         v-if="editingDraft"
         ref="draftEditorEl"
         class="tag-manager__editor"
-        aria-label="编辑暂存标签"
+        :aria-label="t('tagManager.editDraftAria')"
       >
         <header class="tag-manager__editor-head">
           <span class="tag-manager__draft-pill" :style="draftColorStyle(editingDraft)">
             {{ editingDraft.name }}
           </span>
-          <h4 class="tag-manager__editor-title">编辑暂存标签「{{ editingDraft.name }}」</h4>
+          <h4 class="tag-manager__editor-title">{{ t('tagManager.editDraftTitle', { name: editingDraft.name }) }}</h4>
         </header>
         <form class="tag-manager__editor-form" @submit.prevent="submitDraftEdit">
           <label class="tag-manager__label" :for="fieldId('edit-draft')">
-            标签名与颜色（只改暂存，不写入项目）
+            {{ t('tagManager.draftFieldsLabel') }}
           </label>
           <div class="tag-manager__row">
             <input
@@ -852,10 +859,10 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
               type="text"
               autocomplete="off"
               spellcheck="false"
-              :aria-label="`把暂存标签「${editingDraft.name}」改成`"
+              :aria-label="t('tagManager.renameDraftAria', { name: editingDraft.name })"
             />
-            <button type="submit" class="th-btn th-btn--primary" :disabled="!canStage">保存</button>
-            <button type="button" class="th-btn th-btn--ghost" @click="cancelDraftEdit">取消</button>
+            <button type="submit" class="th-btn th-btn--primary" :disabled="!canStage">{{ t('tagManager.save') }}</button>
+            <button type="button" class="th-btn th-btn--ghost" @click="cancelDraftEdit">{{ t('tagManager.cancel') }}</button>
           </div>
           <TagPalette
             :key="editingDraft.id"
@@ -864,7 +871,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
             :disabled="!canStage"
           />
           <p class="tag-manager__note">
-            暂存标签只保存在内存里，关闭本窗口不会丢失；加入常用组时才会按这里的名称与颜色保存为项目预设。
+            {{ t('tagManager.draftNote') }}
           </p>
         </form>
       </section>
@@ -880,7 +887,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
       </p>
 
       <p v-if="drafts.length === 0" class="tag-manager__empty">
-        暂存区还没有标签。新建的标签先留在这里，加入常用组后才会保存为项目预设。
+        {{ t('tagManager.stageEmpty') }}
       </p>
       <ul v-else class="tag-manager__list">
         <li
@@ -894,34 +901,34 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
               {{ draft.name }}
             </span>
             <span class="tag-manager__tag-count">
-              {{ hasSavedSameName(draft) ? '同名预设已存在，加入组时会直接复用' : '尚未保存为预设' }}
+              {{ hasSavedSameName(draft) ? t('tagManager.sameNamePreset') : t('tagManager.notSavedAsPreset') }}
             </span>
             <span class="tag-manager__actions">
               <button
                 type="button"
                 class="th-btn th-btn--sm th-btn--ghost"
-                :aria-label="`编辑暂存标签「${draft.name}」`"
+                :aria-label="t('tagManager.editDraftAriaNamed', { name: draft.name })"
                 :aria-expanded="editingDraftId === draft.id"
                 :disabled="!canStage"
                 @click="startDraftEdit(draft)"
               >
                 <AppIcon name="edit" :size="13" />
-                <span>编辑</span>
+                <span>{{ t('tagManager.edit') }}</span>
               </button>
               <button
                 type="button"
                 class="th-btn th-btn--sm th-btn--ghost tag-manager__danger-btn"
-                :aria-label="`移出暂存「${draft.name}」`"
+                :aria-label="t('tagManager.removeDraftAria', { name: draft.name })"
                 :disabled="!canStage"
                 @click="removeDraft(draft)"
               >
                 <AppIcon name="trash" :size="13" />
-                <span>移出</span>
+                <span>{{ t('tagManager.remove') }}</span>
               </button>
             </span>
           </div>
           <div class="tag-manager__draft-join">
-            <label class="tag-manager__label" :for="fieldId(`join-${draft.id}`)">加入常用组</label>
+            <label class="tag-manager__label" :for="fieldId(`join-${draft.id}`)">{{ t('tagManager.joinGroupLabel') }}</label>
             <select
               :id="fieldId(`join-${draft.id}`)"
               :value="joinTarget(draft.id)"
@@ -929,7 +936,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
               :disabled="!canWrite || groups.length === 0"
               @change="setJoinTarget(draft.id, $event)"
             >
-              <option value="">{{ groups.length === 0 ? '先新建常用组' : '选择常用组' }}</option>
+              <option value="">{{ groups.length === 0 ? t('tagManager.createGroupFirst') : t('tagManager.selectGroup') }}</option>
               <option v-for="group in groups" :key="group.id" :value="group.id">
                 {{ group.name }}
               </option>
@@ -940,7 +947,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
               :disabled="!canWrite || joinTarget(draft.id) === ''"
               @click="joinDraftFromStage(draft, joinTarget(draft.id))"
             >
-              {{ joiningDraftId === draft.id ? '加入中…' : '加入' }}
+              {{ joiningDraftId === draft.id ? t('tagManager.joining') : t('tagManager.join') }}
             </button>
           </div>
         </li>
@@ -955,10 +962,10 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
           @click="toggleSaved"
         >
           <AppIcon :name="savedExpanded ? 'chevron-down' : 'chevron-right'" :size="14" />
-          <span class="tag-manager__saved-title">已保存预设</span>
+          <span class="tag-manager__saved-title">{{ t('tagManager.savedPresets') }}</span>
           <span class="tag-manager__badge">{{ tags.length }}</span>
           <span class="tag-manager__saved-hint">
-            {{ savedExpanded ? '收起改名、改色与删除' : '展开改名、改色与删除' }}
+            {{ savedExpanded ? t('tagManager.collapseSaved') : t('tagManager.expandSaved') }}
           </span>
         </button>
 
@@ -966,14 +973,14 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
           v-if="editingTag"
           ref="editorEl"
           class="tag-manager__editor"
-          aria-label="编辑标签"
+          :aria-label="t('tagManager.editTagAria')"
         >
           <header class="tag-manager__editor-head">
             <TagPill :name="editingTag.name" size="md" :interactive="false" />
-            <h4 class="tag-manager__editor-title">编辑标签「{{ editingTag.name }}」</h4>
+            <h4 class="tag-manager__editor-title">{{ t('tagManager.editTagTitle', { name: editingTag.name }) }}</h4>
           </header>
           <form class="tag-manager__editor-form" @submit.prevent="submitTagEdit">
-            <label class="tag-manager__label" :for="fieldId('edit-tag')">标签名与颜色</label>
+            <label class="tag-manager__label" :for="fieldId('edit-tag')">{{ t('tagManager.tagFieldsLabel') }}</label>
             <div class="tag-manager__row">
               <input
                 :id="fieldId('edit-tag')"
@@ -982,17 +989,17 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                 type="text"
                 autocomplete="off"
                 spellcheck="false"
-                :aria-label="`把「${editingTag.name}」改成`"
+                :aria-label="t('tagManager.renameTagAria', { name: editingTag.name })"
               />
               <button
                 type="submit"
                 class="th-btn th-btn--primary"
                 :disabled="!canWrite"
               >
-                保存
+                {{ t('tagManager.save') }}
               </button>
               <button type="button" class="th-btn th-btn--ghost" @click="cancelTagEdit">
-                取消
+                {{ t('tagManager.cancel') }}
               </button>
             </div>
             <TagPalette
@@ -1002,7 +1009,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
               :disabled="!canWrite"
             />
             <p class="tag-manager__note">
-              颜色随标签保存，按同名标签展示在侧栏、文件列表与预览上。改名只改预设词典，不改文件上已有的标签。
+              {{ t('tagManager.savedNote') }}
             </p>
           </form>
         </section>
@@ -1012,7 +1019,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
           :id="fieldId('saved-panel')"
           class="tag-manager__saved-body"
         >
-          <p v-if="tags.length === 0" class="tag-manager__empty">还没有已保存的预设标签。</p>
+          <p v-if="tags.length === 0" class="tag-manager__empty">{{ t('tagManager.noSavedTags') }}</p>
           <ul v-else class="tag-manager__list">
             <li
               v-for="tag in tags"
@@ -1027,7 +1034,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                 <TagPill
                   :name="tag.name"
                   size="md"
-                  :title="`点击编辑标签「${tag.name}」`"
+                  :title="t('tagManager.clickEditTag', { name: tag.name })"
                   @click="startTagEdit(tag)"
                 />
                 <span class="tag-manager__tag-count">{{ fileCountText(tag.id) }}</span>
@@ -1035,22 +1042,22 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                   <button
                     type="button"
                     class="th-btn th-btn--sm th-btn--ghost"
-                    :aria-label="`编辑「${tag.name}」`"
+                    :aria-label="t('tagManager.editTagAriaNamed', { name: tag.name })"
                     :aria-expanded="editingTagId === tag.id"
                     @click="startTagEdit(tag)"
                   >
                     <AppIcon name="edit" :size="13" />
-                    <span>编辑</span>
+                    <span>{{ t('tagManager.edit') }}</span>
                   </button>
                   <button
                     type="button"
                     class="th-btn th-btn--sm th-btn--ghost tag-manager__danger-btn"
-                    :aria-label="`删除「${tag.name}」`"
+                    :aria-label="t('tagManager.deleteTagAria', { name: tag.name })"
                     :aria-expanded="deletingTagId === tag.id"
                     @click="askDeleteTag(tag)"
                   >
                     <AppIcon name="trash" :size="13" />
-                    <span>删除</span>
+                    <span>{{ t('tagManager.delete') }}</span>
                   </button>
                 </span>
               </div>
@@ -1058,13 +1065,11 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                 v-if="deletingTagId === tag.id"
                 class="tag-manager__confirm"
                 role="group"
-                :aria-label="`确认删除「${tag.name}」`"
+                :aria-label="t('tagManager.confirmDeleteTagAria', { name: tag.name })"
               >
-                <p class="tag-manager__confirm-title">确认删除「{{ tag.name }}」？</p>
+                <p class="tag-manager__confirm-title">{{ t('tagManager.confirmDeleteTagTitle', { name: tag.name }) }}</p>
                 <p class="tag-manager__confirm-text">
-                  删除后会从项目预设里永久移除，不再出现在常用组与预设建议里。{{
-                    deleteImpactText
-                  }}
+                  {{ t('tagManager.confirmDeleteTagText', { impact: deleteImpactText }) }}
                 </p>
                 <div class="tag-manager__confirm-actions">
                   <button
@@ -1073,10 +1078,10 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                     :disabled="!canWrite"
                     @click="confirmDeleteTag"
                   >
-                    确认删除
+                    {{ t('tagManager.confirmDelete') }}
                   </button>
                   <button type="button" class="th-btn th-btn--sm" @click="cancelDeleteTag">
-                    取消
+                    {{ t('tagManager.cancel') }}
                   </button>
                 </div>
               </div>
@@ -1093,17 +1098,17 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
         </span>
         <div class="tag-manager__panel-titles">
           <h3 :id="fieldId('groups-title')" class="tag-manager__panel-title">
-            常用组
+            {{ t('tagManager.groups') }}
             <span class="tag-manager__badge">{{ groups.length }}</span>
           </h3>
           <p class="tag-manager__panel-desc">
-            把若干标签按顺序组成一组，赋标时一次写入整组；成员可以来自已保存预设，也可以直接选暂存标签（保存成员时一并创建预设）。
+            {{ t('tagManager.groupsDesc') }}
           </p>
         </div>
       </header>
 
       <form class="tag-manager__creator tag-manager__creator--compact" @submit.prevent="submitNewGroup">
-        <label class="tag-manager__label" :for="fieldId('new-group')">新建常用组</label>
+        <label class="tag-manager__label" :for="fieldId('new-group')">{{ t('tagManager.newGroupLabel') }}</label>
         <div class="tag-manager__row">
           <input
             :id="fieldId('new-group')"
@@ -1112,14 +1117,14 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
             type="text"
             autocomplete="off"
             spellcheck="false"
-            placeholder="常用组名"
+            :placeholder="t('tagManager.groupNamePlaceholder')"
           />
-          <button type="submit" class="th-btn th-btn--primary" :disabled="!canWrite">新建</button>
+          <button type="submit" class="th-btn th-btn--primary" :disabled="!canWrite">{{ t('tagManager.create') }}</button>
         </div>
       </form>
 
       <p v-if="groups.length === 0" class="tag-manager__empty">
-        还没有常用组。新建一个组，再为它加入成员标签。
+        {{ t('tagManager.noGroups') }}
       </p>
       <ul v-else class="tag-manager__groups">
         <li
@@ -1144,13 +1149,13 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                 type="text"
                 autocomplete="off"
                 spellcheck="false"
-                :aria-label="`把「${group.name}」改成`"
+                :aria-label="t('tagManager.renameGroupAria', { name: group.name })"
               />
               <button type="submit" class="th-btn th-btn--sm th-btn--primary" :disabled="!canWrite">
-                保存
+                {{ t('tagManager.save') }}
               </button>
               <button type="button" class="th-btn th-btn--sm th-btn--ghost" @click="cancelGroupRename">
-                取消
+                {{ t('tagManager.cancel') }}
               </button>
             </form>
             <template v-else>
@@ -1159,13 +1164,13 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                 <AppIcon name="folder" :size="15" />
               </span>
               <span class="tag-manager__group-name" :title="group.name">{{ group.name }}</span>
-              <span class="tag-manager__group-count">{{ group.tagIds.length }} 个成员</span>
+              <span class="tag-manager__group-count">{{ t('tagManager.memberCount', { count: group.tagIds.length }) }}</span>
               <span class="tag-manager__actions">
                 <button
                   type="button"
                   class="tag-manager__icon-btn"
-                  title="上移常用组"
-                  :aria-label="`上移「${group.name}」`"
+                  :title="t('tagManager.moveGroupUpTitle')"
+                  :aria-label="t('tagManager.moveGroupUpAria', { name: group.name })"
                   :disabled="!canWrite || index === 0"
                   @click="moveGroup(group.id, 'up')"
                 >
@@ -1174,8 +1179,8 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                 <button
                   type="button"
                   class="tag-manager__icon-btn"
-                  title="下移常用组"
-                  :aria-label="`下移「${group.name}」`"
+                  :title="t('tagManager.moveGroupDownTitle')"
+                  :aria-label="t('tagManager.moveGroupDownAria', { name: group.name })"
                   :disabled="!canWrite || index === groups.length - 1"
                   @click="moveGroup(group.id, 'down')"
                 >
@@ -1184,32 +1189,32 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                 <button
                   type="button"
                   class="th-btn th-btn--sm th-btn--ghost"
-                  :aria-label="`改名「${group.name}」`"
+                  :aria-label="t('tagManager.renameGroupAriaNamed', { name: group.name })"
                   @click="startGroupRename(group)"
                 >
                   <AppIcon name="edit" :size="13" />
-                  <span>改名</span>
+                  <span>{{ t('tagManager.rename') }}</span>
                 </button>
                 <button
                   type="button"
                   class="th-btn th-btn--sm"
                   :class="memberGroupId === group.id ? 'th-btn--soft' : 'th-btn--ghost'"
                   :aria-expanded="memberGroupId === group.id"
-                  title="编辑组成员与顺序"
+                  :title="t('tagManager.editMembersTitle')"
                   @click="memberGroupId === group.id ? closeMembers() : openMembers(group)"
                 >
                   <AppIcon :name="memberGroupId === group.id ? 'chevron-up' : 'chevron-down'" :size="12" />
-                  <span>成员</span>
+                  <span>{{ t('tagManager.members') }}</span>
                 </button>
                 <button
                   type="button"
                   class="th-btn th-btn--sm th-btn--ghost tag-manager__danger-btn"
-                  :aria-label="`删除「${group.name}」`"
+                  :aria-label="t('tagManager.deleteGroupAria', { name: group.name })"
                   :aria-expanded="deletingGroupId === group.id"
                   @click="askDelete(group)"
                 >
                   <AppIcon name="trash" :size="13" />
-                  <span>删除</span>
+                  <span>{{ t('tagManager.delete') }}</span>
                 </button>
               </span>
             </template>
@@ -1219,11 +1224,11 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
             v-if="deletingGroupId === group.id"
             class="tag-manager__confirm"
             role="group"
-            :aria-label="`确认删除「${group.name}」`"
+            :aria-label="t('tagManager.confirmDeleteGroupAria', { name: group.name })"
           >
-            <p class="tag-manager__confirm-title">确认删除常用组「{{ group.name }}」？</p>
+            <p class="tag-manager__confirm-title">{{ t('tagManager.confirmDeleteGroupTitle', { name: group.name }) }}</p>
             <p class="tag-manager__confirm-text">
-              删除后组内标签保留，文件上已有的赋标也不受影响；只是不能再用这个组一次赋上一组标签。
+              {{ t('tagManager.confirmDeleteGroupText') }}
             </p>
             <div class="tag-manager__confirm-actions">
               <button
@@ -1232,10 +1237,10 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                 :disabled="!canWrite"
                 @click="confirmDelete"
               >
-                确认删除
+                {{ t('tagManager.confirmDelete') }}
               </button>
               <button type="button" class="th-btn th-btn--sm" @click="cancelDelete">
-                取消
+                {{ t('tagManager.cancel') }}
               </button>
             </div>
           </div>
@@ -1244,14 +1249,14 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
             <section
               v-if="memberGroupId === group.id"
               class="tag-manager__members"
-              aria-label="组成员"
+              :aria-label="t('tagManager.membersAria')"
             >
               <header class="tag-manager__members-head">
-                <h4 class="tag-manager__members-title">组成员（按组内顺序）</h4>
-                <p class="tag-manager__members-desc">顺序决定赋标后写入文件的标签顺序。</p>
+                <h4 class="tag-manager__members-title">{{ t('tagManager.membersTitle') }}</h4>
+                <p class="tag-manager__members-desc">{{ t('tagManager.membersDesc') }}</p>
               </header>
               <p v-if="memberDraft.length === 0" class="tag-manager__empty tag-manager__empty--nested">
-                这个组还没有成员。
+                {{ t('tagManager.noMembers') }}
               </p>
               <ol v-else class="tag-manager__member-list">
                 <li
@@ -1272,14 +1277,14 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                     :style="memberEntryStyle(entry)"
                   >
                     {{ memberEntryName(entry) }}
-                    <span class="tag-manager__draft-tag">暂存</span>
+                    <span class="tag-manager__draft-tag">{{ t('tagManager.stagedTag') }}</span>
                   </span>
                   <span class="tag-manager__member-actions">
                     <button
                       type="button"
                       class="tag-manager__icon-btn"
-                      title="在组内上移"
-                      :aria-label="`上移「${memberEntryName(entry)}」`"
+                      :title="t('tagManager.moveMemberUpTitle')"
+                      :aria-label="t('tagManager.moveMemberUpAria', { name: memberEntryName(entry) })"
                       :disabled="memberIndex === 0"
                       @click="shiftMember(memberIndex, -1)"
                     >
@@ -1288,8 +1293,8 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                     <button
                       type="button"
                       class="tag-manager__icon-btn"
-                      title="在组内下移"
-                      :aria-label="`下移「${memberEntryName(entry)}」`"
+                      :title="t('tagManager.moveMemberDownTitle')"
+                      :aria-label="t('tagManager.moveMemberDownAria', { name: memberEntryName(entry) })"
                       :disabled="memberIndex === memberDraft.length - 1"
                       @click="shiftMember(memberIndex, 1)"
                     >
@@ -1298,8 +1303,8 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                     <button
                       type="button"
                       class="tag-manager__icon-btn tag-manager__icon-btn--danger"
-                      title="移出成员"
-                      :aria-label="`移出「${memberEntryName(entry)}」`"
+                      :title="t('tagManager.removeMemberTitle')"
+                      :aria-label="t('tagManager.removeMemberAria', { name: memberEntryName(entry) })"
                       @click="removeMember(entry)"
                     >
                       <AppIcon name="x" :size="13" />
@@ -1308,12 +1313,12 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                 </li>
               </ol>
               <div class="tag-manager__member-add">
-                <label class="tag-manager__label" :for="fieldId('member')">加入成员</label>
+                <label class="tag-manager__label" :for="fieldId('member')">{{ t('tagManager.addMemberLabel') }}</label>
                 <select :id="fieldId('member')" v-model="memberCandidate" class="tag-manager__select">
-                  <option value="">选择标签</option>
+                  <option value="">{{ t('tagManager.selectTag') }}</option>
                   <optgroup
                     v-if="draftMemberCandidates.length > 0"
-                    label="暂存标签（保存成员时创建预设）"
+                    :label="t('tagManager.stagedOption')"
                   >
                     <option
                       v-for="draft in draftMemberCandidates"
@@ -1325,7 +1330,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                   </optgroup>
                   <optgroup
                     v-if="savedMemberCandidates.length > 0"
-                    label="已保存预设"
+                    :label="t('tagManager.savedPresetsOption')"
                   >
                     <option
                       v-for="tag in savedMemberCandidates"
@@ -1342,7 +1347,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                   :disabled="memberCandidate === ''"
                   @click="addMember"
                 >
-                  加入
+                  {{ t('tagManager.join') }}
                 </button>
               </div>
               <p
@@ -1361,7 +1366,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                   :disabled="!canWrite || !memberDirty"
                   @click="saveMembers"
                 >
-                  {{ savingMembers ? '保存中…' : '保存成员' }}
+                  {{ savingMembers ? t('tagManager.savingMembers') : t('tagManager.saveMembers') }}
                 </button>
                 <button
                   type="button"
@@ -1369,19 +1374,19 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                   :disabled="!memberDirty"
                   @click="resetMembers"
                 >
-                  放弃修改
+                  {{ t('tagManager.discardChanges') }}
                 </button>
                 <button type="button" class="th-btn th-btn--sm th-btn--ghost" @click="closeMembers">
-                  收起
+                  {{ t('tagManager.collapse') }}
                 </button>
                 <span v-if="memberDirty" class="tag-manager__dirty-hint">
-                  有未保存的改动<span v-if="memberHasDraft">（保存时先创建暂存标签，成功后移出暂存区）</span>
+                  {{ t('tagManager.dirtyHint') }}<span v-if="memberHasDraft">{{ t('tagManager.dirtyHintDraft') }}</span>
                 </span>
               </footer>
             </section>
             <template v-else>
               <div v-if="group.tagIds.length > 0" class="tag-manager__member-preview">
-                <span class="tag-manager__member-preview-label">组成员</span>
+                <span class="tag-manager__member-preview-label">{{ t('tagManager.memberPreviewLabel') }}</span>
                 <span class="tag-manager__member-chips">
                   <TagPill
                     v-for="tagId in group.tagIds"
@@ -1392,7 +1397,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                   />
                 </span>
               </div>
-              <p v-else class="tag-manager__group-empty">还没有组成员，点「成员」加入标签。</p>
+              <p v-else class="tag-manager__group-empty">{{ t('tagManager.noMembersHint') }}</p>
             </template>
           </div>
         </li>

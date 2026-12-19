@@ -5,7 +5,12 @@ directories:
   buildResources: build
 files:
   - dist/**
+  - '!dist/languages/**'
   - package.json
+extraFiles:
+  - from: dist/languages
+    to: languages
+    filter: ['*.json']
 win:
   target:
     - nsis

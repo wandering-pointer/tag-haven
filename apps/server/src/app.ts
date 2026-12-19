@@ -7,6 +7,7 @@ import cors from '@fastify/cors';
 import { APP_NAME } from '@tag-haven/shared';
 import type { PrismaClient } from '@prisma/client';
 import { RecentProjects } from './repositories/recent-projects.js';
+import { parseLocaleTag } from './lib/locale-config.js';
 import { hasProjectClientHeader, PROJECT_CLIENT_HEADER } from './middleware/project-auth.js';
 import {
   errorBody,
@@ -75,6 +76,8 @@ export interface CreateAppOptions {
   logger?: boolean;
   /** 自定义日志输出目标；测试用来捕获日志并核对不泄漏敏感信息 */
   loggerStream?: { write(message: string): void };
+  /** 界面语言配置的原始语言标签；未配置、无效或省略时为 null */
+  locale?: string | null;
 }
 
 /** 应用工厂返回值：Fastify 实例与配置状态 */
@@ -96,6 +99,7 @@ export async function createApp(options: CreateAppOptions): Promise<CreatedApp> 
   const projectRoot = isUsableProjectRoot(options.projectRoot) ? options.projectRoot.trim() : null;
   const projectReady = Boolean(options.registerProjectRoutes);
   const trustedOrigins = normalizeTrustedOrigins(options.trustedOrigins);
+  const configuredLocale = parseLocaleTag(options.locale) ?? null;
 
   const app = Fastify({
     logger:
@@ -165,6 +169,11 @@ export async function createApp(options: CreateAppOptions): Promise<CreatedApp> 
       app: APP_NAME,
       version: APP_VERSION,
     };
+  });
+
+  // 界面语言配置与健康检查同级：不要求项目请求头，由页面在缺少桌面桥接时读取。
+  app.get('/api/locale', async () => {
+    return { locale: configuredLocale };
   });
 
   const testClient = options.prisma;

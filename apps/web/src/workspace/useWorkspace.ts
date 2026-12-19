@@ -11,6 +11,7 @@
 
 import { computed, ref, type ComputedRef, type Ref } from 'vue';
 import { selectProjectDirectory } from '../api/client';
+import { t } from '../i18n';
 import { useWorkspaceDemo } from './useWorkspaceDemo';
 import { useWorkspaceReal, type RealPhase, type RealWorkspace } from './useWorkspaceReal';
 import type { WorkspaceController } from './model';
@@ -71,7 +72,7 @@ export function useWorkspace(): WorkspaceSwitch {
   const workspace = computed<WorkspaceController>(() => (mode.value === 'real' ? real : demo));
 
   const projectName = computed(() =>
-    mode.value === 'demo' ? '内存示例' : real.projectName.value,
+    mode.value === 'demo' ? t('workspace.demoBannerTitle') : real.projectName.value,
   );
 
   const projectPath = computed(() =>

@@ -13,6 +13,7 @@
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue';
 import { canOpenDocument } from '@tag-haven/shared';
 import AppIcon from '../../components/AppIcon.vue';
+import { t } from '../../i18n';
 import { takeDragPayload, type DragPayload } from '../dragState';
 import { isRowControlTarget } from '../rowActivation';
 import type { FileRowItem } from '../types';
@@ -112,16 +113,16 @@ function canOpen(row: FileRowItem): boolean {
 function openRow(row: FileRowItem, event?: MouseEvent): void {
   if (event && (isRowControlTarget(event.target) || event.ctrlKey || event.shiftKey || event.metaKey)) return;
   if (canOpen(row)) emit('open', row.id);
-  else if (!props.busy) emit('feedback', false, !props.realProject ? '示例文件没有本机原件' :
-    !row.present ? '原件缺失' : '仅支持打开常用文档和媒体文件');
+  else if (!props.busy) emit('feedback', false, !props.realProject ? t('fileList.openDemoMissing') :
+    !row.present ? t('fileList.openMissing') : t('fileList.openUnsupported'));
 }
 /** 复制完整的项目内相对路径，不泄露项目绝对路径。 */
 async function copyText(text: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(text);
-    emit('feedback', true, '已复制到剪贴板');
+    emit('feedback', true, t('fileList.copiedText'));
   } catch {
-    emit('feedback', false, '无法写入剪贴板，请检查剪贴板权限');
+    emit('feedback', false, t('fileList.copyTextFailed'));
   }
 }
 
@@ -129,7 +130,7 @@ async function copyText(text: string): Promise<void> {
 const canCopyFile = typeof window.tagHaven?.copyFile === 'function';
 async function copyOriginal(row: FileRowItem): Promise<void> {
   const ok = await window.tagHaven?.copyFile?.(row.id).catch(() => false);
-  emit('feedback', !!ok, ok ? '已复制文件，可在资源管理器中粘贴' : '未能复制文件，请检查原件和剪贴板');
+  emit('feedback', !!ok, ok ? t('fileList.copiedFile') : t('fileList.copyFileFailed'));
 }
 
 /** 锁定弹窗打开时的文件标识与路径，避免刷新列表后误操作另一行。 */
@@ -160,7 +161,7 @@ async function commitAction(): Promise<void> {
   if (!action.value || submitting.value || props.busy) return;
   const { kind, row } = action.value;
   if (!props.rows.some((item) => item.id === row.id && item.relativePath === row.relativePath && item.present)) {
-    errorText.value = '文件已变更，请关闭后重新选择。';
+    errorText.value = t('fileList.changed');
     return;
   }
   submitting.value = true;
@@ -168,9 +169,9 @@ async function commitAction(): Promise<void> {
     const ok = kind === 'rename' ? await props.renameFile?.(row.id, newName.value.trim())
       : await props.deleteFile?.(row.id);
     if (ok) dialog.value?.close();
-    else errorText.value = props.operationError || '操作未完成，请检查文件状态。';
+    else errorText.value = props.operationError || t('fileList.operationIncomplete');
   } catch {
-    errorText.value = '操作未完成，请刷新后确认文件状态。';
+    errorText.value = t('fileList.operationRefresh');
   } finally {
     submitting.value = false;
   }
@@ -203,7 +204,10 @@ const sortOrderLabel = computed(() => BROWSING_SORT_ORDER_LABELS[props.browsing.
 /** 排序按钮的提示：说明当前方向与点击后的方向。 */
 const sortOrderTitle = computed(() => {
   const next: BrowsingSortOrder = props.browsing.sortOrder === 'asc' ? 'desc' : 'asc';
-  return `当前${BROWSING_SORT_ORDER_LABELS[props.browsing.sortOrder]}，点击切换为${BROWSING_SORT_ORDER_LABELS[next]}`;
+  return t('browsing.orderTitle', {
+    current: BROWSING_SORT_ORDER_LABELS[props.browsing.sortOrder],
+    next: BROWSING_SORT_ORDER_LABELS[next],
+  });
 });
 
 /** 是否显示分页条：分页模式下始终显示，结果不足一页或因筛选为空也固定在底部。 */
@@ -387,17 +391,17 @@ watch(
     ref="scrollEl"
     class="file-list"
     :class="`file-list--${props.viewMode}`"
-    aria-label="文件"
+    :aria-label="t('fileList.aria')"
     @scroll.passive="onScroll"
   >
     <div v-if="props.rows.length > 0" class="file-list__toolbar">
-      <div class="file-list__sort" role="group" aria-label="排序方式">
+      <div class="file-list__sort" role="group" :aria-label="t('fileList.sortAria')">
         <label class="file-list__field">
-          <span class="file-list__field-label">排序</span>
+          <span class="file-list__field-label">{{ t('fileList.sortLabel') }}</span>
           <select
             class="file-list__select"
             :value="props.browsing.sortBy"
-            aria-label="排序字段"
+            :aria-label="t('fileList.sortFieldAria')"
             @change="onSortByChange"
           >
             <option v-for="option in BROWSING_SORT_OPTIONS" :key="option.value" :value="option.value">
@@ -420,26 +424,26 @@ watch(
         </button>
       </div>
 
-      <div class="file-list__modes" role="group" aria-label="浏览方式">
+      <div class="file-list__modes" role="group" :aria-label="t('fileList.browseModeAria')">
         <button
           type="button"
           class="file-list__mode"
           :class="{ 'is-active': isInfinite }"
           :aria-pressed="isInfinite"
-          title="滚动到底部自动载入更多"
+          :title="t('fileList.infiniteTitle')"
           @click="setMode('infinite')"
         >
-          无限滚动
+          {{ t('fileList.infinite') }}
         </button>
         <button
           type="button"
           class="file-list__mode"
           :class="{ 'is-active': !isInfinite }"
           :aria-pressed="!isInfinite"
-          title="按页查看文件"
+          :title="t('fileList.pagesTitle')"
           @click="setMode('pages')"
         >
-          分页
+          {{ t('fileList.pages') }}
         </button>
       </div>
     </div>
@@ -447,8 +451,8 @@ watch(
     <div v-if="props.rows.length === 0" class="file-list__empty">
       <span class="file-list__empty-icon" aria-hidden="true"><AppIcon name="inbox" :size="30" /></span>
       <slot name="empty">
-        <p class="file-list__empty-title">没有符合条件的文件</p>
-        <p class="file-list__empty-hint">调整搜索条件、切换目录或清空筛选。</p>
+        <p class="file-list__empty-title">{{ t('fileList.emptyTitle') }}</p>
+        <p class="file-list__empty-hint">{{ t('fileList.emptyHint') }}</p>
       </slot>
     </div>
 
@@ -470,12 +474,12 @@ watch(
         @dblclick="openRow(row, $event)"
         @contextmenu.prevent="showMenu($event, row)"
       >
-        <label class="file-item__check" :title="`选中「${row.name}」`" data-row-control>
+        <label class="file-item__check" :title="t('fileList.selectTitle', { name: row.name })" data-row-control>
           <input
             class="file-item__checkbox"
             type="checkbox"
             :checked="isSelected(row.id)"
-            :aria-label="`选中「${row.name}」`"
+            :aria-label="t('fileList.selectTitle', { name: row.name })"
             @change="emit('toggle', row.id)"
           />
         </label>
@@ -499,7 +503,7 @@ watch(
             </span>
             <span v-if="!row.present" class="file-item__missing">
               <AppIcon name="alert" :size="11" />
-              原件缺失
+              {{ t('file.originalMissing') }}
             </span>
           </span>
         </button>
@@ -516,19 +520,19 @@ watch(
         @click="requestMore"
       >
         <AppIcon name="chevron-down" :size="14" />
-        {{ props.busy ? '正在载入…' : '载入更多' }}
+        {{ props.busy ? t('fileList.loadingMore') : t('fileList.loadMore') }}
       </button>
     </div>
-    <div v-else-if="showPager" class="file-list__pager" role="navigation" aria-label="分页">
+    <div v-else-if="showPager" class="file-list__pager" role="navigation" :aria-label="t('fileList.pagerAria')">
       <label class="file-list__field">
-        <span class="file-list__field-label">每页</span>
+        <span class="file-list__field-label">{{ t('fileList.perPage') }}</span>
         <select
           class="file-list__select"
           :value="props.browsing.pageSize"
-          aria-label="每页条数"
+          :aria-label="t('fileList.pageSizeAria')"
           @change="onPageSizeChange"
         >
-          <option v-for="size in pageSizeOptions" :key="size" :value="size">{{ size }} 条</option>
+          <option v-for="size in pageSizeOptions" :key="size" :value="size">{{ t('fileList.pageSizeOption', { size }) }}</option>
         </select>
       </label>
       <div class="file-list__page-nav">
@@ -539,52 +543,52 @@ watch(
           @click="goToPage(currentPage - 1)"
         >
           <AppIcon name="chevron-left" :size="13" />
-          上一页
+          {{ t('fileList.prev') }}
         </button>
-        <span class="file-list__page-info">第 {{ currentPage }} / {{ totalPages }} 页</span>
+        <span class="file-list__page-info">{{ t('fileList.pageInfo', { page: currentPage, total: totalPages }) }}</span>
         <button
           type="button"
           class="th-btn th-btn--sm file-list__page-btn"
           :disabled="props.busy || currentPage >= totalPages"
           @click="goToPage(currentPage + 1)"
         >
-          下一页
+          {{ t('fileList.next') }}
           <AppIcon name="chevron-right" :size="13" />
         </button>
       </div>
     </div>
   </section>
   <Teleport to="body">
-    <div v-if="menu && target" ref="menuEl" class="file-menu" role="group" aria-label="文件操作"
+    <div v-if="menu && target" ref="menuEl" class="file-menu" role="group" :aria-label="t('fileList.menuAria')"
       :style="{ left: `${menu.x}px`, top: `${menu.y}px` }"
       @click="closeMenu" @contextmenu.prevent @keydown.esc.stop="closeMenu"
       @focusout="!menuEl?.contains($event.relatedTarget as Node | null) && closeMenu()">
-      <button :disabled="!canOpen(target)" @click="openRow(target)">打开</button>
-      <button @click="emit('activate', target.id, $event)">查看详情</button>
+      <button :disabled="!canOpen(target)" @click="openRow(target)">{{ t('fileList.open') }}</button>
+      <button @click="emit('activate', target.id, $event)">{{ t('fileList.details') }}</button>
       <hr />
-      <button :disabled="busy || !realProject || !target.present || !canCopyFile" @click="copyOriginal(target)">复制文件</button>
-      <button @click="copyText(target.name)">复制文件名</button>
-      <button @click="copyText(target.relativePath)">复制相对路径</button>
+      <button :disabled="busy || !realProject || !target.present || !canCopyFile" @click="copyOriginal(target)">{{ t('fileList.copyFile') }}</button>
+      <button @click="copyText(target.name)">{{ t('fileList.copyName') }}</button>
+      <button @click="copyText(target.relativePath)">{{ t('fileList.copyPath') }}</button>
       <hr />
-      <button :disabled="busy" @click="emit('editTags', 'append')">添加标签…</button>
-      <button :disabled="busy" @click="emit('editTags', 'remove')">移除标签…</button>
+      <button :disabled="busy" @click="emit('editTags', 'append')">{{ t('fileList.addTags') }}</button>
+      <button :disabled="busy" @click="emit('editTags', 'remove')">{{ t('fileList.removeTags') }}</button>
       <hr />
-      <button :disabled="busy || !realProject || !target.present" @click="beginAction('rename', target)">重命名…</button>
-      <button class="danger" :disabled="busy || !realProject || !target.present" @click="beginAction('delete', target)">永久删除…</button>
+      <button :disabled="busy || !realProject || !target.present" @click="beginAction('rename', target)">{{ t('fileList.rename') }}</button>
+      <button class="danger" :disabled="busy || !realProject || !target.present" @click="beginAction('delete', target)">{{ t('fileList.delete') }}</button>
     </div>
     <dialog v-if="action" ref="dialog" class="original-dialog" aria-labelledby="original-title"
       @keydown.stop @cancel="submitting && $event.preventDefault()" @close="action = undefined">
-      <h3 id="original-title">{{ action.kind === 'rename' ? '重命名文件' : '永久删除文件？' }}</h3>
+      <h3 id="original-title">{{ action.kind === 'rename' ? t('fileList.renameTitle') : t('fileList.deleteTitle') }}</h3>
       <p class="original-path">{{ action.row.relativePath }}</p>
       <input v-if="action.kind === 'rename'" ref="nameField" v-model="newName" class="th-input"
-        aria-label="新文件名" autocomplete="off" spellcheck="false" :disabled="submitting" @keydown.enter.prevent="!$event.isComposing && commitAction()" />
-      <p v-else>将永久删除这一个原件、标签记录、备注及缩略图。文件不会进入回收站，无法撤销。</p>
+        :aria-label="t('fileList.newNameAria')" autocomplete="off" spellcheck="false" :disabled="submitting" @keydown.enter.prevent="!$event.isComposing && commitAction()" />
+      <p v-else>{{ t('fileList.deleteWarning') }}</p>
       <p v-if="errorText" role="alert" class="danger">{{ errorText }}</p>
       <footer>
-        <button class="th-btn" data-cancel :disabled="submitting" @click="dialog?.close()">取消</button>
+        <button class="th-btn" data-cancel :disabled="submitting" @click="dialog?.close()">{{ t('fileList.cancel') }}</button>
         <button class="th-btn th-btn--primary" :class="{ 'delete-confirm': action.kind === 'delete' }"
           :disabled="submitting || busy || (action.kind === 'rename' && (!newName.trim() || newName.trim() === action.row.name))"
-          @click="commitAction">{{ action.kind === 'delete' ? '确认永久删除' : '保存名称' }}</button>
+          @click="commitAction">{{ action.kind === 'delete' ? t('fileList.confirmDelete') : t('fileList.saveName') }}</button>
       </footer>
     </dialog>
   </Teleport>

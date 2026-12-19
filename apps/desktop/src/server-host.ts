@@ -106,7 +106,7 @@ function usesElectronNodeMode(nodePath: string): boolean {
 
 /**
  * 构造后端子进程环境：固定桌面随机端口形态。
- * 项目配置（TAGHAVEN_PROJECT_ROOT、TAGHAVEN_TRUSTED_ORIGINS）只由后端从环境变量读取，
+ * 运行配置（TAGHAVEN_PROJECT_ROOT、TAGHAVEN_TRUSTED_ORIGINS、TAGHAVEN_LOCALE）只由后端从环境变量读取，
  * 经父进程环境继承或由启动方显式传入子进程，不进入渲染进程与 IPC。
  */
 function buildServerEnv(

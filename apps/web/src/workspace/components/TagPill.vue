@@ -8,6 +8,7 @@
  */
 import { computed } from 'vue';
 import AppIcon from '../../components/AppIcon.vue';
+import { t } from '../../i18n';
 import { tagColorStyleVariables, useTagPalette } from '../tagPalette';
 
 const props = withDefaults(
@@ -89,8 +90,8 @@ const colorStyle = computed(() => tagColorStyleVariables(color.value));
       v-if="props.removable"
       type="button"
       class="tag-pill__remove"
-      :aria-label="`移除标签「${props.name}」`"
-      title="移除标签"
+      :aria-label="t('tagPill.removeAria', { name: props.name })"
+      :title="t('tagPill.removeTitle')"
       @click.stop="emit('remove')"
     >
       <AppIcon name="x" :size="11" :stroke-width="2.2" />

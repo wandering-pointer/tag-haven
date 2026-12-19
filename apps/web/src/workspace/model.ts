@@ -5,6 +5,7 @@
  */
 
 import type { ComputedRef, Ref } from 'vue';
+import { t } from '../i18n';
 import type { BrowsingState } from './useBrowsing';
 import type { ProjectGroup, ProjectManifest, ProjectTag, PublicFile } from '../api/project';
 import { formatByteSize, formatLocalDateTime } from './format';
@@ -16,7 +17,7 @@ import {
   toSpaceSegments,
 } from './normalize';
 import type { DragPayload } from './dragState';
-import { CURRENT_SPACE_TEXT, ROOT_SPACE_PATH, ROOT_SPACE_TEXT } from './constants';
+import { ROOT_SPACE_PATH, currentSpaceText, rootSpaceText } from './constants';
 import type {
   DetailFile,
   Feedback,
@@ -366,15 +367,15 @@ export function spaceOptionsOf(spaces: ReadonlyArray<string>): string[] {
 /** 大小文案：接口给的是十进制字符串，解析不了时显示「未知」。 */
 export function sizeTextOf(sizeBytes: string | null): string {
   if (sizeBytes === null) {
-    return '未知';
+    return t('common.unknown');
   }
   const bytes = Number(sizeBytes);
-  return Number.isFinite(bytes) ? formatByteSize(bytes) : '未知';
+  return Number.isFinite(bytes) ? formatByteSize(bytes) : t('common.unknown');
 }
 
 /** 时间文案：按本地时区展示，解析不了时原样返回。 */
 export function timeTextOf(iso: string | null): string {
-  return iso === null ? '未知' : formatLocalDateTime(iso);
+  return iso === null ? t('common.unknown') : formatLocalDateTime(iso);
 }
 
 /**
@@ -427,16 +428,16 @@ export function isTagPermutation(current: readonly string[], next: readonly stri
  */
 export function spaceTextOf(directory: string, scope: string | null): string {
   if (scope === null) {
-    return directory === ROOT_SPACE_PATH ? ROOT_SPACE_TEXT : directory;
+    return directory === ROOT_SPACE_PATH ? rootSpaceText() : directory;
   }
   if (!isSpaceUnder(directory, scope)) {
-    return directory === ROOT_SPACE_PATH ? ROOT_SPACE_TEXT : directory;
+    return directory === ROOT_SPACE_PATH ? rootSpaceText() : directory;
   }
   // 按原始分段截取，保留真实大小写与写法，不用规范化比较键展示。
   const directorySegments = directory.split(PATH_SEPARATOR).filter((item) => item !== '');
   const scopeSegments = scope.split(PATH_SEPARATOR).filter((item) => item !== '');
   const rest = directorySegments.slice(scopeSegments.length).join(PATH_SEPARATOR);
-  return rest === '' ? CURRENT_SPACE_TEXT : rest;
+  return rest === '' ? currentSpaceText() : rest;
 }
 
 /** 把逐文件视图转成列表行；`spaceScope` 是当前所选目录，用来截去所在目录前缀。 */

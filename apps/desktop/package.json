@@ -5,7 +5,7 @@
   "main": "dist/main.js",
   "scripts": {
     "dev": "pnpm build && electron .",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node ../../scripts/build-languages.mjs desktop",
     "start": "electron .",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "pack": "pnpm build && electron-builder --dir",

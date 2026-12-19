@@ -20,6 +20,10 @@ import { apiClient } from '../src/api/client';
 import { useWorkspaceReal } from '../src/workspace/useWorkspaceReal';
 import { useWorkspace } from '../src/workspace/useWorkspace';
 import type { PreviewState } from '../src/workspace/types';
+import { setLocalePreference } from './test-languages';
+
+// 既有断言针对中文文案；显式固定为中文，避免依赖 Node 环境的语言回退。
+setLocalePreference('zh-CN');
 
 /** 项目 A 的项目根（占位绝对路径，不是真实目录）。 */
 const ROOT_A = 'C:\\Projects\\race-project-a';

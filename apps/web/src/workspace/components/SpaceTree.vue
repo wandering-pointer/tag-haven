@@ -4,6 +4,7 @@
  */
 import { computed, ref } from 'vue';
 import AppIcon from '../../components/AppIcon.vue';
+import { t } from '../../i18n';
 import { ROOT_SPACE_PATH } from '../constants';
 import type { SpaceNode } from '../types';
 
@@ -48,7 +49,7 @@ function flatten(node: SpaceNode, depth: number, rows: SpaceRow[]): void {
   const collapsed = collapsedPaths.value.has(node.path);
   rows.push({
     path: node.path,
-    name: node.path === ROOT_SPACE_PATH ? '根目录' : node.name,
+    name: node.path === ROOT_SPACE_PATH ? t('space.root') : node.name,
     depth,
     fileCount: node.fileCount,
     hasChildren: node.children.length > 0,
@@ -102,18 +103,18 @@ async function create(): Promise<void> {
 </script>
 
 <template>
-  <section class="space-tree side-section" aria-label="目录">
+  <section class="space-tree side-section" :aria-label="t('spaceTree.aria')">
     <header class="side-section__head">
       <AppIcon name="folder" :size="14" />
-      <h2 class="side-section__title">目录</h2>
+      <h2 class="side-section__title">{{ t('spaceTree.title') }}</h2>
       <button class="th-btn th-btn--ghost th-btn--sm" :disabled="busy"
-        @click="parent = selectedSpace ?? ''; name = ''"><AppIcon name="plus" :size="13" />新建目录</button>
+        @click="parent = selectedSpace ?? ''; name = ''"><AppIcon name="plus" :size="13" />{{ t('spaceTree.new') }}</button>
     </header>
     <form v-if="parent !== null" class="create-space" @submit.prevent="create" @keydown.esc="parent = null">
-      <span>上级：{{ parent || '根目录' }}</span>
-      <input v-model="name" class="th-input" aria-label="目录名称" placeholder="目录名称" autocomplete="off" spellcheck="false" />
-      <div><button class="th-btn th-btn--primary th-btn--sm" :disabled="busy || !name.trim()">创建</button>
-        <button class="th-btn th-btn--ghost th-btn--sm" type="button" @click="parent = null">取消</button></div>
+      <span>{{ t('spaceTree.parent', { parent: parent || t('space.root') }) }}</span>
+      <input v-model="name" class="th-input" :aria-label="t('spaceTree.nameAria')" :placeholder="t('spaceTree.namePlaceholder')" autocomplete="off" spellcheck="false" />
+      <div><button class="th-btn th-btn--primary th-btn--sm" :disabled="busy || !name.trim()">{{ t('spaceTree.create') }}</button>
+        <button class="th-btn th-btn--ghost th-btn--sm" type="button" @click="parent = null">{{ t('spaceTree.cancel') }}</button></div>
     </form>
     <ul class="space-tree__list">
       <li v-for="row in rows" :key="row.path" class="space-tree__item">
@@ -127,7 +128,7 @@ async function create(): Promise<void> {
             type="button"
             class="space-tree__toggle"
             :aria-expanded="!row.collapsed"
-            :aria-label="row.collapsed ? `展开「${row.name}」` : `折叠「${row.name}」`"
+            :aria-label="row.collapsed ? t('spaceTree.expand', { name: row.name }) : t('spaceTree.collapse', { name: row.name })"
             @click="toggleCollapsed(row.path)"
           >
             <AppIcon :name="row.collapsed ? 'chevron-right' : 'chevron-down'" :size="12" />
@@ -138,7 +139,7 @@ async function create(): Promise<void> {
             class="space-tree__name"
             :class="{ 'is-current': isCurrent(row.path) }"
             :aria-current="isCurrent(row.path) ? 'true' : undefined"
-            :title="row.path || '根目录'"
+            :title="row.path || t('space.root')"
             @click="emit('select', row.path)"
           >
             <span class="space-tree__icon" aria-hidden="true">

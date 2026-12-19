@@ -21,6 +21,7 @@ import {
   type ComponentPublicInstance,
 } from 'vue';
 import AppIcon from '../../components/AppIcon.vue';
+import { t } from '../../i18n';
 import {
   clearDragPayload,
   getDragPayload,
@@ -258,11 +259,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <nav class="tag-panel" aria-label="常用组与标签">
+  <nav class="tag-panel" :aria-label="t('tagPanel.aria')">
     <section class="side-section">
       <header class="side-section__head">
         <AppIcon name="star" :size="14" />
-        <h2 class="side-section__title">常用组</h2>
+        <h2 class="side-section__title">{{ t('tagPanel.groups') }}</h2>
         <span class="side-section__meta">{{ groups.length }}</span>
       </header>
 
@@ -281,7 +282,7 @@ onBeforeUnmount(() => {
               type="button"
               class="tag-panel__toggle"
               :aria-expanded="!isCollapsed(entry.group.id)"
-              :aria-label="isCollapsed(entry.group.id) ? `展开快捷组「${entry.group.name}」` : `折叠快捷组「${entry.group.name}」`"
+              :aria-label="isCollapsed(entry.group.id) ? t('tagPanel.expandGroup', { name: entry.group.name }) : t('tagPanel.collapseGroup', { name: entry.group.name })"
               @click="toggleGroup(entry.group.id)"
             >
               <AppIcon :name="isCollapsed(entry.group.id) ? 'chevron-right' : 'chevron-down'" :size="12" />
@@ -290,7 +291,7 @@ onBeforeUnmount(() => {
               type="button"
               class="tag-panel__group-name"
               draggable="true"
-              :title="`点击折叠或展开；拖到文件上赋整组标签；拖标签到这里可加入该组`"
+              :title="t('tagPanel.groupTitle')"
               @click="toggleGroup(entry.group.id)"
               @dragstart="startGroupDrag($event, entry.group.id, entry.group.name)"
               @dragend="clearDragPayload"
@@ -304,8 +305,8 @@ onBeforeUnmount(() => {
               class="tag-row__assign"
               :class="{ 'is-active': addingGroupId === entry.group.id }"
               :disabled="busy"
-              title="为这个组添加新标签"
-              :aria-label="`为快捷组「${entry.group.name}」添加新标签`"
+              :title="t('tagPanel.addTagTitle')"
+              :aria-label="t('tagPanel.addTagAria', { name: entry.group.name })"
               :aria-expanded="addingGroupId === entry.group.id"
               @click="toggleGroupAdd(entry.group.id)"
             >
@@ -325,8 +326,8 @@ onBeforeUnmount(() => {
               type="text"
               autocomplete="off"
               spellcheck="false"
-              placeholder="为这个组添加新标签"
-              aria-label="为这个组添加新标签"
+              :placeholder="t('tagPanel.addTagPlaceholder')"
+              :aria-label="t('tagPanel.addTagPlaceholder')"
               :disabled="busy || addTagBusy"
               @keydown.esc.prevent="closeGroupAdd"
             />
@@ -335,7 +336,7 @@ onBeforeUnmount(() => {
               class="tag-panel__group-add-submit"
               :disabled="busy || addTagBusy || addTagName.trim() === ''"
             >
-              添加
+              {{ t('tagPanel.add') }}
             </button>
           </form>
 
@@ -347,7 +348,7 @@ onBeforeUnmount(() => {
                 :active="isTagActive(tag.name)"
                 size="md"
                 draggable
-                :title="`点击编辑标签「${tag.name}」；拖到文件上赋标`"
+                :title="t('tagPanel.editTagTitle', { name: tag.name })"
                 @click="emit('editTag', tag.name)"
                 @dragstart="startNameDrag($event, tag.name)"
                 @dragend="clearDragPayload"
@@ -358,8 +359,8 @@ onBeforeUnmount(() => {
                   class="tag-row__filter"
                   :class="{ 'is-active': isTagActive(tag.name) }"
                   :disabled="busy"
-                  :title="`按「${tag.name}」筛选文件`"
-                  :aria-label="`按「${tag.name}」筛选文件`"
+                  :title="t('tagPanel.filterTitle', { name: tag.name })"
+                  :aria-label="t('tagPanel.filterTitle', { name: tag.name })"
                   :aria-pressed="isTagActive(tag.name)"
                   @click="emit('filterTag', tag.name)"
                 >
@@ -369,25 +370,25 @@ onBeforeUnmount(() => {
                   type="button"
                   class="tag-row__assign"
                   :disabled="busy"
-                  :title="`把「${tag.name}」赋给选中的文件`"
-                  :aria-label="`把「${tag.name}」赋给选中的文件`"
+                  :title="t('tagPanel.assignTitle', { name: tag.name })"
+                  :aria-label="t('tagPanel.assignTitle', { name: tag.name })"
                   @click="emit('assignTag', tag.name)"
                 >
                   <AppIcon name="plus" :size="13" />
                 </button>
               </span>
             </li>
-            <li v-if="entry.tags.length === 0" class="tag-panel__group-empty">这个组还没有标签</li>
+            <li v-if="entry.tags.length === 0" class="tag-panel__group-empty">{{ t('tagPanel.groupEmpty') }}</li>
           </ul>
         </li>
       </ul>
-      <p v-else class="side-empty">还没有常用组，可在「标签管理」里创建并加入标签。</p>
+      <p v-else class="side-empty">{{ t('tagPanel.noGroups') }}</p>
     </section>
 
     <section class="side-section">
       <header class="side-section__head">
         <AppIcon name="tags" :size="14" />
-        <h2 class="side-section__title">已使用标签</h2>
+        <h2 class="side-section__title">{{ t('tagPanel.usedTags') }}</h2>
         <span class="side-section__meta">{{ usedMetaText }}</span>
       </header>
 
@@ -399,15 +400,15 @@ onBeforeUnmount(() => {
           type="text"
           autocomplete="off"
           spellcheck="false"
-          placeholder="搜索已使用标签"
-          aria-label="搜索已使用标签"
+          :placeholder="t('tagPanel.searchPlaceholder')"
+          :aria-label="t('tagPanel.searchPlaceholder')"
         />
         <button
           v-if="usedSearch !== ''"
           type="button"
           class="tag-panel__search-clear"
-          title="清空搜索"
-          aria-label="清空已使用标签搜索"
+          :title="t('workspace.clearSearch')"
+          :aria-label="t('tagPanel.clearSearch')"
           @click="clearUsedSearch"
         >
           <AppIcon name="x" :size="11" />
@@ -422,7 +423,7 @@ onBeforeUnmount(() => {
             :active="isTagActive(entry.name)"
             size="md"
             draggable
-            :title="`点击编辑标签「${entry.name}」；拖到文件上赋标`"
+            :title="t('tagPanel.editTagTitle', { name: entry.name })"
             @click="emit('editTag', entry.name)"
             @dragstart="startNameDrag($event, entry.name)"
             @dragend="clearDragPayload"
@@ -433,8 +434,8 @@ onBeforeUnmount(() => {
               class="tag-row__filter"
               :class="{ 'is-active': isTagActive(entry.name) }"
               :disabled="busy"
-              :title="`按「${entry.name}」筛选文件`"
-              :aria-label="`按「${entry.name}」筛选文件`"
+              :title="t('tagPanel.filterTitle', { name: entry.name })"
+              :aria-label="t('tagPanel.filterTitle', { name: entry.name })"
               :aria-pressed="isTagActive(entry.name)"
               @click="emit('filterTag', entry.name)"
             >
@@ -444,8 +445,8 @@ onBeforeUnmount(() => {
               type="button"
               class="tag-row__assign"
               :disabled="busy"
-              :title="`把「${entry.name}」赋给选中的文件`"
-              :aria-label="`把「${entry.name}」赋给选中的文件`"
+              :title="t('tagPanel.assignTitle', { name: entry.name })"
+              :aria-label="t('tagPanel.assignTitle', { name: entry.name })"
               @click="emit('assignTag', entry.name)"
             >
               <AppIcon name="plus" :size="13" />
@@ -454,11 +455,11 @@ onBeforeUnmount(() => {
         </li>
       </ul>
       <p v-else-if="!usedTags.length" class="side-empty">
-        还没有文件使用标签。赋标后这里会显示标签与文件数。
+        {{ t('tagPanel.noUsedTags') }}
       </p>
-      <p v-else class="side-empty">没有匹配「{{ usedSearch.trim() }}」的已使用标签。</p>
+      <p v-else class="side-empty">{{ t('tagPanel.noMatch', { query: usedSearch.trim() }) }}</p>
       <p class="side-hint">
-        点击标签编辑；点放大镜按标签筛选；拖到文件或右侧预览上赋标；把标签拖到常用组或点常用组的加号可为该组添加标签；点加号赋给选中的文件。
+        {{ t('tagPanel.hint') }}
       </p>
     </section>
   </nav>

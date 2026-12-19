@@ -39,6 +39,10 @@ import {
   stepImageZoom,
   zoomedImageSize,
 } from '../src/workspace/imageZoom';
+import { setLocalePreference } from './test-languages';
+
+// 既有断言针对中文文案；显式固定为中文，避免依赖 Node 环境的语言回退。
+setLocalePreference('zh-CN');
 
 describe('工作台布局：三栏最小宽度', () => {
   it('默认宽度在允许范围内，最小宽度之和决定需要的最小可用宽度', () => {

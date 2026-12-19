@@ -5,7 +5,7 @@
  */
 import { computed } from 'vue';
 import AppIcon from '../../components/AppIcon.vue';
-import { FILE_KIND_LABELS, fileIconOf, fileKindOf } from '../../components/ui';
+import { fileIconOf, fileKindLabel, fileKindOf } from '../../components/ui';
 
 /** 尺寸档位对应的图标像素。 */
 const ICON_SIZES = { sm: 14, md: 19, lg: 26 } as const;
@@ -29,8 +29,8 @@ const icon = computed(() => fileIconOf(props.fileName));
 /** 实际图标像素。 */
 const iconSize = computed(() => ICON_SIZES[props.size]);
 
-/** 悬浮提示：文件类型中文名。 */
-const label = computed(() => FILE_KIND_LABELS[kind.value]);
+/** 悬浮提示：当前界面语言下的文件类型名。 */
+const label = computed(() => fileKindLabel(kind.value));
 </script>
 
 <template>

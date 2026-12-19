@@ -36,6 +36,10 @@ import { createDemoProject } from '../src/workspace/demoData';
 import { useWorkspaceDemo } from '../src/workspace/useWorkspaceDemo';
 import { useWorkspaceReal, type RealWorkspace } from '../src/workspace/useWorkspaceReal';
 import { createTagColor } from '../src/workspace/tagPalette';
+import { setLocalePreference } from './test-languages';
+
+// 既有断言针对中文文案；显式固定为中文，避免依赖 Node 环境的语言回退。
+setLocalePreference('zh-CN');
 
 /** 仓库根目录。 */
 const REPOSITORY_ROOT = fileURLToPath(new URL('../../../', import.meta.url));

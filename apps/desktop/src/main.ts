@@ -8,8 +8,10 @@ import {
 } from './server-host';
 import { registerDesktopFileHandlers } from './desktop-file-bridge';
 import { isTrustedPageUrl, pickSelectedDirectory, type TrustedPageOptions } from './window-security';
-
-const APP_NAME = 'TagHaven';
+import {
+  resolveDesktopLocaleContext,
+  type DesktopLocaleContext,
+} from './locale-config';
 
 /** 受限 IPC 通道：查询本机后端端口；与 preload 内联常量保持一致。 */
 const GET_SERVER_PORT_CHANNEL = 'app:get-server-port';
@@ -17,10 +19,16 @@ const GET_SERVER_PORT_CHANNEL = 'app:get-server-port';
 /** 受限 IPC 通道：选择项目目录；与 preload 内联常量保持一致。 */
 const SELECT_PROJECT_DIRECTORY_CHANNEL = 'app:select-project-directory';
 
+/** 受限 IPC 通道：读取执行目录语言配置；与 preload 内联常量保持一致。 */
+const GET_LOCALE_CHANNEL = 'app:get-locale';
+
 let mainWindow: BrowserWindow | null = null;
 
 /** 开发态启动的本地后端；打包态始终为 null */
 let managedServer: ManagedServer | null = null;
+
+/** 应用就绪后解析出的界面语言上下文；窗口标题、IPC 与后端环境变量共用 */
+let localeContext: DesktopLocaleContext | null = null;
 
 /** 开发态页面来源，localhost 统一归一为 127.0.0.1 */
 let devPageUrl = normalizeDevServerUrl(process.env.VITE_DEV_SERVER_URL);
@@ -42,11 +50,40 @@ function trustedPageOptions(): TrustedPageOptions {
   };
 }
 
+/** 解析桌面语言上下文：打包态取可执行文件同级目录，开发态兼容应用目录、cwd 与仓库根 */
+function detectLocaleContext(): DesktopLocaleContext {
+  return resolveDesktopLocaleContext({
+    packaged: app.isPackaged,
+    execPath: process.execPath,
+    cwd: process.cwd(),
+    appPath: app.getAppPath(),
+    repoRoot: path.resolve(__dirname, '../../..'),
+    env: process.env,
+    systemLocale: app.getPreferredSystemLanguages()[0] ?? app.getLocale(),
+  });
+}
+
+/** 取得当前语言上下文；在 app 就绪前按无系统语言兜底解析，避免访问未就绪的 Electron API */
+function currentLocaleContext(): DesktopLocaleContext {
+  if (localeContext === null) {
+    localeContext = resolveDesktopLocaleContext({
+      packaged: app.isPackaged,
+      execPath: process.execPath,
+      cwd: process.cwd(),
+      appPath: '',
+      repoRoot: '',
+      env: process.env,
+      systemLocale: null,
+    });
+  }
+  return localeContext;
+}
+
 function createWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
-    title: `${APP_NAME} 文件标签工作台`,
+    title: currentLocaleContext().texts.windowTitle,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -87,7 +124,7 @@ function isTrustedIpcSender(event: Electron.IpcMainInvokeEvent): boolean {
 }
 
 /**
- * 注册受限 IPC：只向主窗口主框架且可信来源提供端口查询、目录选择、
+ * 注册受限 IPC：只向主窗口主框架且可信来源提供端口查询、语言配置、目录选择、
  * 原件复制与缩略图；复制和缩略图只接收文件标识，原件位置由后端子进程解析。
  */
 function registerIpcHandlers(): void {
@@ -97,11 +134,17 @@ function registerIpcHandlers(): void {
     return currentServerPort();
   });
 
+  ipcMain.handle(GET_LOCALE_CHANNEL, (event, request?: unknown) => {
+    if (!isTrustedIpcSender(event)) return null;
+    if (request === 'packs') return currentLocaleContext().packs;
+    return currentLocaleContext().effective;
+  });
+
   ipcMain.handle(SELECT_PROJECT_DIRECTORY_CHANNEL, async (event): Promise<string | null> => {
     if (!isTrustedIpcSender(event) || !mainWindow || mainWindow.isDestroyed()) return null;
     try {
       const result = await dialog.showOpenDialog(mainWindow, {
-        title: '选择项目目录',
+        title: currentLocaleContext().texts.selectDirectoryTitle,
         properties: ['openDirectory'],
       });
       return pickSelectedDirectory(result.canceled, result.filePaths);
@@ -124,8 +167,11 @@ async function startDevServer(): Promise<void> {
   const desktopDir = path.join(__dirname, '..');
   try {
     const server = createDesktopServerLauncher(desktopDir, {
-      // 只把开发页面来源作为可信跨域来源传给后端，不放行任意回环端口。
-      env: { TAGHAVEN_TRUSTED_ORIGINS: new URL(devPageUrl).origin },
+      // 只把开发页面来源作为可信跨域来源传给后端，并把已解析的语言配置交给后端。
+      env: {
+        TAGHAVEN_TRUSTED_ORIGINS: new URL(devPageUrl).origin,
+        TAGHAVEN_LOCALE: currentLocaleContext().configured ?? '',
+      },
       onLog: (source, text) => {
         process.stdout.write(`[后端${source === 'stderr' ? '错误' : '输出'}] ${text}`);
       },
@@ -160,6 +206,14 @@ function registerShutdown(): void {
 }
 
 app.whenReady().then(async () => {
+  // 先解析语言配置，后续窗口标题、目录选择框与托管后端环境变量都使用同一结果。
+  try {
+    localeContext = detectLocaleContext();
+  } catch {
+    dialog.showErrorBox('TagHaven', '未找到有效语言包。请检查 languages/ 目录。\nNo valid language packs in languages/.');
+    app.exit(1);
+    return;
+  }
   // 先启动并等待后端就绪，再创建窗口与注册 IPC，页面首次加载时端口已可用。
   await startDevServer();
   registerIpcHandlers();

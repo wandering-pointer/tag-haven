@@ -11,6 +11,7 @@ import { computed, ref, watch } from 'vue';
 import { recentProjects, type RecentProject } from '../api/recent';
 import AppIcon from './AppIcon.vue';
 import { directoryNameOf } from './ui';
+import { localeState, t } from '../i18n';
 import { openSettings } from '../styles/appearance';
 import type { RealPhase } from '../workspace/useWorkspaceReal';
 
@@ -62,7 +63,10 @@ const hasDirectoryPicker =
 const history = ref<RecentProject[]>([]);
 const historyBusy = ref(false);
 const historyError = ref('');
-const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+/** 最近项目时间格式随当前界面语言变化。 */
+const dateFormat = computed(
+  () => new Intl.DateTimeFormat(localeState.locale, { dateStyle: 'medium', timeStyle: 'short' }),
+);
 let generation = 0;
 
 /** 在切换页面期间，较早完成的读取不能覆盖新的移除结果。 */
@@ -74,7 +78,7 @@ async function loadHistory(forget?: string): Promise<void> {
     const items = await recentProjects(forget);
     if (ticket === generation) history.value = items;
   } catch {
-    if (ticket === generation) historyError.value = '最近项目暂时不可用。仍可手动打开目录。';
+    if (ticket === generation) historyError.value = t('picker.recent.error');
   } finally {
     if (ticket === generation) historyBusy.value = false;
   }
@@ -85,13 +89,13 @@ watch(() => props.phase, (phase) => {
 
 /** 未初始化时展示的项目目录文案。 */
 const selectedDirectoryText = computed(() =>
-  props.projectPath === '' ? '默认项目目录' : props.projectPath,
+  props.projectPath === '' ? t('picker.defaultProjectName') : props.projectPath,
 );
 
 /** 未初始化时展示的目录名。 */
 const selectedDirectoryName = computed(() =>
   props.projectPath === ''
-    ? props.projectName || '默认项目目录'
+    ? props.projectName || t('picker.defaultProjectName')
     : directoryNameOf(props.projectPath),
 );
 
@@ -134,16 +138,16 @@ function pickDirectory(): void {
       <header class="picker__brand">
         <span class="picker__mark" aria-hidden="true"><AppIcon name="tags" :size="22" /></span>
         <div class="picker__brand-text">
-          <h1 class="picker__title">打开本机项目</h1>
+          <h1 class="picker__title">{{ t('picker.title') }}</h1>
           <p class="picker__subtitle">
-            选择已有的 TagHaven 项目，或在空目录中创建新项目。
+            {{ t('picker.subtitle') }}
           </p>
         </div>
         <button
           type="button"
           class="th-icon-btn picker__settings"
-          title="设置"
-          aria-label="打开设置"
+          :title="t('picker.settingsTitle')"
+          :aria-label="t('picker.settingsAria')"
           @click="openSettings"
         >
           <AppIcon name="settings" :size="16" />
@@ -151,13 +155,13 @@ function pickDirectory(): void {
       </header>
 
       <div v-if="props.phase === 'idle'" class="picker__body">
-        <section class="recent" aria-label="最近打开的项目">
-          <h2>最近打开 <small v-if="history.length">{{ history.length }}</small></h2>
+        <section class="recent" :aria-label="t('picker.recent.aria')">
+          <h2>{{ t('picker.recent.title') }} <small v-if="history.length">{{ history.length }}</small></h2>
           <p v-if="historyError" role="status" class="picker__hint">{{ historyError }}
-            <button type="button" class="th-btn th-btn--sm" @click="loadHistory()">重试</button>
+            <button type="button" class="th-btn th-btn--sm" @click="loadHistory()">{{ t('picker.recent.retry') }}</button>
           </p>
           <p v-else-if="!history.length" class="picker__hint">
-            {{ historyBusy ? '正在读取最近项目…' : '还没有最近项目。打开或创建项目后，它会显示在这里。' }}
+            {{ historyBusy ? t('picker.recent.loading') : t('picker.recent.empty') }}
           </p>
           <ul v-if="history.length">
             <li v-for="item in history" :key="item.root">
@@ -166,13 +170,13 @@ function pickDirectory(): void {
                 <span><strong>{{ item.name }}</strong><small>{{ item.root }}</small></span>
                 <time :datetime="item.openedAt">{{ dateFormat.format(new Date(item.openedAt)) }}</time>
               </button>
-              <button type="button" class="recent-remove" :disabled="historyBusy" title="仅从最近列表移除，不删除项目"
-                :aria-label="`从最近列表移除 ${item.name}`" @click="loadHistory(item.root)">×</button>
+              <button type="button" class="recent-remove" :disabled="historyBusy" :title="t('picker.recent.removeTitle')"
+                :aria-label="t('picker.recent.removeAria', { name: item.name })" @click="loadHistory(item.root)">×</button>
             </li>
           </ul>
         </section>
         <form class="picker__form" @submit.prevent="onSubmit">
-          <label class="picker__label" for="picker-location">项目目录（绝对路径）</label>
+          <label class="picker__label" for="picker-location">{{ t('picker.location.label') }}</label>
           <div class="picker__path-row">
             <span class="picker__path-icon" aria-hidden="true"><AppIcon name="folder-open" :size="16" /></span>
             <input
@@ -182,7 +186,7 @@ function pickDirectory(): void {
               :value="props.locationDraft"
               autocomplete="off"
               spellcheck="false"
-              placeholder="例如 D:\资料库 或 /home/me/资料库"
+              :placeholder="t('picker.location.placeholder')"
               @input="onPathInput"
             />
           </div>
@@ -191,36 +195,36 @@ function pickDirectory(): void {
               v-if="hasDirectoryPicker"
               type="button"
               class="th-btn th-btn--primary"
-              title="打开系统目录选择器"
+              :title="t('picker.pick.title')"
               @click="pickDirectory"
             >
               <AppIcon name="folder" :size="14" />
-              选择目录…
+              {{ t('picker.pick.action') }}
             </button>
             <button type="submit" class="th-btn picker__open" :class="{ 'th-btn--primary': !hasDirectoryPicker }" :disabled="!props.locationDraft.trim()">
               <AppIcon name="arrow-right" :size="15" />
-              打开项目
+              {{ t('picker.open') }}
             </button>
             <button v-if="!hasDirectoryPicker" type="button" class="th-btn" @click="openDefault">
               <AppIcon name="hard-drive" :size="14" />
-              使用默认项目目录
+              {{ t('picker.openDefault') }}
             </button>
           </div>
           <p class="picker__hint">
-            新项目会创建 files、data 和 config 三个子目录，不会接管已有的普通文件夹。
+            {{ t('picker.hint.dirs') }}
           </p>
         </form>
 
-        <div class="picker__divider" role="separator"><span>或者</span></div>
+        <div class="picker__divider" role="separator"><span>{{ t('picker.or') }}</span></div>
 
-        <section class="picker__demo" aria-label="示例项目">
+        <section class="picker__demo" :aria-label="t('picker.demo.aria')">
           <span class="picker__demo-icon" aria-hidden="true"><AppIcon name="monitor" :size="18" /></span>
           <div class="picker__demo-text">
-            <h2>试用示例项目</h2>
-            <p>用示例文件体验标签和搜索。更改仅在内存中保留，刷新后重置。</p>
+            <h2>{{ t('picker.demo.title') }}</h2>
+            <p>{{ t('picker.demo.desc') }}</p>
           </div>
           <button type="button" class="th-btn picker__demo-btn" @click="emit('demo')">
-              打开示例
+              {{ t('picker.demo.open') }}
           </button>
         </section>
       </div>
@@ -228,24 +232,24 @@ function pickDirectory(): void {
       <div v-else-if="props.phase === 'loading'" class="picker__state" role="status">
         <span class="picker__spinner" aria-hidden="true"></span>
         <div>
-          <p class="picker__state-title">正在打开项目…</p>
-          <p class="picker__state-text">请稍候。</p>
+          <p class="picker__state-title">{{ t('picker.loading.title') }}</p>
+          <p class="picker__state-text">{{ t('picker.loading.desc') }}</p>
         </div>
-        <button type="button" class="th-btn picker__state-btn" @click="emit('back')">取消</button>
+        <button type="button" class="th-btn picker__state-btn" @click="emit('back')">{{ t('picker.cancel') }}</button>
       </div>
 
       <div v-else-if="props.phase === 'uninitialized'" class="picker__body">
         <div class="picker__target">
           <span class="picker__target-icon" aria-hidden="true"><AppIcon name="folder-plus" :size="20" /></span>
           <div class="picker__target-text">
-            <p class="picker__target-label">已选择的空目录</p>
+            <p class="picker__target-label">{{ t('picker.uninit.label') }}</p>
             <p class="picker__target-name">{{ selectedDirectoryName }}</p>
             <p class="picker__target-path" :title="selectedDirectoryText">{{ selectedDirectoryText }}</p>
           </div>
         </div>
 
         <p class="picker__hint picker__hint--block">
-          这个目录还没有初始化为 TagHaven 项目。初始化会建立项目所需的目录，不会读取或移动目录中已有的其它文件。
+          {{ t('picker.uninit.hint') }}
         </p>
 
         <div v-if="props.failure" class="th-alert th-alert--error" role="alert">
@@ -264,7 +268,7 @@ function pickDirectory(): void {
         </div>
 
         <form class="picker__form" @submit.prevent="emit('initialize')">
-          <label class="picker__label" for="picker-init-name">项目显示名</label>
+          <label class="picker__label" for="picker-init-name">{{ t('picker.init.nameLabel') }}</label>
           <input
             id="picker-init-name"
             class="th-input picker__name-input"
@@ -273,18 +277,18 @@ function pickDirectory(): void {
             autocomplete="off"
             spellcheck="false"
             :disabled="props.busy"
-            placeholder="例如：我的资料库"
+            :placeholder="t('picker.init.namePlaceholder')"
             @input="onInitNameInput"
           />
           <div class="picker__actions">
             <button type="submit" class="th-btn th-btn--primary" :disabled="props.busy">
               <AppIcon name="check" :size="15" />
-              {{ props.busy ? '正在初始化…' : '初始化项目' }}
+              {{ props.busy ? t('picker.init.busy') : t('picker.init.submit') }}
             </button>
             <button type="button" class="th-btn" :disabled="props.busy" @click="emit('back')">
-              重新选择目录
+              {{ t('picker.chooseAgain') }}
             </button>
-            <button type="button" class="th-btn th-btn--ghost" @click="emit('demo')">改用示例项目</button>
+            <button type="button" class="th-btn th-btn--ghost" @click="emit('demo')">{{ t('picker.useDemo') }}</button>
           </div>
         </form>
       </div>
@@ -294,13 +298,13 @@ function pickDirectory(): void {
           <AppIcon name="alert" :size="16" />
           <div>
             <p class="picker__error-title">
-              {{ props.phase === 'not-ready' ? '暂时无法连接' : '无法打开项目' }}
+              {{ props.phase === 'not-ready' ? t('picker.failed.titleNotReady') : t('picker.failed.title') }}
             </p>
             <p class="picker__error-text">
               {{
                 props.phase === 'not-ready'
-                  ? '请确认桌面应用仍在运行，然后重试。'
-                  : props.failure || '请确认项目目录可用后重试。'
+                  ? t('picker.failed.notReadyHint')
+                  : props.failure || t('picker.failed.hint')
               }}
             </p>
           </div>
@@ -308,14 +312,14 @@ function pickDirectory(): void {
         <div class="picker__actions">
           <button type="button" class="th-btn th-btn--primary" @click="emit('retry')">
             <AppIcon name="refresh" :size="14" />
-            重试
+            {{ t('picker.retry') }}
           </button>
-          <button type="button" class="th-btn" @click="emit('back')">重新选择目录</button>
-          <button type="button" class="th-btn" @click="openDefault">打开默认项目目录</button>
-          <button type="button" class="th-btn th-btn--ghost" @click="emit('demo')">改用示例项目</button>
+          <button type="button" class="th-btn" @click="emit('back')">{{ t('picker.chooseAgain') }}</button>
+          <button type="button" class="th-btn" @click="openDefault">{{ t('picker.openDefaultShort') }}</button>
+          <button type="button" class="th-btn th-btn--ghost" @click="emit('demo')">{{ t('picker.useDemo') }}</button>
         </div>
         <p class="picker__hint">
-          可以输入其它项目目录，或稍后重试。
+          {{ t('picker.failed.tail') }}
         </p>
       </div>
     </div>

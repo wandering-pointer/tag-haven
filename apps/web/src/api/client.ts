@@ -12,6 +12,7 @@
  * 这两个头只由 `withProjectClient` 附加到指定的那一次请求上，不进入默认配置。
  */
 import axios, { type AxiosAdapter, type AxiosRequestConfig, type AxiosResponse } from 'axios';
+import { t } from '../i18n/core';
 
 /** 请求超时时间：10 秒。 */
 const REQUEST_TIMEOUT = 10_000;
@@ -111,7 +112,7 @@ export function probeDesktopBridge(windowLike: unknown = readWindow()): BridgePr
   }
   const getter = (candidate as { getServerPort?: unknown }).getServerPort;
   if (typeof getter !== 'function') {
-    return { kind: 'invalid', reason: '桌面端连接接口不符合约定，无法取得本机后端端口' };
+    return { kind: 'invalid', reason: t('api.bridgeInvalid') };
   }
   const bridge: DesktopBridge = {
     getServerPort: () => getter.call(candidate) as Promise<string>,
@@ -124,7 +125,9 @@ export function probeDesktopBridge(windowLike: unknown = readWindow()): BridgePr
 }
 
 /** 桌面端后端未就绪的统一原因文案。 */
-const NOT_READY_REASON = '本机后端未就绪或已退出';
+function notReadyReason(): string {
+  return t('api.notReady');
+}
 
 /**
  * 解析这一次请求要用的基址。
@@ -141,11 +144,11 @@ export async function resolveApiBaseUrl(probe: BridgeProbe = probeDesktopBridge(
   try {
     raw = await probe.bridge.getServerPort();
   } catch {
-    return { kind: 'not-ready', reason: NOT_READY_REASON };
+    return { kind: 'not-ready', reason: notReadyReason() };
   }
   const port = parseServerPort(raw);
   if (port === null) {
-    return { kind: 'not-ready', reason: NOT_READY_REASON };
+    return { kind: 'not-ready', reason: notReadyReason() };
   }
   return { kind: 'absolute', baseURL: `http://${LOOPBACK_HOST}:${port}${RELATIVE_API_BASE_URL}`, port };
 }

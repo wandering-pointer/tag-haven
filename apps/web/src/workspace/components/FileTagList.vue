@@ -12,6 +12,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import TagPill from './TagPill.vue';
 import { clearDragPayload, startNameDrag } from '../dragState';
 import { fitTagCount, TAG_GAP_PX } from '../tagFit';
+import { t } from '../../i18n';
 
 /** 标签项类型：文件自己的标签，id 与 name 都来自标签名。 */
 interface FileTag {
@@ -57,7 +58,7 @@ const hiddenTitle = computed(() =>
   props.tags
     .slice(visibleCount.value)
     .map((tag) => tag.name)
-    .join('、'),
+    .join(t('common.listSeparator')),
 );
 
 /** 读取可用宽度与各标签（含「+N」）的实际宽度。 */
@@ -126,7 +127,7 @@ watch(
           :name="tag.name"
           :draggable="true"
           :interactive="false"
-          :title="`拖动到搜索栏、常用组或文件上`"
+          :title="t('fileTagList.dragTitle')"
           @dragstart="startNameDrag($event, tag.name)"
           @dragend="clearDragPayload"
         />
@@ -135,7 +136,7 @@ watch(
         <span class="file-tag-list__more" :title="hiddenTitle">+{{ hiddenCount }}</span>
       </li>
     </ul>
-    <span v-else class="file-tag-list__empty">无标签</span>
+    <span v-else class="file-tag-list__empty">{{ t('fileTagList.empty') }}</span>
 
     <div class="file-tag-list__measure" aria-hidden="true">
       <div ref="measureInnerEl" class="file-tag-list__measure-inner">

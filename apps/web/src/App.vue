@@ -15,6 +15,7 @@ import { ApiNotReadyError, requestApi } from './api/client';
 import AppIcon from './components/AppIcon.vue';
 import SettingsView from './components/SettingsView.vue';
 import WorkspaceView from './components/WorkspaceView.vue';
+import { t } from './i18n';
 import { initAppearance } from './styles/appearance';
 import './styles/theme.css';
 
@@ -30,10 +31,10 @@ const state = ref<ConnectionState>('checking');
 /** 不可用时的提示文案；连通与检查中为空。 */
 const noticeText = computed(() => {
   if (state.value === 'not-ready') {
-    return '暂时无法连接，请重启桌面应用后再试。';
+    return t('app.notice.notReady');
   }
   if (state.value === 'offline') {
-    return '暂时无法连接，请稍后重试。';
+    return t('app.notice.offline');
   }
   return '';
 });
@@ -68,7 +69,7 @@ onMounted(() => {
       <div class="app__brand">
         <span class="app__mark" aria-hidden="true"><AppIcon name="tags" :size="18" /></span>
         <h1 class="app__title">{{ APP_NAME }}</h1>
-        <span class="app__subtitle">文件标签工作台</span>
+        <span class="app__subtitle">{{ t('app.subtitle') }}</span>
       </div>
     </header>
     <p v-if="showNotice" class="app__notice" role="alert">
@@ -76,7 +77,7 @@ onMounted(() => {
       <span class="app__notice-text">{{ noticeText }}</span>
       <button type="button" class="th-btn th-btn--sm app__retry" @click="checkHealth">
         <AppIcon name="refresh" :size="13" />
-        重试
+        {{ t('app.retry') }}
       </button>
     </p>
     <WorkspaceView />

@@ -11,6 +11,7 @@
  */
 import { ref, type Ref } from 'vue';
 import type { ProjectGroup, ProjectTag, TagColor } from '../api/project';
+import { t } from '../i18n';
 import { normalizeText, sanitizeTagName } from '../workspace/normalize';
 
 /** 暂存标签：尚未保存为项目预设的新建标签。 */
@@ -83,14 +84,14 @@ export function checkDraftName(
   if (name === null) {
     return {
       ok: false,
-      message: input.trim() === '' ? '标签名不能为空。' : '标签名不能包含控制字符。',
+      message: input.trim() === '' ? t('draft.emptyName') : t('draft.controlChars'),
     };
   }
   const saved = findSavedTagByName(savedTags, name);
   if (saved !== null) {
     return {
       ok: false,
-      message: `已存在同名预设标签「${saved.name}」，请在已保存预设中编辑。`,
+      message: t('draft.samePreset', { name: saved.name }),
     };
   }
   const key = normalizeText(name);
@@ -100,7 +101,7 @@ export function checkDraftName(
   if (duplicate !== undefined) {
     return {
       ok: false,
-      message: `暂存区已有同名标签「${duplicate.name}」，请直接编辑它。`,
+      message: t('draft.sameDraft', { name: duplicate.name }),
     };
   }
   return { ok: true, name };
@@ -135,7 +136,7 @@ export function updateTagDraft(
 ): DraftResult {
   const target = findDraftById(drafts.value, draftId);
   if (target === null) {
-    return { ok: false, message: '这个暂存标签已不在暂存区。' };
+    return { ok: false, message: t('draft.missingDraft') };
   }
   const checked = checkDraftName(input, savedTags, drafts.value, draftId);
   if (!checked.ok) {
@@ -202,7 +203,7 @@ export async function ensureDraftPreset(
     return {
       tagId: null,
       reused: false,
-      message: `新建标签「${draft.name}」后没有找到它，请重试。`,
+      message: t('draft.missingCreated', { name: draft.name }),
     };
   }
   return { tagId: saved.id, reused: false, message: '' };
@@ -234,7 +235,7 @@ export async function resolveMemberDraft(
     }
     const draft = findDraftById(draftList, entry.draftId);
     if (draft === null) {
-      return { ok: false, message: '成员草稿里的暂存标签已不存在，请重新加入后再保存。' };
+      return { ok: false, message: t('draft.memberMissing') };
     }
     const ensured = await ensureDraftPreset(draft, context);
     if (ensured.tagId === null) {
@@ -281,7 +282,7 @@ export async function joinDraftToGroup(
       tagId: null,
       reused: false,
       alreadyMember: false,
-      message: '这个快捷组已不存在，请重新选择。',
+      message: t('draft.groupMissing'),
     };
   }
   const ensured = await ensureDraftPreset(draft, context);
@@ -301,7 +302,7 @@ export async function joinDraftToGroup(
       tagId: ensured.tagId,
       reused: ensured.reused,
       alreadyMember: false,
-      message: '这个快捷组已不存在，请重新选择。',
+      message: t('draft.groupMissing'),
     };
   }
   if (latest.tagIds.includes(ensured.tagId)) {

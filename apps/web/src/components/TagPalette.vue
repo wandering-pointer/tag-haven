@@ -8,6 +8,7 @@
  */
 import { computed, ref, useId, watch } from 'vue';
 import type { TagColor } from '../api/project';
+import { t } from '../i18n';
 import {
   clamp01,
   contrastRatio,
@@ -45,7 +46,7 @@ const props = withDefaults(
     disabled?: boolean;
   }>(),
   {
-    name: '标签',
+    name: '',
     disabled: false,
   },
 );
@@ -84,8 +85,8 @@ watch(
   },
 );
 
-/** 预览用的标签名；空白时退回「标签」。 */
-const previewName = computed(() => props.name.trim() || '标签');
+/** 预览用的标签名；空白时退回当前语言下的「标签」。 */
+const previewName = computed(() => props.name.trim() || t('palette.defaultTag'));
 
 /** 当前主色对应的 HSL 写法，用于色板底部的色相背景。 */
 const hueBackground = computed(() => `hsl(${hsv.value.h} ${HUE_FULL_CIRCLE}% 50%)`);
@@ -245,17 +246,17 @@ function onHexBlur(): void {
 </script>
 
 <template>
-  <section class="tag-palette" aria-label="标签调色板">
+  <section class="tag-palette" :aria-label="t('palette.aria')">
     <div class="tag-palette__picker">
       <header class="tag-palette__head">
-        <h4 class="tag-palette__title">选择主色</h4>
+        <h4 class="tag-palette__title">{{ t('palette.pickTitle') }}</h4>
         <button
           type="button"
           class="tag-palette__reset"
           :disabled="props.disabled"
           @click="applyBase(DEFAULT_TAG_BASE)"
         >
-          纯白
+          {{ t('palette.color.white') }}
         </button>
       </header>
 
@@ -266,11 +267,11 @@ function onHexBlur(): void {
         :style="{ '--tag-hue': hueBackground }"
         role="slider"
         tabindex="0"
-        aria-label="饱和度与明度：左右方向键调整饱和度，上下方向键调整明度"
+        :aria-label="t('palette.svAria')"
         :aria-valuenow="Math.round(hsv.v * PERCENT)"
         aria-valuemin="0"
         aria-valuemax="100"
-        :aria-valuetext="`饱和度 ${Math.round(hsv.s * PERCENT)}%，明度 ${Math.round(hsv.v * PERCENT)}%`"
+        :aria-valuetext="t('palette.svValue', { saturation: Math.round(hsv.s * PERCENT), value: Math.round(hsv.v * PERCENT) })"
         :aria-disabled="props.disabled ? 'true' : undefined"
         @pointerdown="onSvPointerDown"
         @pointermove="onSvPointerMove"
@@ -285,7 +286,7 @@ function onHexBlur(): void {
         ></span>
       </div>
 
-      <label class="tag-palette__label" :for="`${instanceId}-hue`">色相</label>
+      <label class="tag-palette__label" :for="`${instanceId}-hue`">{{ t('palette.hue') }}</label>
       <input
         :id="`${instanceId}-hue`"
         class="tag-palette__hue"
@@ -296,7 +297,7 @@ function onHexBlur(): void {
         :step="HUE_SLIDER_STEP"
         :value="hsv.h"
         :disabled="props.disabled"
-        aria-label="色相"
+        :aria-label="t('palette.hue')"
         @input="onHueInput"
       />
 
@@ -314,13 +315,13 @@ function onHexBlur(): void {
           autocomplete="off"
           :disabled="props.disabled"
           :aria-invalid="hexValid ? 'false' : 'true'"
-          aria-label="十六进制主色"
+          :aria-label="t('palette.hexAria')"
           @input="onHexInput"
           @blur="onHexBlur"
         />
       </div>
 
-      <div class="tag-palette__presets" role="group" aria-label="预设颜色">
+      <div class="tag-palette__presets" role="group" :aria-label="t('palette.presetsAria')">
         <button
           v-for="preset in TAG_COLOR_PRESETS"
           :key="preset.base"
@@ -328,57 +329,56 @@ function onHexBlur(): void {
           class="tag-palette__preset"
           :class="{ 'is-active': props.modelValue.base === preset.base }"
           :style="{ '--preset-base': preset.base }"
-          :title="preset.name"
-          :aria-label="`使用预设颜色${preset.name}`"
+          :title="t(preset.labelKey)"
+          :aria-label="t('palette.usePreset', { name: t(preset.labelKey) })"
           :aria-pressed="props.modelValue.base === preset.base"
           :disabled="props.disabled"
           @click="applyBase(preset.base)"
         >
           <span class="tag-palette__preset-dot" aria-hidden="true"></span>
-          <span>{{ preset.name }}</span>
+          <span>{{ t(preset.labelKey) }}</span>
         </button>
       </div>
     </div>
 
     <div class="tag-palette__preview">
-      <h4 class="tag-palette__title">实时预览</h4>
+      <h4 class="tag-palette__title">{{ t('palette.preview') }}</h4>
       <div class="tag-palette__stage tag-palette__stage--light">
         <span class="tag-palette__sample" :style="lightPreviewStyle">
           <span class="tag-palette__sample-name">{{ previewName }}</span>
           <span class="tag-palette__sample-count">1</span>
         </span>
-        <span class="tag-palette__stage-tag">日间</span>
+        <span class="tag-palette__stage-tag">{{ t('palette.day') }}</span>
       </div>
       <div class="tag-palette__stage tag-palette__stage--dark">
         <span class="tag-palette__sample" :style="darkPreviewStyle">
           <span class="tag-palette__sample-name">{{ previewName }}</span>
           <span class="tag-palette__sample-count">1</span>
         </span>
-        <span class="tag-palette__stage-tag">夜间</span>
+        <span class="tag-palette__stage-tag">{{ t('palette.night') }}</span>
       </div>
       <p class="tag-palette__score">
-        文字对比度：日间 <strong>AA {{ lightContrastText }} : 1</strong>，夜间
-        <strong>AA {{ darkContrastText }} : 1</strong>
+        {{ t('palette.contrast', { light: lightContrastText, dark: darkContrastText }) }}
       </p>
       <dl class="tag-palette__values">
         <div class="tag-palette__value">
-          <dt>主色</dt>
+          <dt>{{ t('palette.base') }}</dt>
           <dd><code :style="{ borderColor: props.modelValue.base }">{{ props.modelValue.base }}</code></dd>
         </div>
         <div class="tag-palette__value">
-          <dt>日间底色</dt>
+          <dt>{{ t('palette.dayBg') }}</dt>
           <dd><code>{{ props.modelValue.light.bg }}</code></dd>
         </div>
         <div class="tag-palette__value">
-          <dt>日间文字</dt>
+          <dt>{{ t('palette.dayFg') }}</dt>
           <dd><code>{{ props.modelValue.light.fg }}</code></dd>
         </div>
         <div class="tag-palette__value">
-          <dt>夜间底色</dt>
+          <dt>{{ t('palette.nightBg') }}</dt>
           <dd><code>{{ props.modelValue.dark.bg }}</code></dd>
         </div>
         <div class="tag-palette__value">
-          <dt>夜间文字</dt>
+          <dt>{{ t('palette.nightFg') }}</dt>
           <dd><code>{{ props.modelValue.dark.fg }}</code></dd>
         </div>
       </dl>

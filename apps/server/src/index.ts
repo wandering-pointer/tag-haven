@@ -4,7 +4,9 @@
  */
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
+import { resolveServerLocale } from './lib/locale-config.js';
 import { registerProjectRoutes, type DesktopFileResolver } from './routes/project.js';
 import { DEFAULT_TRUSTED_ORIGINS } from './middleware/local-boundary.js';
 
@@ -51,12 +53,24 @@ const globalDirectory = readEnv('TAGHAVEN_CONFIG_DIR') ?? path.join(
   'TagHaven', 'config',
 );
 
+/**
+ * 界面语言配置：优先环境变量；普通服务模式再读取执行目录的 locale.json。
+ * 资源根目录按入口位置推算：开发态为仓库根，便携版为成品根目录。
+ */
+const localeConfig = resolveServerLocale({
+  env: process.env,
+  cwd: process.cwd(),
+  resourceRoot: fileURLToPath(new URL('../../../', import.meta.url)),
+  appMode: process.env.APP_MODE,
+});
+
 /** 只绑定托管子进程与主进程之间的私有消息，不接受页面路径。 */
 let resolveDesktopFile: DesktopFileResolver | undefined;
 const { app, projectReady } = await createApp({
   globalDirectory,
   projectRoot: readEnv('TAGHAVEN_PROJECT_ROOT'),
   trustedOrigins: readTrustedOrigins(),
+  locale: localeConfig.locale,
   registerProjectRoutes: (instance, deps) => registerProjectRoutes(instance, {
     ...deps,
     bindDesktopResolver(resolve) { resolveDesktopFile = resolve; },

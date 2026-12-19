@@ -13,6 +13,8 @@ release/
 .env
 .env.*
 !.env.example
+# 执行目录界面语言配置由本机用户维护，不纳入版本库
+locale.json
 
 # Logs
 *.log

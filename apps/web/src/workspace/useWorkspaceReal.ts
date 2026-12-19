@@ -85,15 +85,20 @@ import {
   type UsedTag,
   type WorkspaceController,
 } from './model';
-import { ROOT_SPACE_TEXT } from './constants';
+import { rootSpaceText } from './constants';
 import { normalizeText, sanitizeTagName } from './normalize';
+import { t } from '../i18n';
 import type { DetailFile, Feedback, FileRowItem, PreviewState } from './types';
 
 /** 没有文件被选中时的提示。 */
-const NO_TARGET_MESSAGE = '没有选中文件：请先选中文件，或把标签拖到某个文件行上。';
+function noTargetMessage(): string {
+  return t('common.noTarget');
+}
 
 /** 替换标签时没有给出任何名称的展示文案。 */
-const EMPTY_TAG_LABEL = '（空）';
+function emptyTagLabel(): string {
+  return t('common.empty');
+}
 
 /** 走图片预览的文件扩展名；服务端按内容判定，前端只决定用哪条预览通道。 */
 const IMAGE_FILE_EXTENSIONS = [
@@ -244,14 +249,14 @@ function normalizeRootInput(raw: string | null | undefined): string | null {
   return trimmed === '' ? null : trimmed;
 }
 
-/** 把标签名加上中文引号。 */
+/** 把标签名加上当前语言的引号。 */
 function quoteName(name: string): string {
-  return `「${name}」`;
+  return t('tagManager.groupQuoted', { name });
 }
 
-/** 把多个标签名写成「A」「B」的形式。 */
+/** 把多个标签名按当前语言连接。 */
 function labelOfNames(names: readonly string[]): string {
-  return names.map(quoteName).join('、');
+  return names.map(quoteName).join(t('common.listSeparator'));
 }
 
 /**
@@ -322,31 +327,31 @@ function summarizeBatch(
   const parts: string[] = [];
   if (mode === 'remove') {
     if (changedCount > 0) {
-      parts.push(`已从 ${changedCount} 个文件移除${targetLabel}`);
+      parts.push(t('batchOutcome.removed', { count: changedCount, label: targetLabel, suffix: '' }));
     } else if (completed.length > 0) {
-      parts.push(`${completed.length} 个文件都没有${targetLabel}，无需移除`);
+      parts.push(t('batchOutcome.allNoRemove', { total: completed.length, label: targetLabel }));
     }
   } else if (mode === 'replace') {
     if (changedCount > 0) {
-      parts.push(`已把 ${changedCount} 个文件的标签设为${targetLabel}`);
+      parts.push(t('batchOutcome.set', { count: changedCount, label: targetLabel, suffix: '' }));
     } else if (completed.length > 0) {
-      parts.push(`${completed.length} 个文件的标签没有变化`);
+      parts.push(t('batchOutcome.noneChanged', { total: completed.length }));
     }
   } else if (changedCount > 0) {
-    parts.push(`已给 ${changedCount} 个文件赋上${targetLabel}`);
+    parts.push(t('batchOutcome.added', { count: changedCount, label: targetLabel, suffix: '' }));
   } else if (completed.length > 0) {
-    parts.push(`${completed.length} 个文件都已有${targetLabel}，重复赋标无变化`);
+    parts.push(t('batchOutcome.allHad', { total: completed.length, label: targetLabel }));
   }
   if (conflict.length > 0) {
-    parts.push(`${conflict.length} 个文件版本已变，需重新加载`);
+    parts.push(t('batchOutcome.conflicts', { count: conflict.length }));
   }
   if (unprocessed.length > 0) {
-    const reason = unprocessed[0]?.message ?? '请稍后重试';
-    parts.push(`${unprocessed.length} 个文件未处理：${reason}`);
+    const reason = unprocessed[0]?.message ?? t('batchOutcome.retryLater');
+    parts.push(t('batchOutcome.unprocessed', { count: unprocessed.length, reason }));
   }
   return {
     ok: conflict.length === 0 && unprocessed.length === 0,
-    message: parts.join('；') || '没有可处理的文件',
+    message: parts.join(t('common.sentenceJoin')) || t('batchOutcome.none'),
   };
 }
 
@@ -504,7 +509,7 @@ export function useWorkspaceReal(): RealWorkspace {
     buildSpaceTree(
       spaces.value.map((space) => space.path),
       countFilesBySpace(files.value),
-      ROOT_SPACE_TEXT,
+      rootSpaceText(),
     ),
   );
 
@@ -517,7 +522,7 @@ export function useWorkspaceReal(): RealWorkspace {
     if (selectedRoot.value !== null) {
       return baseNameOf(selectedRoot.value);
     }
-    return phase.value === 'idle' ? '未连接项目' : '默认项目';
+    return phase.value === 'idle' ? t('real.notConnectedProject') : t('real.defaultProject');
   });
 
   /** 把接口返回的项目状态写进内存；未初始化时清空已载入的数据。 */
@@ -613,7 +618,7 @@ export function useWorkspaceReal(): RealWorkspace {
       return;
     }
     if (!Array.isArray(page.items)) {
-      failure.value = '查询响应缺少结果列表，已保留上一次的结果。';
+      failure.value = t('real.queryMissingResults');
       return;
     }
     items.value = append ? [...items.value, ...page.items] : page.items;
@@ -812,7 +817,7 @@ export function useWorkspaceReal(): RealWorkspace {
       if (item === undefined || !item.previewable) {
         previewState.value = {
           kind: 'failed',
-          message: '这个文件当前不能预览（原件缺失或格式不支持）。',
+          message: t('real.previewUnavailable'),
         };
         return;
       }
@@ -900,7 +905,7 @@ export function useWorkspaceReal(): RealWorkspace {
   async function initialize(): Promise<void> {
     const name = initName.value.trim();
     if (name === '') {
-      feedback.value = { ok: false, message: '请填写项目显示名。' };
+      feedback.value = { ok: false, message: t('real.displayNameRequired') };
       return;
     }
     const epoch = sessionEpoch;
@@ -911,7 +916,7 @@ export function useWorkspaceReal(): RealWorkspace {
         return;
       }
       applyState(state);
-      feedback.value = { ok: true, message: `已初始化项目「${name}」` };
+      feedback.value = { ok: true, message: t('real.initialized', { name }) };
       parseQueryText(queryText.value);
       await runQuery();
     } catch (error) {
@@ -933,7 +938,7 @@ export function useWorkspaceReal(): RealWorkspace {
         return;
       }
       applyState(state);
-      feedback.value = { ok: true, message: '已重新扫描原件并同步索引' };
+      feedback.value = { ok: true, message: t('real.rescanned') };
       await runQuery();
     } catch (error) {
       reportFailure(error, epoch);
@@ -980,7 +985,8 @@ export function useWorkspaceReal(): RealWorkspace {
         candidates.value.newPaths = candidates.value.newPaths.filter((path) => !adopted.has(path));
       } else candidates.value = null;
       feedback.value = { ok: true, message: Array.isArray(relativePath)
-        ? `已将 ${relativePath.length} 个文件纳入管理` : `已纳管「${relativePath}」` };
+        ? t('real.adoptedMany', { count: relativePath.length })
+        : t('real.adoptedOne', { path: relativePath }) };
       await runQuery();
     } catch (error) {
       reportFailure(error, epoch);
@@ -1003,7 +1009,7 @@ export function useWorkspaceReal(): RealWorkspace {
       files.value = files.value.map((entry) => entry.fileId === id ? response.file : entry);
       manifest.value = response.manifest;
       indexReady.value = response.indexReady;
-      feedback.value = { ok: true, message: note ? '备注已保存' : '备注已清除' };
+      feedback.value = { ok: true, message: note ? t('common.noteSaved') : t('common.noteCleared') };
       await runQuery();
       return epoch === sessionEpoch;
     } catch (error) {
@@ -1020,7 +1026,7 @@ export function useWorkspaceReal(): RealWorkspace {
     try {
       await openFileWithSystem(selectedRoot.value, fileId);
       if (epoch !== sessionEpoch) return false;
-      feedback.value = { ok: true, message: '已用系统默认程序打开文件' };
+      feedback.value = { ok: true, message: t('real.openedWithSystem') };
       return true;
     } catch (error) {
       if (epoch !== sessionEpoch) return false;
@@ -1042,7 +1048,7 @@ export function useWorkspaceReal(): RealWorkspace {
       const state = await createSpace(selectedRoot.value, path);
       if (epoch !== sessionEpoch) return false;
       applyState(state);
-      feedback.value = { ok: true, message: `已创建目录「${path}」` };
+      feedback.value = { ok: true, message: t('real.folderCreated', { path }) };
       selectedSpace.value = path;
       return true;
     } catch (error) {
@@ -1063,7 +1069,7 @@ export function useWorkspaceReal(): RealWorkspace {
         return;
       }
       applyState(state);
-      feedback.value = { ok: true, message: '已按 JSON 事实重建索引' };
+      feedback.value = { ok: true, message: t('real.indexRebuilt') };
       await runQuery();
     } catch (error) {
       reportFailure(error, epoch);
@@ -1128,9 +1134,9 @@ export function useWorkspaceReal(): RealWorkspace {
           return false;
         }
         const tail = indexReady.value
-          ? '已重新载入最新状态'
-          : '索引不可用，已重新载入，请先重建索引';
-        feedback.value = { ok: false, message: `${error.message}；${tail}` };
+          ? t('real.reloadedLatest')
+          : t('real.reloadedRebuild');
+        feedback.value = { ok: false, message: t('real.reloadedTail', { error: error.message, tail }) };
         return false;
       }
       feedback.value = { ok: false, message: toMessage(error) };
@@ -1146,12 +1152,12 @@ export function useWorkspaceReal(): RealWorkspace {
   async function renameFile(fileId: string, name: string): Promise<boolean> {
     const file = files.value.find((entry) => entry.fileId === fileId);
     if (file === undefined) {
-      feedback.value = { ok: false, message: '这个文件已不在当前项目里，请重新加载。' };
+      feedback.value = { ok: false, message: t('common.fileMissing') };
       return false;
     }
     const trimmed = name.trim();
     if (trimmed === '') {
-      feedback.value = { ok: false, message: '文件名不能为空。' };
+      feedback.value = { ok: false, message: t('common.fileNameEmpty') };
       return false;
     }
     const oldName = fileNameOf(file.relativePath);
@@ -1166,9 +1172,12 @@ export function useWorkspaceReal(): RealWorkspace {
           applyUpdatedFile(response.file);
         }
         if (!response.changed) {
-          return '文件名没有变化';
+          return t('common.fileNameUnchanged');
         }
-        return `已把「${oldName}」重命名为「${fileNameOf(response.file?.relativePath ?? trimmed)}」`;
+        return t('common.renamed', {
+          oldName,
+          newName: fileNameOf(response.file?.relativePath ?? trimmed),
+        });
       },
     );
   }
@@ -1177,7 +1186,7 @@ export function useWorkspaceReal(): RealWorkspace {
   async function deleteFile(fileId: string): Promise<boolean> {
     const file = files.value.find((entry) => entry.fileId === fileId);
     if (file === undefined) {
-      feedback.value = { ok: false, message: '这个文件已不在当前项目里，请重新加载。' };
+      feedback.value = { ok: false, message: t('common.fileMissing') };
       return false;
     }
     const name = fileNameOf(file.relativePath);
@@ -1188,7 +1197,7 @@ export function useWorkspaceReal(): RealWorkspace {
         }),
       (response) => {
         applyDeletedFile(response.fileId);
-        return `已永久删除「${name}」`;
+        return t('common.deleted', { name });
       },
     );
   }
@@ -1197,11 +1206,11 @@ export function useWorkspaceReal(): RealWorkspace {
   async function reorderTags(fileId: string, tags: string[]): Promise<boolean> {
     const file = files.value.find((entry) => entry.fileId === fileId);
     if (file === undefined) {
-      feedback.value = { ok: false, message: '这个文件已不在当前项目里，请重新加载。' };
+      feedback.value = { ok: false, message: t('common.fileMissing') };
       return false;
     }
     if (!isTagPermutation(file.tags, tags)) {
-      feedback.value = { ok: false, message: '标签顺序与当前文件标签不一致，请重新载入后再试。' };
+      feedback.value = { ok: false, message: t('common.tagOrderMismatch') };
       return false;
     }
     return runFileMutation(
@@ -1214,7 +1223,7 @@ export function useWorkspaceReal(): RealWorkspace {
         if (response.file !== undefined) {
           applyUpdatedFile(response.file);
         }
-        return response.changed ? '已保存标签顺序' : '标签顺序没有变化';
+        return response.changed ? t('common.tagOrderSaved') : t('common.tagOrderUnchanged');
       },
     );
   }
@@ -1244,15 +1253,15 @@ export function useWorkspaceReal(): RealWorkspace {
   async function rebind(fileId: string, relativePath: string): Promise<boolean> {
     const file = files.value.find((item) => item.fileId === fileId);
     if (file === undefined) {
-      feedback.value = { ok: false, message: '这个文件已不在当前项目里，请重新加载。' };
+      feedback.value = { ok: false, message: t('common.fileMissing') };
       return false;
     }
     if (file.present) {
-      feedback.value = { ok: false, message: '这个文件的原件在原位置，不需要重新绑定。' };
+      feedback.value = { ok: false, message: t('real.rebindSamePlace') };
       return false;
     }
     if (!rebindCandidates.value.includes(relativePath)) {
-      feedback.value = { ok: false, message: '请从已扫描出的未纳管原件里选择新路径。' };
+      feedback.value = { ok: false, message: t('real.rebindChoose') };
       return false;
     }
     const epoch = sessionEpoch;
@@ -1272,7 +1281,7 @@ export function useWorkspaceReal(): RealWorkspace {
       candidates.value = null;
       feedback.value = {
         ok: true,
-        message: `已把「${file.relativePath}」重新绑定到「${relativePath}」，标签与来源保持不变`,
+        message: t('real.rebindDone', { oldPath: file.relativePath, newPath: relativePath }),
       };
       await runQuery();
       return true;
@@ -1293,11 +1302,11 @@ export function useWorkspaceReal(): RealWorkspace {
         }
         // 索引不可用也会以 409 返回：这时先重建索引，再重新扫描候选。
         const tail = indexReady.value
-          ? '请重新扫描候选后再选'
-          : '索引不可用，请先重建索引后再试';
+          ? t('real.rescanBeforeRebind')
+          : t('real.indexUnavailableRetry');
         feedback.value = {
           ok: false,
-          message: `${error.message}；已重新载入最新状态，${tail}`,
+          message: t('real.reloadedTail', { error: error.message, tail }),
         };
         return false;
       }
@@ -1325,7 +1334,7 @@ export function useWorkspaceReal(): RealWorkspace {
       return false;
     }
     if (fileIds.length === 0) {
-      feedback.value = { ok: false, message: NO_TARGET_MESSAGE };
+      feedback.value = { ok: false, message: noTargetMessage() };
       return false;
     }
     const revisionById = new Map(files.value.map((file) => [file.fileId, file.revision]));
@@ -1336,7 +1345,7 @@ export function useWorkspaceReal(): RealWorkspace {
           entry.expectedFileRevision !== undefined,
       );
     if (targets.length === 0) {
-      feedback.value = { ok: false, message: '选中的文件已不在当前项目里，请重新加载。' };
+      feedback.value = { ok: false, message: t('real.selectedGone') };
       return false;
     }
     const epoch = sessionEpoch;
@@ -1369,8 +1378,8 @@ export function useWorkspaceReal(): RealWorkspace {
         if (afterReload !== sessionEpoch || phase.value !== 'ready') {
           return false;
         }
-        const reason = response.results[0]?.message ?? '文件版本已变';
-        feedback.value = { ok: false, message: `${reason}；已重新载入最新状态` };
+        const reason = response.results[0]?.message ?? t('real.versionChanged');
+        feedback.value = { ok: false, message: t('real.reloadedAfterBatch', { reason }) };
         return false;
       }
       await runQuery();
@@ -1389,7 +1398,7 @@ export function useWorkspaceReal(): RealWorkspace {
   function presetNameOf(tagId: string): string | null {
     const tag = manifest.value === null ? undefined : presetTagsOf(manifest.value).find((item) => item.id === tagId);
     if (tag === undefined) {
-      feedback.value = { ok: false, message: '这个标签不存在。' };
+      feedback.value = { ok: false, message: t('common.tagMissing') };
       return null;
     }
     return tag.name;
@@ -1399,12 +1408,12 @@ export function useWorkspaceReal(): RealWorkspace {
   function groupNamesOf(groupId: string): { name: string; names: string[] } | null {
     const entry = manifest.value === null ? undefined : groupsOf(manifest.value).find((item) => item.group.id === groupId);
     if (entry === undefined) {
-      feedback.value = { ok: false, message: '这个快捷组不存在。' };
+      feedback.value = { ok: false, message: t('common.groupMissing') };
       return null;
     }
     const names = entry.tags.map((tag) => tag.name);
     if (names.length === 0) {
-      feedback.value = { ok: false, message: `快捷组「${entry.group.name}」里没有预设标签。` };
+      feedback.value = { ok: false, message: t('common.groupNoTags', { name: entry.group.name }) };
       return null;
     }
     return { name: entry.group.name, names };
@@ -1420,19 +1429,19 @@ export function useWorkspaceReal(): RealWorkspace {
     fileIds?: string[],
   ): Promise<boolean> {
     if (names.some((name) => sanitizeTagName(name) === null)) {
-      feedback.value = { ok: false, message: '标签名不能为空或包含控制字符。' };
+      feedback.value = { ok: false, message: t('common.tagNameInvalid') };
       return false;
     }
     if (mode !== 'replace' && names.length === 0) {
-      feedback.value = { ok: false, message: '标签名不能为空。' };
+      feedback.value = { ok: false, message: t('common.tagNameEmpty') };
       return false;
     }
     const cleaned = cleanNames(names, mode);
     if (cleaned === null) {
-      feedback.value = { ok: false, message: '标签名不能为空。' };
+      feedback.value = { ok: false, message: t('common.tagNameEmpty') };
       return false;
     }
-    const label = cleaned.length > 0 ? labelOfNames(cleaned) : EMPTY_TAG_LABEL;
+    const label = cleaned.length > 0 ? labelOfNames(cleaned) : emptyTagLabel();
     return runBatch({ kind: 'names', names: cleaned }, mode, label, fileIds ?? selectedIds.value);
   }
 
@@ -1445,7 +1454,7 @@ export function useWorkspaceReal(): RealWorkspace {
     }
     const trimmed = sanitizeTagName(name);
     if (trimmed === null) {
-      feedback.value = { ok: false, message: '标签名不能为空。' };
+      feedback.value = { ok: false, message: t('common.tagNameEmpty') };
       return;
     }
     const epoch = sessionEpoch;
@@ -1465,7 +1474,9 @@ export function useWorkspaceReal(): RealWorkspace {
       files.value = files.value.map((item) => (item.fileId === fileId ? response.file : item));
       feedback.value = {
         ok: true,
-        message: response.changed ? `已解除标签「${trimmed}」` : `文件上没有「${trimmed}」`,
+        message: response.changed
+          ? t('real.removedTag', { name: trimmed })
+          : t('real.tagNotOnFile', { name: trimmed }),
       };
       await runQuery();
     } catch (error) {
@@ -1491,7 +1502,7 @@ export function useWorkspaceReal(): RealWorkspace {
   ): Promise<boolean> {
     const current = manifest.value;
     if (current === null) {
-      feedback.value = { ok: false, message: '项目尚未载入，不能修改标签。' };
+      feedback.value = { ok: false, message: t('real.projectNotLoaded') };
       return false;
     }
     const epoch = sessionEpoch;
@@ -1522,7 +1533,7 @@ export function useWorkspaceReal(): RealWorkspace {
         if (afterReload !== sessionEpoch || phase.value !== 'ready') {
           return false;
         }
-        feedback.value = { ok: false, message: `${error.message}；已重新载入最新清单` };
+        feedback.value = { ok: false, message: t('real.reloadedList', { error: error.message }) };
         return false;
       }
       feedback.value = { ok: false, message: toMessage(error) };
@@ -1538,7 +1549,7 @@ export function useWorkspaceReal(): RealWorkspace {
   function requireName(name: string, label: string): string | null {
     const trimmed = name.trim();
     if (trimmed === '') {
-      feedback.value = { ok: false, message: `${label}不能为空。` };
+      feedback.value = { ok: false, message: t('real.nameRequired', { label }) };
       return null;
     }
     return trimmed;
@@ -1570,18 +1581,18 @@ export function useWorkspaceReal(): RealWorkspace {
       return deleteImpactOf(current, files.value, tagId);
     },
     async createTag(name, color) {
-      const trimmed = requireName(name, '标签名');
+      const trimmed = requireName(name, t('real.tagNameLabel'));
       if (trimmed === null) {
         return false;
       }
       return runLexicon(
         (projectRoot, expectedRevision) =>
           requestCreateTag(projectRoot, { name: trimmed, expectedRevision, color }),
-        (response) => `已新建标签「${response.tag?.name ?? trimmed}」`,
+        (response) => t('real.tagCreated', { name: response.tag?.name ?? trimmed }),
       );
     },
     async renameTag(tagId, name, color) {
-      const trimmed = requireName(name, '标签名');
+      const trimmed = requireName(name, t('real.tagNameLabel'));
       if (trimmed === null) {
         return false;
       }
@@ -1589,29 +1600,31 @@ export function useWorkspaceReal(): RealWorkspace {
         (projectRoot, expectedRevision) =>
           requestRenameTag(projectRoot, tagId, { name: trimmed, expectedRevision, color }),
         (response) =>
-          response.changed ? `已更新标签「${response.tag?.name ?? trimmed}」` : '标签没有变化',
+          response.changed
+            ? t('real.tagUpdated', { name: response.tag?.name ?? trimmed })
+            : t('real.tagUnchanged'),
       );
     },
     async deleteTag(tagId) {
       return runLexicon(
         (projectRoot, expectedRevision) =>
           requestDeleteTag(projectRoot, tagId, { expectedRevision }),
-        (response) => `已删除标签「${response.tag?.name ?? tagId}」`,
+        (response) => t('real.tagDeleted', { name: response.tag?.name ?? tagId }),
       );
     },
     async createGroup(name) {
-      const trimmed = requireName(name, '快捷组名');
+      const trimmed = requireName(name, t('real.groupNameLabel'));
       if (trimmed === null) {
         return false;
       }
       return runLexicon(
         (projectRoot, expectedRevision) =>
           requestCreateGroup(projectRoot, { name: trimmed, expectedRevision }),
-        (response) => `已新建快捷组「${response.group?.name ?? trimmed}」`,
+        (response) => t('real.groupCreated', { name: response.group?.name ?? trimmed }),
       );
     },
     async renameGroup(groupId, name) {
-      const trimmed = requireName(name, '快捷组名');
+      const trimmed = requireName(name, t('real.groupNameLabel'));
       if (trimmed === null) {
         return false;
       }
@@ -1620,8 +1633,8 @@ export function useWorkspaceReal(): RealWorkspace {
           requestRenameGroup(projectRoot, groupId, { name: trimmed, expectedRevision }),
         (response) =>
           response.changed
-            ? `已改名为「${response.group?.name ?? trimmed}」`
-            : '名称没有变化',
+            ? t('real.groupRenamed', { name: response.group?.name ?? trimmed })
+            : t('real.nameUnchanged'),
       );
     },
     async setGroupTags(groupId, tagIds) {
@@ -1630,8 +1643,8 @@ export function useWorkspaceReal(): RealWorkspace {
           requestSetGroupTags(projectRoot, groupId, { tagIds, expectedRevision }),
         (response) =>
           response.changed
-            ? `已更新快捷组「${response.group?.name ?? groupId}」的成员`
-            : '成员没有变化',
+            ? t('real.groupMembersUpdated', { name: response.group?.name ?? groupId })
+            : t('real.membersUnchanged'),
       );
     },
     async moveGroup(groupId, direction) {
@@ -1643,14 +1656,15 @@ export function useWorkspaceReal(): RealWorkspace {
       return runLexicon(
         (projectRoot, expectedRevision) =>
           requestReorderGroups(projectRoot, { groupIds: next, expectedRevision }),
-        (response) => (response.changed ? '已调整快捷组顺序' : '顺序没有变化'),
+        (response) =>
+          response.changed ? t('real.groupOrderAdjusted') : t('real.orderUnchanged'),
       );
     },
     async deleteGroup(groupId) {
       return runLexicon(
         (projectRoot, expectedRevision) =>
           requestDeleteGroup(projectRoot, groupId, { expectedRevision }),
-        (response) => `已删除快捷组「${response.group?.name ?? groupId}」`,
+        (response) => t('real.groupDeleted', { name: response.group?.name ?? groupId }),
       );
     },
   };
@@ -1766,24 +1780,24 @@ export function useWorkspaceReal(): RealWorkspace {
       void runBatch(
         { kind: 'group', groupId },
         'append',
-        `快捷组「${group.name}」的 ${group.names.length} 个标签`,
+        t('common.groupPresetTags', { name: group.name, count: group.names.length }),
         selectedIds.value,
       );
     },
     async addTagToGroup(groupId, name) {
       const trimmed = sanitizeTagName(name);
       if (trimmed === null) {
-        feedback.value = { ok: false, message: '标签名不能为空或包含控制字符。' };
+        feedback.value = { ok: false, message: t('common.tagNameInvalid') };
         return false;
       }
       const current = manifest.value;
       if (current === null) {
-        feedback.value = { ok: false, message: '项目尚未载入，不能修改标签。' };
+        feedback.value = { ok: false, message: t('real.projectNotLoaded') };
         return false;
       }
       const group = current.groups.find((item) => item.id === groupId);
       if (group === undefined) {
-        feedback.value = { ok: false, message: '这个快捷组不存在。' };
+        feedback.value = { ok: false, message: t('common.groupMissing') };
         return false;
       }
       const key = normalizeText(trimmed);
@@ -1794,26 +1808,32 @@ export function useWorkspaceReal(): RealWorkspace {
         }
         tag = manifest.value?.tags.find((item) => normalizeText(item.name) === key);
         if (tag === undefined) {
-          feedback.value = { ok: false, message: '新建标签后没有找到它，请重试。' };
+          feedback.value = { ok: false, message: t('real.tagNotFoundAfterCreate') };
           return false;
         }
       }
       const latestGroup = manifest.value?.groups.find((item) => item.id === groupId) ?? group;
       if (latestGroup.tagIds.includes(tag.id)) {
-        feedback.value = { ok: true, message: `标签「${tag.name}」已在快捷组「${latestGroup.name}」中` };
+        feedback.value = {
+          ok: true,
+          message: t('common.alreadyInGroup', { tag: tag.name, group: latestGroup.name }),
+        };
         return true;
       }
       if (!(await lexicon.setGroupTags(groupId, [...latestGroup.tagIds, tag.id]))) {
         return false;
       }
-      feedback.value = { ok: true, message: `已把标签「${tag.name}」加入快捷组「${latestGroup.name}」` };
+      feedback.value = {
+        ok: true,
+        message: t('common.addedToGroup', { tag: tag.name, group: latestGroup.name }),
+      };
       return true;
     },
     applyNames,
     submitDraft() {
       const name = sanitizeTagName(tagDraft.value);
       if (name === null) {
-        feedback.value = { ok: false, message: '标签名不能为空。' };
+        feedback.value = { ok: false, message: t('common.tagNameEmpty') };
         return;
       }
       tagDraft.value = '';
@@ -1840,7 +1860,7 @@ export function useWorkspaceReal(): RealWorkspace {
       void runBatch(
         { kind: 'group', groupId: payload.groupId },
         'append',
-        `快捷组「${group.name}」的 ${group.names.length} 个标签`,
+        t('common.groupPresetTags', { name: group.name, count: group.names.length }),
         [fileId],
       );
     },

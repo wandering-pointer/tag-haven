@@ -8,6 +8,7 @@
  */
 import axios, { type AxiosRequestConfig } from 'axios';
 import { ApiNotReadyError, requestApi, withProjectClient } from './client';
+import { t } from '../i18n';
 import { ProjectRequestError, type LexiconMutationResponse, type TagColor } from './project';
 
 /** 项目接口在 API 基址下的路径前缀。 */
@@ -67,13 +68,13 @@ function toLexiconError(error: unknown): unknown {
   if (axios.isAxiosError(error)) {
     const response = error.response;
     if (response === undefined) {
-      return new ProjectRequestError(0, '无法连接本机后端服务');
+      return new ProjectRequestError(0, t('api.connectFailed'));
     }
     const body = (response.data ?? {}) as ErrorBody;
     const message =
       typeof body.message === 'string' && body.message !== ''
         ? body.message
-        : `请求失败（${response.status}）`;
+        : t('api.requestFailed', { status: response.status });
     return new ProjectRequestError(response.status, message);
   }
   return new ProjectRequestError(0, error instanceof Error ? error.message : String(error));
