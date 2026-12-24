@@ -42,7 +42,7 @@ const page = http.createServer((req, res) => {
   const file = req.url === '/' ? 'index.html' : req.url.slice(1);
   const type = types[path.extname(file)];
   if (req.method !== 'GET' || `http://${req.headers.host}` !== origin || !type ||
-      (file !== 'index.html' && !/^assets\/[\w.-]+\.(js|css|svg)$/.test(file))) {
+      (file !== 'index.html' && file !== 'app-icon.svg' && !/^assets\/[\w.-]+\.(js|css|svg)$/.test(file))) {
     res.writeHead(404).end();
     return;
   }
@@ -102,6 +102,13 @@ async function start() {
   Menu.setApplicationMenu(null);
   main = new BrowserWindow({
     width: 1360, height: 860, minWidth: 760, minHeight: 520,
+    ...(process.platform === 'win32'
+      ? { icon: path.join(process.resourcesPath, 'app', 'build', 'icon.ico') }
+      : process.platform === 'darwin'
+        ? { icon: path.join(process.resourcesPath, 'app', 'build', 'icon.png') }
+        : process.platform === 'linux'
+          ? { icon: path.join(process.resourcesPath, 'app', 'build', 'icon.png') }
+          : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'), sandbox: true,
       contextIsolation: true, nodeIntegration: false, spellcheck: false,

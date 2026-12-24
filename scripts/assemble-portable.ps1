@@ -22,11 +22,13 @@ $app = New-Item -ItemType Directory -Path (Join-Path $dest 'resources/app') -For
 $server = New-Item -ItemType Directory -Path (Join-Path $dest 'resources/server') -Force
 Get-ChildItem -LiteralPath $runtime -Force | Where-Object Name -notin 'electron.exe','resources' | Copy-Item -Destination $dest -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $runtime 'electron.exe') -Destination (Join-Path $dest 'TagHaven.exe')
+$iconDir = New-Item -ItemType Directory -Path (Join-Path $app.FullName 'build') -Force
+Copy-Item -LiteralPath 'apps/desktop/build/icon.ico','apps/desktop/build/icon.svg','apps/desktop/build/icon.png' -Destination $iconDir.FullName -Force
 Copy-Item LICENSE (Join-Path $dest 'LICENSE-TagHaven.txt')
 Copy-Item scripts/portable-main.cjs $app.FullName
 # 程序只使用可执行文件旁的语言包目录。
 Copy-Item apps/desktop/dist/languages (Join-Path $dest 'languages') -Recurse
-foreach ($file in 'preload.js','server-host.js','window-security.js','desktop-files.js','desktop-file-bridge.js','windows-clipboard.js','locale-config.js') {
+foreach ($file in 'main.js','preload.js','server-host.js','window-security.js','desktop-files.js','desktop-file-bridge.js','windows-clipboard.js','locale-config.js') {
   Copy-Item (Join-Path 'apps/desktop/dist' $file) $app.FullName
 }
 $web = New-Item -ItemType Directory -Path (Join-Path $app.FullName 'web')

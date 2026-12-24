@@ -84,6 +84,15 @@ function createWindow(): void {
     width: 1200,
     height: 800,
     title: currentLocaleContext().texts.windowTitle,
+    ...(app.isPackaged
+      ? {
+          icon: path.join(
+            app.getAppPath(),
+            'build',
+            process.platform === 'win32' ? 'icon.ico' : 'icon.png',
+          ),
+        }
+      : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,

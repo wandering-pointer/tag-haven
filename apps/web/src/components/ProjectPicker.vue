@@ -136,7 +136,7 @@ function pickDirectory(): void {
     <div class="picker__glow" aria-hidden="true"></div>
     <div class="picker__card">
       <header class="picker__brand">
-        <span class="picker__mark" aria-hidden="true"><AppIcon name="tags" :size="22" /></span>
+        <img class="picker__mark" src="/app-icon.svg" alt="" draggable="false" />
         <div class="picker__brand-text">
           <h1 class="picker__title">{{ t('picker.title') }}</h1>
           <p class="picker__subtitle">
@@ -387,16 +387,9 @@ function pickDirectory(): void {
 }
 
 .picker__mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   flex: none;
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  background: var(--th-accent-gradient);
-  color: var(--th-on-accent);
-  box-shadow: var(--th-mark-shadow-lg);
+  width: 52px;
+  height: 52px;
 }
 
 .picker__brand-text {

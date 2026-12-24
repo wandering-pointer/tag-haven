@@ -67,7 +67,7 @@ onMounted(() => {
   <div class="app">
     <header class="app__header">
       <div class="app__brand">
-        <span class="app__mark" aria-hidden="true"><AppIcon name="tags" :size="18" /></span>
+        <img class="app__mark" src="/app-icon.svg" alt="" draggable="false" />
         <h1 class="app__title">{{ APP_NAME }}</h1>
         <span class="app__subtitle">{{ t('app.subtitle') }}</span>
       </div>
@@ -137,16 +137,9 @@ body {
 }
 
 .app__mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   flex: none;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: var(--th-accent-gradient);
-  color: var(--th-on-accent);
-  box-shadow: var(--th-mark-shadow);
+  width: 32px;
+  height: 32px;
 }
 
 .app__title {
