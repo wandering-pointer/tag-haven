@@ -32,6 +32,7 @@
     "settings.language.enDesc": "Use the English interface",
     "settings.language.current": "Current language: {language}",
     "settings.language.hint": "Language is saved on this device. Without an explicit choice, it falls back from the configuration file to the system language, then English.",
+    "settings.projectLink": "View project on GitHub",
     "picker.title": "Open Local Project",
     "picker.subtitle": "Choose an existing TagHaven project, or create a new one in an empty folder.",
     "picker.settingsTitle": "Settings",

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 设置面板：集中放置外观、内置语言与外置语言包等应用级偏好。
+ * 设置面板：集中放置外观、界面语言与项目仓库入口等应用级信息。
  *
  * 面板以全局浮层渲染到 body，任何页面都可通过 `openSettings()` 打开；
  * 打开时把焦点移到关闭按钮，关闭后还给触发它的元素，Esc 与点击遮罩均可关闭。
@@ -219,6 +219,17 @@ onBeforeUnmount(() => {
             </p>
             <p class="settings__hint">{{ t('settings.language.hint') }}</p>
           </section>
+
+          <footer class="settings__footer">
+            <a
+              class="settings__project-link"
+              href="https://github.com/wandering-pointer/tag-haven"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              {{ t('settings.projectLink') }}
+            </a>
+          </footer>
         </div>
       </section>
     </div>
@@ -240,6 +251,24 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 11px;
+}
+
+.settings__footer {
+  display: flex;
+  justify-content: center;
+  padding-top: 12px;
+  border-top: 1px solid var(--th-border);
+}
+
+.settings__project-link {
+  color: var(--th-text-muted);
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.settings__project-link:hover {
+  color: var(--th-accent);
+  text-decoration: underline;
 }
 
 .settings__section-head {

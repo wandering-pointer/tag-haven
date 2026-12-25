@@ -357,6 +357,17 @@ describe('多语言：词典完整性与翻译', () => {
     assert.equal(t('settings.language.current', params), 'Current language: English');
   });
 
+  it('设置页项目入口指向远程 GitHub 仓库', () => {
+    assert.equal(
+      translate('zh-CN', 'settings.projectLink'),
+      '在 GitHub 查看项目',
+    );
+    assert.equal(
+      translate('en-US', 'settings.projectLink'),
+      'View project on GitHub',
+    );
+  });
+
   it('未知键回退为键名本身，不抛异常', () => {
     const unknown = 'missing.key' as MessageKey;
     assert.equal(translate('zh-CN', unknown), 'missing.key');

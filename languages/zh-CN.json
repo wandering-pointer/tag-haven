@@ -32,6 +32,7 @@
     "settings.language.enDesc": "使用英文界面",
     "settings.language.current": "当前生效语言：{language}",
     "settings.language.hint": "语言选择保存在这台设备上；未指定时按配置文件、系统语言、英语的顺序回退。",
+    "settings.projectLink": "在 GitHub 查看项目",
     "picker.title": "打开本机项目",
     "picker.subtitle": "选择已有的 TagHaven 项目，或在空目录中创建新项目。",
     "picker.settingsTitle": "设置",
