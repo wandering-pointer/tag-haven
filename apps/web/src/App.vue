@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /**
- * 应用根组件：顶栏显示品牌，主体是工作台页面，设置面板挂在根部供各页面打开。
+ * 应用根组件：浏览器显示品牌顶栏，桌面应用复用系统标题栏而隐藏应用内顶栏；
+ * 主体是工作台页面，设置面板挂在根部供各页面打开。
  *
  * 服务状态只在不可用时提示，正常时不显示任何状态标签：
  * - 普通浏览器：没有桌面桥接，走相对 `/api`，失败显示暂时无法连接。
@@ -11,7 +12,7 @@
  */
 import { computed, onMounted, ref } from 'vue';
 import { APP_NAME, type HealthInfo } from '@tag-haven/shared';
-import { ApiNotReadyError, requestApi } from './api/client';
+import { ApiNotReadyError, probeDesktopBridge, requestApi } from './api/client';
 import AppIcon from './components/AppIcon.vue';
 import SettingsView from './components/SettingsView.vue';
 import WorkspaceView from './components/WorkspaceView.vue';
@@ -27,6 +28,9 @@ type ConnectionState = 'checking' | 'connected' | 'offline' | 'not-ready';
 
 /** 当前连接状态。 */
 const state = ref<ConnectionState>('checking');
+
+/** 桌面应用由系统标题栏提供窗口标题，不再重复显示应用内品牌顶栏。 */
+const isDesktopApp = probeDesktopBridge().kind !== 'absent';
 
 /** 不可用时的提示文案；连通与检查中为空。 */
 const noticeText = computed(() => {
@@ -65,7 +69,7 @@ onMounted(() => {
 
 <template>
   <div class="app">
-    <header class="app__header">
+    <header v-if="!isDesktopApp" class="app__header">
       <div class="app__brand">
         <img class="app__mark" src="/app-icon.svg" alt="" draggable="false" />
         <h1 class="app__title">{{ APP_NAME }}</h1>
