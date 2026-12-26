@@ -8,6 +8,7 @@
  * - 所有返回的路径均为相对项目根的写法，错误消息不包含绝对路径。
  */
 
+import { MaintenanceStopped, type MaintenanceTask } from '../lib/maintenance-task.js';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -53,6 +54,9 @@ const CONFIG_PREFIX = PROJECT_CONFIG_DIRECTORY;
 
 /** 数据目录相对项目根的前缀。 */
 const DATA_PREFIX = `${PROJECT_DATA_DIRECTORY}/`;
+
+/** 限制同时刷盘的独立文档数量，终止时只需等待已开始的文件。 */
+const ADOPTION_CONCURRENCY = 4;
 
 /** 恢复记录目录相对项目根的位置。 */
 const RECOVERY_RELATIVE_DIRECTORY = `${PROJECT_CONFIG_DIRECTORY}/${PROJECT_RECOVERY_DIRECTORY}`;
@@ -511,12 +515,14 @@ async function syncDirectoryBestEffort(directory: string): Promise<void> {
 async function walkRegularTree(
   baseAbsDirectory: string,
   tree: TreeLabel,
+  task?: MaintenanceTask,
 ): Promise<{ files: string[]; directories: string[] }> {
   const files: string[] = [];
   const directories: string[] = [];
   const visit = async (directoryAbs: string, relativePrefix: string): Promise<void> => {
     const names = (await fs.readdir(directoryAbs)).sort();
     for (const name of names) {
+      task?.checkpoint('scanning', files.length);
       const entryAbs = path.join(directoryAbs, name);
       const relativePath = relativePrefix === '' ? name : `${relativePrefix}/${name}`;
       const labelPath = `${tree.prefix}/${relativePath}`;
@@ -541,7 +547,9 @@ async function walkRegularTree(
       }
     }
   };
+  task?.checkpoint('scanning', 0);
   await visit(baseAbsDirectory, '');
+  task?.checkpoint('scanning', files.length);
   return { files, directories };
 }
 
@@ -1073,11 +1081,11 @@ export class ProjectFiles {
    * 重新扫描原件目录并更新缺失标记，返回最新快照。
    * 只读对账，不纳管新原件，也不改动已有归属。
    */
-  async refresh(): Promise<ProjectSnapshot> {
+  async refresh(task?: MaintenanceTask): Promise<ProjectSnapshot> {
     this.assertAccepting();
     return this.exclusive(async () => {
       this.assertUsable();
-      await this.refreshOriginalState();
+      await this.refreshOriginalState(task);
       return this.buildSnapshot();
     });
   }
@@ -1117,11 +1125,11 @@ export class ProjectFiles {
    * 扫描原件与文档的差异候选：未纳管的新原件与缺少原件的文档标识。
    * 只列出候选，不自动创建或删除任何文档。
    */
-  async scanCandidates(): Promise<ProjectCandidates> {
+  async scanCandidates(task?: MaintenanceTask): Promise<ProjectCandidates> {
     this.assertAccepting();
     return this.exclusive(async () => {
       this.assertUsable();
-      const tree = await this.scanOriginalTree();
+      const tree = await this.scanOriginalTree(task);
       const claimedPaths = new Set<string>();
       for (const record of this.docs.values()) {
         claimedPaths.add(record.file.relativePath);
@@ -1147,13 +1155,14 @@ export class ProjectFiles {
   }
 
   /**
-   * 显式确认整批纳管原件：先校验全部路径与占用情况，再在同一提交与恢复记录中写入全部文档。
+   * 显式确认整批纳管原件：先校验全部路径与占用情况，有任务时逐文件原子提交，否则按整批提交。
    * 任一原件不存在、已被占用、路径非法或重复时整批拒绝，不产生部分文档；
    * 所有文档使用同一时间戳与观察值来源。返回按请求顺序排列的新文档。
    */
   async adoptFiles(
     relativePaths: readonly string[],
     options: AdoptFileOptions,
+    task?: MaintenanceTask,
   ): Promise<FileMetadata[]> {
     this.assertAccepting();
     return this.exclusive(async () => {
@@ -1176,11 +1185,12 @@ export class ProjectFiles {
         throw new ProjectFilesError('INVALID_INPUT', '纳管路径必须为非空数组');
       }
       const manifest = this.requireManifest();
-      const tree = await this.scanOriginalTree();
+      const tree = await this.scanOriginalTree(task);
       const seenPaths = new Set<string>();
       const claimedPaths = new Set([...this.docs.values()].map((record) => record.file.relativePath));
       const prepared: Array<{ relativePath: string; stats: import('node:fs').Stats }> = [];
       for (const rawPath of relativePaths) {
+        task?.checkpoint('checking', prepared.length, relativePaths.length);
         const originalRelativePath = validateInputRelativePath(rawPath, '原件路径');
         if (seenPaths.has(originalRelativePath)) {
           throw new ProjectFilesError(
@@ -1219,6 +1229,11 @@ export class ProjectFiles {
           '纳管后的逐文件元数据',
         ),
       );
+      task?.checkpoint('checking', prepared.length, relativePaths.length);
+      if (task) {
+        await this.commitAdoptions(files, task);
+        return files.filter((file) => this.docs.has(file.fileId)).map((file) => structuredClone(file));
+      }
       await this.commitInternal({ files });
       return files.map((file) => structuredClone(file));
     });
@@ -1660,6 +1675,7 @@ export class ProjectFiles {
       () => undefined,
     );
     return run.catch((error: unknown) => {
+      if (error instanceof MaintenanceStopped) throw error;
       throw normalizeError(error);
     });
   }
@@ -2332,17 +2348,17 @@ export class ProjectFiles {
    * 扫描原件目录，返回全部原件的相对路径集合与全部目录（含空目录、已排序）；
    * 遇到链接或特殊条目抛出冲突。
    */
-  private async scanOriginalTree(): Promise<{ files: Set<string>; directories: string[] }> {
+  private async scanOriginalTree(task?: MaintenanceTask): Promise<{ files: Set<string>; directories: string[] }> {
     const tree = await walkRegularTree(path.join(this.rootPath, PROJECT_FILES_DIRECTORY), {
       label: '原件目录',
       prefix: PROJECT_FILES_DIRECTORY,
-    });
+    }, task);
     return { files: new Set(tree.files), directories: [...tree.directories].sort() };
   }
 
   /** 重新扫描原件目录并更新缺失原件标识与真实目录列表。 */
-  private async refreshOriginalState(): Promise<void> {
-    const tree = await this.scanOriginalTree();
+  private async refreshOriginalState(task?: MaintenanceTask): Promise<void> {
+    const tree = await this.scanOriginalTree(task);
     this.missingIds = new Set(computeMissingIds(this.docs, tree.files));
     this.directories = tree.directories;
   }
@@ -2433,6 +2449,43 @@ export class ProjectFiles {
       if (normalizeComparablePath(real) !== normalizeComparablePath(current)) {
         throw new ProjectFilesError('CONFLICT', `路径包含链接或重解析点：${partialRelativePath}`);
       }
+    }
+  }
+
+  /** 可终止的纳管只新增独立文档。先校验整组身份，再逐个原子发布，避免每项重建快照。 */
+  private async commitAdoptions(files: FileMetadata[], task: MaintenanceTask): Promise<void> {
+    const manifest = this.requireManifest();
+    await this.assertManifestUnchanged();
+    const existing = [...this.docs.values()].map((record) => record.file);
+    const issue = validateFileSet(manifest, [...existing, ...files])[0];
+    if (issue) throw new ProjectFilesError('INVALID_INPUT', issue.message);
+
+    const progress = task.progress;
+    Object.assign(progress, { phase: 'writing', done: 0, total: files.length });
+    const publish = async (file: FileMetadata) => {
+      const relativePath = dataDocRelativePath(file);
+      const content = serializeFileMetadata(file);
+      const digest = sha256Hex(content);
+      const target = { relativePath, content, oldSha256: null, newSha256: digest };
+      this.validateTargets([target]);
+      await this.preflightTargets([target]);
+      if (progress.stopping) return;
+      await this.applyDirectTarget(target);
+      this.docs.set(file.fileId, { file, docRelativePath: relativePath, digest });
+      progress.done++;
+    };
+    try {
+      for (let i = 0; i < files.length && !progress.stopping; i += ADOPTION_CONCURRENCY) {
+        // 失败也要等本组所有写入结束，之后才能同步索引、释放项目队列。
+        const group = files.slice(i, i + ADOPTION_CONCURRENCY);
+        const results = await Promise.allSettled(group.map(publish));
+        for (const result of results) {
+          if (result.status === 'rejected') throw result.reason;
+        }
+      }
+    } finally {
+      task.indexing();
+      if (progress.done > 0) await this.refreshOriginalState();
     }
   }
 

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { MaintenanceTask } from '../src/lib/maintenance-task.js';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -2107,4 +2108,33 @@ test('单文件快照隔离变更，纯标签提交不重新扫描无关目录',
   await project.refresh();
   assert.deepEqual(project.snapshotForFile(second.fileId).missingIds, [second.fileId]);
   assert.deepEqual(project.snapshotForFile(first.fileId).missingIds, []);
+});
+
+test('终止扫描不写入；终止纳管只保留完整文档，重开后可继续', async (t) => {
+  const root = path.join(await createTempRoot(t), 'project');
+  const project = await ProjectFiles.initialize(root, { name: '终止测试', projectId: PROJECT_ID });
+  t.after(() => project.close());
+  const paths = Array.from({ length: 12 }, (_, i) => i + '.jpg');
+  for (const name of paths) await fs.writeFile(path.join(root, 'files', name), 'test');
+  const scan = new MaintenanceTask();
+  scan.progress.stopping = true;
+  await assert.rejects(project.scanCandidates(scan), /已终止/);
+  assert.equal((await project.read()).files.length, 0);
+
+  // 第一个原子替换完成后发出终止，避免按机器速度猜测等待时间。
+  const task = new MaintenanceTask();
+  Object.defineProperty(task.progress, 'stopping', {
+    get: () => task.progress.phase === 'writing' && task.progress.done > 0,
+  });
+  const saved = await project.adoptFiles(paths, { confirm: true }, task);
+  assert.ok(saved.length > 0 && saved.length < paths.length);
+  assert.equal(task.progress.done, saved.length);
+  await project.close();
+  const reopened = await ProjectFiles.open(root);
+  t.after(() => reopened.close());
+  assert.equal((await reopened.read()).files.length, saved.length);
+  const remaining = (await reopened.scanCandidates()).newPaths;
+  assert.equal(remaining.length, paths.length - saved.length);
+  await reopened.adoptFiles(remaining, { confirm: true }, new MaintenanceTask());
+  assert.equal((await reopened.read()).files.length, paths.length);
 });

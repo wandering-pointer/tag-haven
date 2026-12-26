@@ -29,6 +29,7 @@ import {
   type ApiBaseUrl,
   type BridgeProbe,
 } from '../src/api/client';
+import { adoptFiles, fetchCandidates, refreshProject } from '../src/api/project';
 import { setLocalePreference } from './test-languages';
 
 // 既有断言针对中文文案；显式固定为中文，避免依赖 Node 环境的语言回退。
@@ -392,4 +393,17 @@ describe('请求客户端：桌面目录选择', () => {
     };
     assert.equal(await selectProjectDirectory(throwing), null);
   });
+});
+
+it('扫描与纳管等待后端结束，携带同一任务标识且不改变全局超时', async () => {
+  const taskId = 'test-task';
+  apiClient.defaults.adapter = async (config) => {
+    assert.equal(config.timeout, 0);
+    assert.equal(config.params.taskId, taskId);
+    return buildResponse();
+  };
+  await refreshProject(null, taskId);
+  await fetchCandidates(null, taskId);
+  await adoptFiles(null, ['a.jpg'], taskId);
+  assert.equal(apiClient.defaults.timeout, 10_000);
 });

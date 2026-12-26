@@ -3,9 +3,16 @@ import vue from '@vitejs/plugin-vue';
 import Components from 'unplugin-vue-components/vite';
 import { ElementPlusResolver } from 'unplugin-vue-components/resolvers';
 
+import { APP_VERSION } from './src/version';
+
 export default defineConfig({
   plugins: [
     vue(),
+    // 语言包加载完成前，浏览器和桌面窗口也保留构建版本。
+    {
+      name: 'tag-haven-title',
+      transformIndexHtml: (html) => html.replace('<title>TagHaven</title>', `<title>TagHaven ${APP_VERSION}</title>`),
+    },
     // 构建期按需引入 Element Plus 组件，禁止全量注册与整包样式。
     Components({ resolvers: [ElementPlusResolver()], dts: false }),
   ],

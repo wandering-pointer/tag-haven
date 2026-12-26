@@ -13,6 +13,7 @@
  * 运行方式：在仓库根目录执行 `tsx --test apps/web/test/i18n.test.ts`。
  */
 
+import manifest from '../../../package.json' with { type: 'json' };
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import type { AxiosAdapter, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
@@ -405,18 +406,18 @@ describe('多语言：偏好持久化与文档同步', () => {
         (browser.document.documentElement as { dataset: Record<string, string> }).dataset.locale,
         'en-US',
       );
-      assert.equal(browser.document.title, MESSAGES['app.title'][1]);
+      assert.equal(browser.document.title, MESSAGES['app.title'][1] + ' v' + manifest.version);
 
       setLocalePreference('zh-CN');
       assert.equal(browser.stored(LOCALE_STORAGE_KEY), 'zh-CN');
-      assert.equal(browser.document.title, MESSAGES['app.title'][0]);
+      assert.equal(browser.document.title, MESSAGES['app.title'][0] + ' v' + manifest.version);
       assert.equal((browser.document.documentElement as { lang: string }).lang, 'zh-CN');
 
       setSystemLocale('zh-CN');
       setLocalePreference('system');
       assert.equal(browser.stored(LOCALE_STORAGE_KEY), 'system');
       assert.equal(localeState.locale, 'zh-CN', '无配置时跟随系统');
-      assert.equal(browser.document.title, MESSAGES['app.title'][0]);
+      assert.equal(browser.document.title, MESSAGES['app.title'][0] + ' v' + manifest.version);
     } finally {
       browser.restore();
     }
@@ -546,7 +547,7 @@ describe('多语言：启动读取执行目录配置', () => {
       assert.equal(localeState.configured, 'zh-CN');
       assert.equal(localeState.system, 'en-US');
       assert.equal(localeState.locale, 'zh-CN', '未显式选择时配置优先于系统');
-      assert.equal(browser.document.title, MESSAGES['app.title'][0]);
+      assert.equal(browser.document.title, MESSAGES['app.title'][0] + ' v' + manifest.version);
       assert.equal((browser.document.documentElement as { lang: string }).lang, 'zh-CN');
       assert.equal(
         (browser.document.documentElement as { dataset: Record<string, string> }).dataset.locale,
@@ -556,7 +557,7 @@ describe('多语言：启动读取执行目录配置', () => {
       browser.emit('storage', { key: LOCALE_STORAGE_KEY, newValue: 'en-US' });
       assert.equal(localeState.preference, 'en-US', '同源页面切换后同步偏好');
       assert.equal(localeState.locale, 'en-US', '显式选择压过配置');
-      assert.equal(browser.document.title, MESSAGES['app.title'][1]);
+      assert.equal(browser.document.title, MESSAGES['app.title'][1] + ' v' + manifest.version);
 
       browser.emit('storage', { key: LOCALE_STORAGE_KEY, newValue: 'fr-FR' });
       assert.equal(localeState.preference, 'en-US', '非法存储值不生效');
@@ -573,7 +574,7 @@ describe('多语言：启动读取执行目录配置', () => {
       browser.setLanguages(['zh-Hans', 'en']);
       browser.emit('languagechange');
       assert.equal(localeState.locale, 'zh-CN', '系统语言变化为受支持语言后生效');
-      assert.equal(browser.document.title, MESSAGES['app.title'][0]);
+      assert.equal(browser.document.title, MESSAGES['app.title'][0] + ' v' + manifest.version);
     } finally {
       browser.restore();
     }
@@ -591,7 +592,7 @@ describe('多语言：启动读取执行目录配置', () => {
       await initI18n(async () => testPacks);
       assert.equal(localeState.configured, null);
       assert.equal(localeState.locale, 'zh-CN', '配置读取失败时跟随系统语言');
-      assert.equal(browser.document.title, MESSAGES['app.title'][0]);
+      assert.equal(browser.document.title, MESSAGES['app.title'][0] + ' v' + manifest.version);
     } finally {
       browser.restore();
     }

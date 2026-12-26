@@ -9,9 +9,10 @@
  */
 
 import { computed, ref, watch, type ComputedRef, type Ref } from 'vue';
-import { parseQuery, type QueryNode } from '@tag-haven/shared';
+import { parseQuery, type MaintenanceProgress, type QueryNode } from '@tag-haven/shared';
 import { DEFAULT_BROWSING_STATE, type BrowsingState } from './useBrowsing';
 import {
+  maintenanceProgress,
   adoptFile,
   adoptFiles,
   createSpace,
@@ -183,6 +184,9 @@ export interface RealWorkspace extends WorkspaceController {
   indexReady: Ref<boolean>;
   /** 未纳管的新原件与缺失文件。 */
   candidates: Ref<CandidatesResponse | null>;
+  /** 后端确认的阶段与完成数。 */
+  progress: Ref<MaintenanceProgress | null>;
+  stopMaintenance: () => void;
   /** 当前选中的项目根覆盖；null 表示使用后端配置的默认项目根。 */
   projectRoot: ComputedRef<string | null>;
   /** 当前项目显示名；未连接时为提示文案。 */
@@ -443,6 +447,7 @@ export function useWorkspaceReal(): RealWorkspace {
   /** 作废所有在途响应；`clear` 为真时同时清空已载入的数据。 */
   function invalidate(clear: boolean): void {
     sessionEpoch += 1;
+    progress.value = null;
     cancelQuery();
     previewSerial += 1;
     busy.value = false;
@@ -871,6 +876,7 @@ export function useWorkspaceReal(): RealWorkspace {
   async function openRoot(nextRoot: string | null): Promise<number> {
     const rootChanged = nextRoot !== selectedRoot.value;
     if (rootChanged) {
+      initName.value = nextRoot ? baseNameOf(nextRoot) : '';
       // 切换项目根时清空旧项目的筛选条件，避免把上一个项目的查询带到新项目。
       queryText.value = '';
       selectedSpace.value = '';
@@ -960,12 +966,71 @@ export function useWorkspaceReal(): RealWorkspace {
     }
   }
 
+  /** 只保留一个轮询请求。用户在任务入队前按下终止时，重试至服务端确认。 */
+  const progress = ref<MaintenanceProgress | null>(null);
+  const POLL_INTERVAL_MS = 400;
+  let stopMaintenanceRequest: (() => void) | undefined;
+
+  /** 不在客户端中断写请求，以便收到最终落盘状态。 */
+  function stopMaintenance(): void {
+    stopMaintenanceRequest?.();
+  }
+
+  /** 主请求决定最终结果，进度请求短暂失败时继续轮询。 */
+  async function trackMaintenance<T>(run: (id: string) => Promise<T>): Promise<T> {
+    const id = crypto.randomUUID();
+    const root = selectedRoot.value;
+    const epoch = sessionEpoch;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    let stopConfirmed = false;
+    let polling = false;
+    let finished = false;
+    feedback.value = null;
+    progress.value = { phase: 'queued', done: 0, total: 0, stopping: false };
+    const poll = async () => {
+      if (finished || polling || epoch !== sessionEpoch) return;
+      polling = true;
+      try {
+        const result = await maintenanceProgress(root, id, stopped && !stopConfirmed);
+        if (!finished && epoch === sessionEpoch && result.progress) {
+          stopConfirmed = result.progress.stopping;
+          progress.value = { ...result.progress, stopping: stopped || result.progress.stopping };
+        }
+      } catch {
+        // 轮询失败不代表主请求失败。
+      } finally {
+        polling = false;
+        if (!finished && epoch === sessionEpoch) timer = setTimeout(poll, POLL_INTERVAL_MS);
+      }
+    };
+    stopMaintenanceRequest = () => {
+      if (!progress.value || progress.value.phase === 'indexing') return;
+      stopped = true;
+      progress.value.stopping = true;
+      clearTimeout(timer);
+      void poll();
+    };
+    timer = setTimeout(poll, POLL_INTERVAL_MS);
+    try {
+      return await run(id);
+    } finally {
+      finished = true;
+      clearTimeout(timer);
+      if (epoch === sessionEpoch) {
+        progress.value = null;
+        stopMaintenanceRequest = undefined;
+      }
+    }
+  }
+
   /** 重新扫描原件并同步索引。 */
   async function refresh(): Promise<void> {
+    if (progress.value) return;
     const epoch = sessionEpoch;
     busy.value = true;
     try {
-      const state = await refreshProject(selectedRoot.value);
+      const state = await trackMaintenance((id) => refreshProject(selectedRoot.value, id));
       if (epoch !== sessionEpoch) {
         return;
       }
@@ -983,14 +1048,16 @@ export function useWorkspaceReal(): RealWorkspace {
 
   /** 列出未纳管原件与缺失文件。 */
   async function loadCandidates(): Promise<void> {
+    if (progress.value) return;
     const epoch = sessionEpoch;
     busy.value = true;
     try {
-      const result = await fetchCandidates(selectedRoot.value);
+      const result = await trackMaintenance((id) => fetchCandidates(selectedRoot.value, id));
       if (epoch !== sessionEpoch) {
         return;
       }
       candidates.value = result;
+      indexReady.value = result.indexReady;
     } catch (error) {
       reportFailure(error, epoch);
     } finally {
@@ -1002,23 +1069,31 @@ export function useWorkspaceReal(): RealWorkspace {
 
   /** 批量纳入后保留未勾选的候选，方便继续操作。 */
   async function adopt(relativePath: string | string[]): Promise<void> {
+    if (progress.value) return;
     const epoch = sessionEpoch;
     busy.value = true;
     try {
       const result = Array.isArray(relativePath)
-        ? await adoptFiles(selectedRoot.value, relativePath)
+        ? await trackMaintenance((id) => adoptFiles(selectedRoot.value, relativePath, id))
         : await adoptFile(selectedRoot.value, relativePath);
       if (epoch !== sessionEpoch) {
         return;
       }
       applyState(result.state);
-      if (Array.isArray(relativePath) && candidates.value) {
-        const adopted = new Set(relativePath);
-        candidates.value.newPaths = candidates.value.newPaths.filter((path) => !adopted.has(path));
-      } else candidates.value = null;
-      feedback.value = { ok: true, message: Array.isArray(relativePath)
-        ? t('real.adoptedMany', { count: relativePath.length })
-        : t('real.adoptedOne', { path: relativePath }) };
+      if (Array.isArray(relativePath)) {
+        // 以服务端最终状态为准，终止后保留未写入项供再次提交。
+        const managed = new Set(result.state.files.map((file) => file.relativePath));
+        const count = relativePath.filter((path) => managed.has(path)).length;
+        if (candidates.value) {
+          candidates.value.newPaths = candidates.value.newPaths.filter((path) => !managed.has(path));
+        }
+        feedback.value = { ok: true, message: count === relativePath.length
+          ? t('real.adoptedMany', { count })
+          : t('maint.stopped', { count, total: relativePath.length }) };
+      } else {
+        candidates.value = null;
+        feedback.value = { ok: true, message: t('real.adoptedOne', { path: relativePath }) };
+      }
       await runQuery();
     } catch (error) {
       reportFailure(error, epoch);
@@ -1725,6 +1800,8 @@ export function useWorkspaceReal(): RealWorkspace {
     phase,
     failure,
     initName,
+    progress,
+    stopMaintenance,
     candidates,
     indexReady,
     projectRoot,
@@ -1761,7 +1838,7 @@ export function useWorkspaceReal(): RealWorkspace {
       manifest.value === null ? [] : tagCountsOf(manifest.value, usedTags.value),
     ),
     groupsWithTags: computed(() => (manifest.value === null ? [] : groupsOf(manifest.value))),
-    busy: computed(() => busy.value),
+    busy: computed(() => busy.value || progress.value !== null),
     hasMore: computed(() => options.value.mode === 'infinite' && nextAnchor.value !== null && !parseError.value),
     lexicon,
     connect,

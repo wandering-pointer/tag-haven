@@ -16,6 +16,7 @@ import { ApiNotReadyError, probeDesktopBridge, requestApi } from './api/client';
 import AppIcon from './components/AppIcon.vue';
 import SettingsView from './components/SettingsView.vue';
 import WorkspaceView from './components/WorkspaceView.vue';
+import { APP_VERSION } from './version';
 import { t } from './i18n';
 import { initAppearance } from './styles/appearance';
 import './styles/theme.css';
@@ -72,7 +73,7 @@ onMounted(() => {
     <header v-if="!isDesktopApp" class="app__header">
       <div class="app__brand">
         <img class="app__mark" src="/app-icon.svg" alt="" draggable="false" />
-        <h1 class="app__title">{{ APP_NAME }}</h1>
+        <h1 class="app__title">{{ APP_NAME }} <small>{{ APP_VERSION }}</small></h1>
         <span class="app__subtitle">{{ t('app.subtitle') }}</span>
       </div>
     </header>
@@ -153,6 +154,12 @@ body {
   font-weight: 700;
   letter-spacing: 0.01em;
   white-space: nowrap;
+}
+
+.app__title small {
+  color: var(--th-text-muted);
+  font-size: 12px;
+  font-weight: 400;
 }
 
 .app__subtitle {

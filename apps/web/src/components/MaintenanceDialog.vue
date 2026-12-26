@@ -5,7 +5,8 @@
  * 所有会改动项目状态的操作都要用户明确点击才发生：新原件只列为候选，不自动纳管；
  * 缺失原件必须逐个选择新路径并二次确认，不移动也不删除任何原件。
  */
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import type { MaintenanceProgress } from '@tag-haven/shared';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AppIcon from './AppIcon.vue';
 import { t } from '../i18n';
 
@@ -26,6 +27,8 @@ const props = defineProps<{
   candidatesScanned: boolean;
   /** 是否正在执行操作。 */
   busy: boolean;
+  /** 维护任务的实际进度。 */
+  progress: MaintenanceProgress | null;
   /** 索引是否可用。 */
   indexReady: boolean;
   /** 最近一次操作反馈。 */
@@ -35,6 +38,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   /** 关闭对话框。 */
   close: [];
+  stop: [];
   /** 重新扫描原件并同步索引。 */
   refresh: [];
   /** 列出未纳管原件。 */
@@ -46,6 +50,20 @@ const emit = defineEmits<{
   /** 提交缺失原件的重新绑定。 */
   rebind: [fileId: string, relativePath: string];
 }>();
+
+/** 只渲染当前页，勾选集合和全选仍覆盖全部候选。 */
+const PAGE_SIZE = 100;
+const page = ref(1);
+const pages = computed(() => Math.ceil(props.candidates.length / PAGE_SIZE));
+const pagePaths = computed(() => props.candidates.slice((page.value - 1) * PAGE_SIZE, page.value * PAGE_SIZE));
+
+/** 按后端计数展示进度，不估算尚未遍历的文件数。 */
+const progressText = computed(() => {
+  const current = props.progress;
+  if (!current) return '';
+  if (current.stopping && current.phase !== 'indexing') return t('maint.stopping');
+  return t(`maint.${current.phase}`, { done: current.done, total: current.total });
+});
 
 /** 不默认选中新扫描出的文件。 */
 const checked = ref(new Set<string>());
@@ -81,6 +99,7 @@ watch(
 watch(
   () => props.candidates,
   (paths) => {
+    page.value = 1;
     const available = new Set(paths);
     checked.value = new Set([...checked.value].filter((path) => available.has(path)));
     const next: Record<string, string> = {};
@@ -155,7 +174,7 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <div class="th-modal" role="presentation" @click.self="emit('close')">
+    <div class="th-modal" role="presentation" @click.self="!progress && emit('close')">
       <section
         class="th-modal__panel maint-panel"
         role="dialog"
@@ -172,12 +191,24 @@ onBeforeUnmount(() => {
             class="th-icon-btn"
             :aria-label="t('maint.closeAria')"
             :title="t('maint.close')"
-            @click="emit('close')"
+            :disabled="!!progress" @click="emit('close')"
           >
             <AppIcon name="x" :size="15" />
           </button>
         </header>
 
+        <div v-if="progress" class="maint-progress">
+          <div role="status">
+            {{ progressText }}
+            <progress v-if="progress.total && progress.phase !== 'indexing'"
+              :value="progress.done" :max="progress.total" />
+            <progress v-else />
+          </div>
+          <button type="button" class="th-btn th-btn--sm"
+            :disabled="progress.stopping || progress.phase === 'indexing'" @click="emit('stop')">
+            {{ t('maint.stop') }}
+          </button>
+        </div>
         <div class="th-modal__body">
           <div
             v-if="props.feedback"
@@ -259,8 +290,13 @@ onBeforeUnmount(() => {
                     @click="emit('adopt', [...checked])">{{ t('maint.scan.adopt') }}
                   </button>
                 </div>
-                <ul class="maint-list" style="max-height: 32vh; overflow: auto">
-                  <li v-for="path in candidates" :key="path">
+                <div v-if="pages > 1" class="maint-actions">
+                  <button class="th-btn th-btn--sm" :disabled="page === 1" @click="page--">{{ t('fileList.prev') }}</button>
+                  {{ t('fileList.pageInfo', { page, total: pages }) }}
+                  <button class="th-btn th-btn--sm" :disabled="page === pages" @click="page++">{{ t('fileList.next') }}</button>
+                </div>
+                <ul :key="page" class="maint-list" style="max-height: 32vh; overflow: auto">
+                  <li v-for="path in pagePaths" :key="path">
                     <label class="maint-candidate" style="cursor: pointer; justify-content: flex-start">
                       <input v-model="checked" type="checkbox" :value="path" :disabled="busy" />
                       <span class="maint-candidate__path">{{ path }}</span>
@@ -345,7 +381,7 @@ onBeforeUnmount(() => {
         </div>
 
         <footer class="th-modal__foot">
-          <button type="button" class="th-btn" @click="emit('close')">{{ t('maint.footer.close') }}</button>
+          <button type="button" class="th-btn" :disabled="!!progress" @click="emit('close')">{{ t('maint.footer.close') }}</button>
         </footer>
       </section>
     </div>
@@ -356,6 +392,17 @@ onBeforeUnmount(() => {
 .maint-panel {
   width: min(720px, 100%);
 }
+
+.maint-progress {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 20px;
+  background: var(--th-surface-muted);
+}
+
+.maint-progress div { flex: 1; }
+.maint-progress progress { display: block; width: 100%; accent-color: var(--th-accent); }
 
 .maint-feedback {
   margin-bottom: 12px;

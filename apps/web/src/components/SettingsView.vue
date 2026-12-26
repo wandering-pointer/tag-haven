@@ -6,6 +6,7 @@
  * 打开时把焦点移到关闭按钮，关闭后还给触发它的元素，Esc 与点击遮罩均可关闭。
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { APP_VERSION } from '../version';
 import AppIcon from './AppIcon.vue';
 import {
   languagePacks,
@@ -221,6 +222,7 @@ onBeforeUnmount(() => {
           </section>
 
           <footer class="settings__footer">
+            <span>{{ t('settings.version', { version: APP_VERSION }) }}</span>
             <a
               class="settings__project-link"
               href="https://github.com/wandering-pointer/tag-haven"
@@ -255,7 +257,12 @@ onBeforeUnmount(() => {
 
 .settings__footer {
   display: flex;
-  justify-content: center;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--th-text-muted);
+  font-size: 12px;
   padding-top: 12px;
   border-top: 1px solid var(--th-border);
 }

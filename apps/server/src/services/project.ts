@@ -6,6 +6,7 @@
  * indexReady=false，并暂停后续修改与查询，直到显式调用 rebuildIndex 重建。
  * 所有操作在本实例的队列中串行执行，避免「读取快照—计算—提交」之间的并发覆盖。
  */
+import type { MaintenanceTask } from '../lib/maintenance-task.js';
 import fs from 'node:fs/promises';
 import { openProjectDatabase } from '../repositories/project-database.js';
 
@@ -742,23 +743,25 @@ export class ProjectService {
   }
 
   /** 重新扫描原件并更新缺失标记，再同步索引状态；未初始化时返回未初始化状态。 */
-  refresh(): Promise<ProjectState> {
+  refresh(task?: MaintenanceTask): Promise<ProjectState> {
     return this.enqueue(async () => {
       const files = await this.ensureOpened();
       if (files === null) {
         return { status: 'uninitialized' } satisfies ProjectStateUninitialized;
       }
-      const snapshot = await this.withFiles(() => files.refresh());
+      const snapshot = await this.withFiles(() => files.refresh(task));
+      task?.indexing();
       await this.tryReplaceIndex(snapshot);
       return this.buildState(files);
     });
   }
 
   /** 列出未纳管的新原件与缺少原件的文件标识；扫描同时刷新缺失标记并同步索引。 */
-  getCandidates(): Promise<ProjectCandidatesResponse> {
+  getCandidates(task?: MaintenanceTask): Promise<ProjectCandidatesResponse> {
     return this.enqueue(async () => {
       const files = await this.requireOpened();
-      const candidates = await this.withFiles(() => files.scanCandidates());
+      const candidates = await this.withFiles(() => files.scanCandidates(task));
+      task?.indexing();
       const snapshot = this.snapshotOf(files);
       const indexStatus = await this.tryReplaceIndex(snapshot);
       return {
@@ -794,9 +797,9 @@ export class ProjectService {
 
   /**
    * 显式确认整批纳管原件：请求体只接受 relativePaths 与 confirm，必须显式 confirm: true。
-   * 整批在同一提交与恢复记录中写入，任一原件不合法则整批拒绝；成功后同步一次索引并返回完整状态。
+   * 带任务标识时允许按文件终止，返回最终已提交的状态；普通请求沿用整批提交。
    */
-  adoptBatch(rawBody: unknown): Promise<AdoptBatchResponse> {
+  adoptBatch(rawBody: unknown, task?: MaintenanceTask): Promise<AdoptBatchResponse> {
     return this.enqueue(async () => {
       const files = await this.requireOpened();
       const body = expectBody(rawBody);
@@ -806,12 +809,21 @@ export class ProjectService {
       }
       const snapshot = this.snapshotOf(files);
       await this.requireIndexReady(snapshot, 'write');
-      await this.withFiles(() =>
-        files.adoptFiles(body.relativePaths as string[], {
-          confirm: body.confirm === true,
-          now: this.now(),
-        }),
-      );
+      try {
+        await this.withFiles(() =>
+          files.adoptFiles(body.relativePaths as string[], {
+            confirm: body.confirm === true,
+            now: this.now(),
+          }, task),
+        );
+      } catch (error) {
+        // 中途磁盘错误也要同步已经原子落盘的部分。
+        if (task?.progress.phase === 'indexing' && task.progress.done > 0) {
+          await this.tryReplaceIndex(this.snapshotOf(files), true);
+        }
+        throw error;
+      }
+      task?.indexing();
       const afterAdopt = this.snapshotOf(files);
       await this.tryReplaceIndex(afterAdopt, true);
       return { state: await this.buildState(files) };

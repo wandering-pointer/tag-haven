@@ -6,6 +6,7 @@
  * 再由 `withProjectClient` 附加客户端标识与可选的绝对路径项目根；不设置任何全局凭据。
  */
 import axios, { type AxiosRequestConfig } from 'axios';
+import type { MaintenanceProgress } from '@tag-haven/shared';
 import { ApiNotReadyError, requestApi, withProjectClient } from './client';
 import { t } from '../i18n';
 
@@ -359,7 +360,8 @@ async function toProjectError(error: unknown): Promise<unknown> {
   if (axios.isAxiosError(error)) {
     const response = error.response;
     if (response === undefined) {
-      return new ProjectRequestError(0, t('api.connectFailed'));
+      const timedOut = error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT';
+      return new ProjectRequestError(0, t(timedOut ? 'api.timeout' : 'api.connectFailed'));
     }
     const body = await readErrorBody(response.data);
     const message =
@@ -387,9 +389,22 @@ async function send<T>(
   }
 }
 
+/** 扫描和磁盘写入耗时由文件数量决定，等待后端确认完成或终止。 */
+const NO_TIMEOUT = 0;
+
+/** 查询或请求终止同一项目中的维护任务。 */
+export function maintenanceProgress(root: string | null, taskId: string, stop = false) {
+  return send<{ progress: MaintenanceProgress | null }>({
+    method: stop ? 'POST' : 'GET',
+    url: PROJECT_PREFIX + (stop ? '/maintenance/stop' : '/maintenance/progress'),
+    params: { taskId },
+    ...(stop ? { data: {} } : {}),
+  }, root);
+}
+
 /** 读取项目状态。 */
 export function fetchProjectState(projectRoot: string | null): Promise<ProjectState> {
-  return send<ProjectState>({ method: 'GET', url: `${PROJECT_PREFIX}/state` }, projectRoot);
+  return send<ProjectState>({ method: 'GET', timeout: NO_TIMEOUT, url: `${PROJECT_PREFIX}/state` }, projectRoot);
 }
 
 /** 显式初始化空项目。 */
@@ -401,10 +416,12 @@ export function initializeProject(projectRoot: string | null, name: string): Pro
 }
 
 /** 重新扫描原件并同步索引。 */
-export function refreshProject(projectRoot: string | null): Promise<ProjectState> {
+export function refreshProject(projectRoot: string | null, taskId?: string): Promise<ProjectState> {
   return send<ProjectState>(
     {
       method: 'POST',
+      timeout: NO_TIMEOUT,
+      params: { taskId },
       url: `${PROJECT_PREFIX}/refresh`,
       // 发送空 JSON 对象，避免 axios 对无请求体的 POST 填上表单类型而被后端以 415 拒绝。
       data: {},
@@ -414,8 +431,8 @@ export function refreshProject(projectRoot: string | null): Promise<ProjectState
 }
 
 /** 列出未纳管原件与缺失文件。 */
-export function fetchCandidates(projectRoot: string | null): Promise<CandidatesResponse> {
-  return send<CandidatesResponse>({ method: 'GET', url: `${PROJECT_PREFIX}/candidates` }, projectRoot);
+export function fetchCandidates(projectRoot: string | null, taskId?: string): Promise<CandidatesResponse> {
+  return send<CandidatesResponse>({ method: 'GET', timeout: NO_TIMEOUT, params: { taskId }, url: `${PROJECT_PREFIX}/candidates` }, projectRoot);
 }
 
 /** 显式确认纳管一个原件。 */
@@ -423,6 +440,7 @@ export function adoptFile(projectRoot: string | null, relativePath: string): Pro
   return send<AdoptResponse>(
     {
       method: 'POST',
+      timeout: NO_TIMEOUT,
       url: `${PROJECT_PREFIX}/adopt`,
       data: { relativePath, confirm: true },
     },
@@ -431,8 +449,9 @@ export function adoptFile(projectRoot: string | null, relativePath: string): Pro
 }
 
 /** 仅纳入本次明确勾选的原件。 */
-export function adoptFiles(root: string | null, relativePaths: string[]) {
+export function adoptFiles(root: string | null, relativePaths: string[], taskId?: string) {
   return send<{ state: ProjectStateReady }>({
+    timeout: NO_TIMEOUT, params: { taskId },
     method: 'POST', url: `${PROJECT_PREFIX}/adopt-batch`, data: { relativePaths, confirm: true },
   }, root);
 }

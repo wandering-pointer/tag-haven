@@ -4,6 +4,7 @@
  * 解析优先级：设置项显式选择 > 执行目录配置（locale.json，经桥接或接口传入）
  * > 系统语言 > 英语。配置读取在 config.ts，避免与请求客户端互相依赖。
  */
+import { APP_VERSION } from '../version';
 import { reactive } from 'vue';
 import type { MessageKey } from './messages';
 
@@ -290,7 +291,7 @@ export function applyDocumentLocale(): void {
   const root = document.documentElement;
   root.lang = localeState.locale;
   root.dataset.locale = localeState.locale;
-  document.title = translate(localeState.locale, 'app.title');
+  document.title = `${translate(localeState.locale, 'app.title')} ${APP_VERSION}`;
 }
 
 /** 按当前偏好、配置与系统语言重算生效语言并同步到文档。 */

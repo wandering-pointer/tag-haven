@@ -101,6 +101,7 @@ async function start() {
   });
   Menu.setApplicationMenu(null);
   main = new BrowserWindow({
+    title: `${locale.texts.windowTitle} v${app.getVersion()}`,
     width: 1360, height: 860, minWidth: 760, minHeight: 520,
     ...(process.platform === 'win32'
       ? { icon: path.join(process.resourcesPath, 'app', 'build', 'icon.ico') }

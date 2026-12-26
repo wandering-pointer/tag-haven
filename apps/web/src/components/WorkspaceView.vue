@@ -643,6 +643,12 @@ function onOpenActiveFile(): void {
 const closingProject = ref(false);
 async function onSwitchProject(): Promise<void> {
   if (closingProject.value || active.value.busy.value) return;
+  if (mode.value === 'demo') {
+    clearTagDrafts();
+    switcher.closeProject();
+    switcher.enterReal();
+    return;
+  }
   closingProject.value = true;
   try {
     await closeProjectDirectory(switcher.projectPath.value);
@@ -779,9 +785,10 @@ onBeforeUnmount(() => {
       <header class="ws-topbar">
         <div class="ws-topbar__lead">
           <button
-            v-if="mode === 'real'"
             type="button"
             class="ws-project"
+            :disabled="closingProject || active.busy.value"
+            :aria-label="t('workspace.switchProject')"
             :title="
               switcher.projectPath.value
                 ? t('workspace.switchProjectTitle', { path: switcher.projectPath.value })
@@ -789,15 +796,10 @@ onBeforeUnmount(() => {
             "
             @click="onSwitchProject"
           >
-            <span class="ws-project__icon" aria-hidden="true"><AppIcon name="folder-open" :size="16" /></span>
+            <span class="ws-project__icon" aria-hidden="true"><AppIcon name="arrow-left" :size="16" /></span>
             <span class="ws-project__name">{{ switcher.projectName.value }}</span>
-            <AppIcon name="chevron-down" :size="12" />
+            <span v-if="mode === 'demo'" class="ws-project__tag">{{ t('workspace.demoOnly') }}</span>
           </button>
-          <div v-else class="ws-project ws-project--demo" :title="switcher.projectName.value">
-            <span class="ws-project__icon" aria-hidden="true"><AppIcon name="monitor" :size="16" /></span>
-            <span class="ws-project__name">{{ switcher.projectName.value }}</span>
-            <span class="ws-project__tag">{{ t('workspace.demoOnly') }}</span>
-          </div>
         </div>
 
         <div
@@ -870,16 +872,6 @@ onBeforeUnmount(() => {
               <span v-if="maintenanceBadge > 0" class="th-badge th-badge--warn">{{ maintenanceBadge }}</span>
             </button>
           </template>
-          <button
-            v-else
-            type="button"
-            class="th-btn th-btn--sm"
-            :title="t('workspace.connectProjectTitle')"
-            @click="switcher.enterReal()"
-          >
-            <AppIcon name="hard-drive" :size="14" />
-            <span>{{ t('workspace.connectProject') }}</span>
-          </button>
           <button class="th-btn th-btn--ghost th-btn--sm" :title="t('workspace.settings')" @click="openSettings()">
             <AppIcon name="settings" :size="14" />{{ t('workspace.settings') }}
           </button>
@@ -1180,6 +1172,8 @@ onBeforeUnmount(() => {
         :missing-files="missingFiles"
         :candidates="candidatesNewPaths"
         :candidates-scanned="candidatesScanned"
+        :progress="real.progress.value"
+        @stop="real.stopMaintenance()"
         :busy="active.busy.value"
         :index-ready="switcher.indexReady.value"
         :feedback="feedback"
@@ -1253,7 +1247,7 @@ button.ws-project:hover {
   background: var(--th-surface-muted);
 }
 
-.ws-project--demo {
+button.ws-project:disabled {
   cursor: default;
 }
 

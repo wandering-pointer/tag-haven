@@ -26,3 +26,11 @@ export interface HealthInfo {
 }
 
 export * from './query.js';
+
+/** 本机维护任务的当前阶段和计数，扫描时总数未知。 */
+export interface MaintenanceProgress {
+  phase: 'queued' | 'scanning' | 'checking' | 'writing' | 'indexing';
+  done: number;
+  total: number;
+  stopping: boolean;
+}

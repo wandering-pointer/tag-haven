@@ -150,6 +150,7 @@ async function createContext(
     const response = await app.inject({
       method: (config.method ?? 'get').toUpperCase() as 'GET' | 'POST' | 'PUT' | 'DELETE',
       url: `${config.baseURL ?? ''}${config.url ?? ''}`,
+      query: config.params,
       headers: { host: '127.0.0.1:3000', ...(config.headers as Record<string, string>) },
       remoteAddress: '127.0.0.1',
       payload: config.data === undefined ? undefined : JSON.parse(String(config.data)),
@@ -391,7 +392,10 @@ test('真实前后端联调：初始化、纳管、检索、赋标、预览与�
   await real.connect(otherRoot);
   assert.equal(real.phase.value, 'uninitialized', `期望未初始化，实际 ${real.phase.value}`);
   assert.equal(real.rows.value.length, 0, '切换项目后不保留旧项目列表');
+  assert.equal(real.initName.value, 'other-project');
   real.initName.value = '第二个项目';
+  await real.connect(otherRoot);
+  assert.equal(real.initName.value, '第二个项目', '重试同一目录保留手填名称');
   await real.initialize();
   assert.equal(real.phase.value, 'ready', real.failure.value);
   assert.equal(real.totalCount.value, 0, '新项目没有旧项目的文件');

@@ -7,6 +7,7 @@
  * 错误（ProjectError、TagOperationError、PreviewError、SearchError 等均带 statusCode 与中文消息）
  * 交给 app 的统一错误处理转换为响应；未预期异常只返回统一的 500 文案。
  */
+import { MaintenanceTask } from '../lib/maintenance-task.js';
 import path from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { PrismaClient } from '@prisma/client';
@@ -214,14 +215,53 @@ export async function registerProjectRoutes(
     withService(request, pool, async (service) => opened(request, await service.initialize(request.body))),
   );
 
+  // 控制请求只读写内存，不能排在正在执行的项目操作之后。
+  const tasks = new Map<string, MaintenanceTask>();
+
+  /** 目录和请求标识共同限定任务，旧客户端可省略标识。 */
+  function taskKey(request: FastifyRequest): string | undefined {
+    const id = queryOf(request).taskId;
+    if (id === undefined) return;
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) {
+      throw createServiceError(HTTP_STATUS.badRequest, '任务标识无效');
+    }
+    return JSON.stringify([getRequestProjectRoot(request), id]);
+  }
+
+  /** 任务入队前就能响应终止请求，结束后立即释放。 */
+  async function maintain<T>(
+    request: FastifyRequest,
+    run: (service: ProjectService, task?: MaintenanceTask) => Promise<T>,
+  ): Promise<T> {
+    const key = taskKey(request);
+    if (!key) return withService(request, pool, run);
+    if (tasks.has(key)) throw createServiceError(409, '任务标识重复');
+    const task = new MaintenanceTask();
+    tasks.set(key, task);
+    try {
+      return await withService(request, pool, (service) => run(service, task));
+    } finally {
+      tasks.delete(key);
+    }
+  }
+
+  app.get('/maintenance/progress', async (request) => ({
+    progress: tasks.get(taskKey(request) ?? '')?.progress ?? null,
+  }));
+  app.post('/maintenance/stop', async (request) => {
+    const progress = tasks.get(taskKey(request) ?? '')?.progress;
+    if (progress && progress.phase !== 'indexing') progress.stopping = true;
+    return { progress: progress ?? null };
+  });
+
   /** 重新扫描原件并同步索引。 */
   app.post('/refresh', async (request) =>
-    withService(request, pool, (service) => service.refresh()),
+    maintain(request, (service, task) => service.refresh(task)),
   );
 
   /** 列出未纳管原件与缺失文件标识。 */
   app.get('/candidates', async (request) =>
-    withService(request, pool, (service) => service.getCandidates()),
+    maintain(request, (service, task) => service.getCandidates(task)),
   );
 
   /** 显式确认纳管原件。 */
@@ -231,7 +271,7 @@ export async function registerProjectRoutes(
 
   /** 显式确认整批纳管原件，返回完整最新项目状态。 */
   app.post('/adopt-batch', async (request) =>
-    withService(request, pool, (service) => service.adoptBatch(request.body)),
+    maintain(request, (service, task) => service.adoptBatch(request.body, task)),
   );
 
   /** 在原件目录下创建真实目录并返回完整最新项目状态。 */

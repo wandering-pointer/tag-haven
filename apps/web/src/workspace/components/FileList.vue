@@ -563,7 +563,7 @@ watch(
           </span>
         </button>
 
-        <FileTagList class="file-item__tags" :tags="row.tags" />
+        <FileTagList class="file-item__tags" :tags="row.tags" :grid="viewMode === 'grid'" />
       </li>
     </ul>
 
@@ -813,7 +813,7 @@ watch(
 }
 
 .file-list--grid .file-list__items {
-  --row-height: 268px;
+  --row-height: 222px;
 }
 
 .file-list__items.is-windowed {
@@ -990,9 +990,9 @@ watch(
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 4px;
   min-width: 0;
-  padding: 18px 10px 10px;
+  padding: 6px 8px;
   border: 1px solid var(--th-border);
   border-radius: 10px;
   background: var(--th-surface);
@@ -1037,7 +1037,7 @@ watch(
 .file-list--grid .file-item__main {
   flex-direction: column;
   align-items: center;
-  gap: 7px;
+  gap: 4px;
   width: 100%;
   text-align: center;
 }
@@ -1061,10 +1061,10 @@ watch(
 }
 
 .file-list--grid .file-item__meta {
-  flex-wrap: wrap;
+  max-width: 100%;
   justify-content: center;
   gap: 1px 8px;
-  white-space: normal;
+  white-space: nowrap;
 }
 
 .file-list--grid .file-item__time {
@@ -1076,7 +1076,12 @@ watch(
 }
 
 .file-list--grid .file-item__missing {
-  margin-top: 1px;
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--th-surface);
 }
 
 .file-list__more-wrap {

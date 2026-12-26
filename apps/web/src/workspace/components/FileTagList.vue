@@ -25,6 +25,8 @@ interface FileTag {
 const props = defineProps<{
   /** 当前文件自己的标签。 */
   tags: FileTag[];
+  /** 网格允许第二行。 */
+  grid?: boolean;
 }>();
 
 /** 标签区外壳，用来读取当前可用宽度。 */
@@ -42,9 +44,9 @@ const tagWidths = ref<number[]>([]);
 /** 「+N」胶囊的最大宽度（像素）；按标签总数测量，留足位数。 */
 const moreWidth = ref(0);
 
-/** 单行可直接展示的标签数量。 */
+/** 当前布局可直接展示的标签数量。 */
 const visibleCount = computed(() =>
-  fitTagCount(tagWidths.value, availableWidth.value, TAG_GAP_PX, moreWidth.value),
+  fitTagCount(tagWidths.value, availableWidth.value, TAG_GAP_PX, moreWidth.value, props.grid ? 2 : 1),
 );
 
 /** 直接展示的标签。 */
@@ -77,7 +79,7 @@ function measure(): void {
   const moreNode = children[props.tags.length];
   tagWidths.value = widths;
   moreWidth.value = moreNode === undefined ? 0 : moreNode.getBoundingClientRect().width;
-  availableWidth.value = root.clientWidth;
+  availableWidth.value = root.getBoundingClientRect().width;
 }
 
 /** DOM 更新后重新测量；需要等一帧让浏览器完成布局。 */
@@ -96,6 +98,7 @@ onMounted(() => {
     if (rootEl.value !== null) {
       resizeObserver.observe(rootEl.value);
     }
+    if (measureInnerEl.value) resizeObserver.observe(measureInnerEl.value);
   } else {
     window.addEventListener('resize', measure);
   }
@@ -111,7 +114,7 @@ onBeforeUnmount(() => {
 });
 
 watch(
-  () => props.tags,
+  [() => props.tags, () => props.grid],
   () => {
     void remeasure();
   },
@@ -121,7 +124,7 @@ watch(
 
 <template>
   <div ref="rootEl" class="file-tag-list">
-    <ul v-if="props.tags.length > 0" class="file-tag-list__visible">
+    <ul v-if="props.tags.length > 0" class="file-tag-list__visible" :class="{ 'is-grid': grid }">
       <li v-for="tag in visibleTags" :key="tag.id" class="file-tag-list__item">
         <TagPill
           :name="tag.name"
@@ -170,7 +173,16 @@ watch(
   list-style: none;
 }
 
+.file-tag-list__visible.is-grid {
+  width: 100%;
+  /* 首次测量完成前也只占两行胶囊和一处间距。 */
+  max-height: calc(2 * 21px + 4px);
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
 .file-tag-list__item {
+  display: flex;
   flex: none;
   min-width: 0;
   max-width: 100%;

@@ -80,10 +80,12 @@ function currentLocaleContext(): DesktopLocaleContext {
 }
 
 function createWindow(): void {
+  // 打包清单由构建脚本注入版本，开发态直接使用仓库根清单。
+  const version = app.isPackaged ? app.getVersion() : require('../../../package.json').version;
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
-    title: currentLocaleContext().texts.windowTitle,
+    title: `${currentLocaleContext().texts.windowTitle} v${version}`,
     ...(app.isPackaged
       ? {
           icon: path.join(

@@ -129,6 +129,12 @@ describe('列表浏览：页码换算', () => {
 });
 
 describe('列表浏览：标签按实际宽度自适应', () => {
+  it('网格第二行也放不下时才预留折叠计数', () => {
+    assert.equal(fitTagCount([40, 40, 40, 40], 84, TAG_GAP_PX, 18, 2), 4);
+    assert.equal(fitTagCount([40, 40, 40, 40, 40], 84, TAG_GAP_PX, 18, 2), 3);
+    assert.equal(fitTagCount([80, 100], 84, TAG_GAP_PX, 18, 2), 1);
+  });
+
   it('没有标签时返回 0', () => {
     assert.equal(fitTagCount([], 200, TAG_GAP_PX, 18), 0);
   });
