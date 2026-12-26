@@ -164,8 +164,8 @@ export interface LexiconController {
   renameGroup: (groupId: string, name: string) => Promise<boolean>;
   /** 整体替换快捷组成员；成功返回 true。 */
   setGroupTags: (groupId: string, tagIds: string[]) => Promise<boolean>;
-  /** 把快捷组上移或下移一位；成功返回 true。 */
-  moveGroup: (groupId: string, direction: MoveDirection) => Promise<boolean>;
+  /** 把快捷组移动一位或拖到指定位置；成功返回 true。 */
+  moveGroup: (groupId: string, direction: MoveDirection | number) => Promise<boolean>;
   /** 删除快捷组；成功返回 true。 */
   deleteGroup: (groupId: string) => Promise<boolean>;
 }
@@ -288,30 +288,25 @@ export function deleteImpactOf(
 }
 
 /**
- * 把一个快捷组上移或下移一位后的全部组标识顺序。
+ * 按方向移动一位，或拖动到指定下标，返回完整组序。
  * 已经在两端、找不到该组或只有一个组时返回 null，表示没有可提交的顺序。
  */
 export function movedGroupIds(
   groupIds: readonly string[],
   groupId: string,
-  direction: MoveDirection,
+  direction: MoveDirection | number,
 ): string[] | null {
   const index = groupIds.indexOf(groupId);
   if (index < 0) {
     return null;
   }
-  const target = direction === 'up' ? index - 1 : index + 1;
-  if (target < 0 || target >= groupIds.length) {
+  const target = typeof direction === 'number' ? direction : direction === 'up' ? index - 1 : index + 1;
+  if (!Number.isInteger(target) || target === index || target < 0 || target >= groupIds.length) {
     return null;
   }
   const next = [...groupIds];
-  const moved = next[index];
-  const swapped = next[target];
-  if (moved === undefined || swapped === undefined) {
-    return null;
-  }
-  next[index] = swapped;
-  next[target] = moved;
+  next.splice(index, 1);
+  next.splice(target, 0, groupId);
   return next;
 }
 

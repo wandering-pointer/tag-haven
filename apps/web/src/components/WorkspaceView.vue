@@ -13,7 +13,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import QueryEditor from './QueryEditor.vue';
 import TagManager from './TagManager.vue';
-import { clearTagDrafts } from './tagDrafts';
+import TagEditor from './TagEditor.vue';
+import { clearTagDrafts, findSavedTagByName } from './tagDrafts';
 import AppIcon from './AppIcon.vue';
 import MaintenanceDialog from './MaintenanceDialog.vue';
 import ProjectPicker from './ProjectPicker.vue';
@@ -235,12 +236,50 @@ const queryOpen = ref(false);
 
 /** 标签与常用组管理弹窗是否打开。 */
 const managerOpen = ref(false);
+/** 两个入口共享预设编辑状态，按标识跟随最新清单。 */
+const editingTagId = ref('');
+const editingTag = computed(() => lexicon.value?.tags.value.find((tag) => tag.id === editingTagId.value));
+
+/** 快捷组标识为全局唯一值，本机仅记录被隐藏的组。 */
+const HIDDEN_GROUPS_KEY = 'tag-haven.hidden-groups';
+function readHiddenGroups(): Set<string> {
+  try {
+    const ids: unknown = JSON.parse(localStorage.getItem(HIDDEN_GROUPS_KEY) ?? '[]');
+    if (Array.isArray(ids)) return new Set(ids.filter((id) => typeof id === 'string'));
+  } catch {
+    // 本机存储不可用或格式损坏时默认全部显示。
+  }
+  return new Set();
+}
+const hiddenGroups = ref(readHiddenGroups());
+const visibleGroups = computed(() =>
+  active.value.groupsWithTags.value.filter(({ group }) => !hiddenGroups.value.has(group.id)),
+);
+
+/** 显示偏好不改变项目内的成员和组序。 */
+function toggleGroup(id: string): void {
+  const hidden = hiddenGroups.value;
+  if (hidden.has(id)) hidden.delete(id);
+  else hidden.add(id);
+  try {
+    localStorage.setItem(HIDDEN_GROUPS_KEY, JSON.stringify([...hidden]));
+  } catch {
+    // 仍保留本次会话中的选择。
+  }
+}
+
+/** 未保存为预设的标签仍由暂存区接收。 */
 const editName = ref<string>();
 watch(managerOpen, (open) => { if (!open) editName.value = undefined; });
 /** 已用标签可直接打开同名预设，未建预设时自动预填名称。 */
 function onEditTag(name: string): void {
   if (!lexicon.value) {
     active.value.feedback.value = { ok: false, message: t('workspace.editTagNoProject') };
+    return;
+  }
+  const saved = findSavedTagByName(lexicon.value.tags.value, name);
+  if (saved) {
+    editingTagId.value = saved.id;
     return;
   }
   editName.value = name;
@@ -418,6 +457,7 @@ watch(
 
 // 切换数据来源时收起弹窗与选择锚点，避免把上一个模式的界面状态带过去。
 watch(mode, () => {
+  editingTagId.value = '';
   managerOpen.value = false;
   maintenanceOpen.value = false;
   selectionAnchor.value = null;
@@ -426,6 +466,7 @@ watch(mode, () => {
 // 回到项目选择页时收起弹窗与搜索面板。
 watch(showPicker, (picker) => {
   if (picker) {
+    editingTagId.value = '';
     managerOpen.value = false;
     maintenanceOpen.value = false;
     queryOpen.value = false;
@@ -744,6 +785,7 @@ function onMaintenanceRebind(fileId: string, relativePath: string): void {
 
 /** 全局按键：Esc 关闭管理弹窗；Ctrl/Cmd+F 聚焦搜索框。 */
 function onWindowKeydown(event: KeyboardEvent): void {
+  if (editingTag.value) return;
   if (event.key === 'Escape' && managerOpen.value) {
     managerOpen.value = false;
     return;
@@ -907,7 +949,7 @@ onBeforeUnmount(() => {
             @select="onSelectSpace"
           />
           <TagPanel
-            :groups="active.groupsWithTags.value"
+            :groups="visibleGroups"
             :used-tags="active.usedTags.value"
             :query-text="active.queryText.value"
             :add-group-tag="active.addTagToGroup"
@@ -1176,7 +1218,9 @@ onBeforeUnmount(() => {
                 :edit-name="editName"
                 :tags="lexicon.tags.value"
                 :groups="lexicon.groups.value"
-                :tag-file-counts="lexicon.tagFileCounts.value"
+                :hidden-groups="hiddenGroups"
+                @toggle-group="toggleGroup"
+                @edit-tag="editingTagId = $event"
                 :busy="active.busy.value"
                 :index-ready="switcher.indexReady.value"
                 :lexicon="lexicon"
@@ -1185,6 +1229,17 @@ onBeforeUnmount(() => {
           </section>
         </div>
       </Teleport>
+
+      <TagEditor
+        v-if="editingTag && lexicon"
+        :key="editingTag.id"
+        :tag="editingTag"
+        :lexicon="lexicon"
+        :busy="active.busy.value"
+        :index-ready="switcher.indexReady.value"
+        :error="feedback && !feedback.ok ? feedback.message : ''"
+        @close="editingTagId = ''"
+      />
 
       <MaintenanceDialog
         v-if="maintenanceOpen && real"

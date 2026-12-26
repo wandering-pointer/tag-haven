@@ -2,9 +2,7 @@
 /**
  * 标签与快捷组管理面板：只用于真实项目模式，接入 useWorkspaceReal 暴露的词典操作。
  *
- * 界面按层级分成三块：顶部说明，上半区「预设标签」（暂存区与已保存预设），
- * 下半区「常用组」（新建、组卡片、组成员）。组的成员在组卡片内以缩进与竖线嵌套展示：
- * 收起时展示只读的成员标签，展开后变成可排序、可移出的成员编辑区。
+ * 在常用组内编辑成员草稿，已保存标签交给工作台共用的编辑弹窗处理。
  *
  * 新建预设标签只写入模块级内存暂存区，不立即请求服务端；暂存标签可改名称、改颜色与移出，
  * 也可从暂存区直接选择常用组一键加入。它有两种保存路径：暂存标签行里的「加入」直接加入所选常用组；
@@ -13,9 +11,7 @@
  * 任一步失败都保留暂存标签与成员草稿，并在面板内提示重试；重试时同名预设直接复用，不会重复创建。
  *
  * 暂存区跨弹窗关闭保留（弹窗关闭时本组件卸载，状态在 tagDrafts.ts 的模块级单例里），
- * 退出项目时由父组件调用 clearTagDrafts() 清空。已保存预设区默认折叠，点开后才展开改名、改色与删除；
- * 已保存预设的编辑表单放在折叠区之外：从左侧标签区点击标签（`editName`）与在已保存预设里点标签或「编辑」
- * 共用同一个表单，打开时展开已保存预设区并滚到表单，收起列表不会关闭表单或丢掉输入。
+ * 退出项目时由父组件调用 clearTagDrafts() 清空。
  * 命中暂存标签则打开暂存编辑面板，都未命中则打开同名的新建暂存表单并先按纯白调色。
  * 删除预设与快捷组前会讲清影响并等待确认；每个服务端写入都带调用者所见的清单修订号，冲突由状态层重新载入。
  * 内存示例模式不使用本组件，示例数据保持独立。
@@ -62,17 +58,29 @@ const props = defineProps<{
   tags: ProjectTag[];
   /** 全部快捷组，按清单顺序。 */
   groups: ProjectGroup[];
-  /** 每个标签标识对应的文件数。 */
-  tagFileCounts: Record<string, number>;
+  /** 本机侧栏隐藏的组。 */
+  hiddenGroups: ReadonlySet<string>;
   /** 是否正在执行操作。 */
   busy: boolean;
   /** 索引是否可用；不可用时服务端会拒绝写入。 */
   indexReady: boolean;
   /** 词典操作。 */
   lexicon: LexiconController;
-  /** 从左侧标签区请求编辑的标签名；命中已保存预设打开编辑，否则命中暂存或打开同名新建。 */
+  /** 从左侧标签区请求编辑的标签名；命中暂存或打开同名新建。 */
   editName?: string;
 }>();
+
+/** 已保存标签与侧栏共用编辑弹窗，组显示状态由工作台持有。 */
+const emit = defineEmits<{
+  editTag: [id: string];
+  toggleGroup: [id: string];
+}>();
+
+// 删除预设时只清除对应成员，保留其余未保存的修改。
+watch(() => props.tags, (tags) => {
+  const ids = new Set(tags.map((tag) => tag.id));
+  memberDraft.value = memberDraft.value.filter((entry) => entry.kind === 'draft' || ids.has(entry.tagId));
+});
 
 /** 组件实例内唯一的标识前缀，用于输入框与标签的关联。 */
 const instanceId = useId();
@@ -94,15 +102,6 @@ const newTagColor = ref<TagColor>(DEFAULT_TAG_COLOR);
 /** 新建快捷组的输入内容。 */
 const newGroupName = ref('');
 
-/** 正在编辑的已保存预设标识；没有时为空串。 */
-const editingTagId = ref('');
-
-/** 已保存预设的编辑输入内容。 */
-const editingTagName = ref('');
-
-/** 已保存预设的编辑颜色；默认纯白。 */
-const editingTagColor = ref<TagColor>(DEFAULT_TAG_COLOR);
-
 /** 正在编辑的暂存标签标识；没有时为空串。 */
 const editingDraftId = ref('');
 
@@ -111,9 +110,6 @@ const editingDraftName = ref('');
 
 /** 暂存标签的编辑颜色；默认纯白。 */
 const editingDraftColor = ref<TagColor>(DEFAULT_TAG_COLOR);
-
-/** 已保存预设区是否展开；默认折叠。 */
-const savedExpanded = ref(false);
 
 /** 暂存区与快捷加入操作的本地提示。 */
 const draftNotice = ref<LocalNotice | null>(null);
@@ -145,14 +141,8 @@ const memberDraft = ref<MemberDraftEntry[]>([]);
 /** 准备加入成员的候选选项取值。 */
 const memberCandidate = ref('');
 
-/** 等待确认删除的标签标识；没有时为空串。 */
-const deletingTagId = ref('');
-
 /** 等待确认删除的快捷组标识；没有时为空串。 */
 const deletingGroupId = ref('');
-
-/** 已保存预设的编辑表单；从已保存列表或左侧标签区打开编辑时都滚到它。 */
-const editorEl = ref<HTMLElement | null>(null);
 
 /** 暂存标签的编辑面板，用于从左侧点入时滚到可见位置。 */
 const draftEditorEl = ref<HTMLElement | null>(null);
@@ -162,11 +152,6 @@ const newTagFormEl = ref<HTMLElement | null>(null);
 
 /** 标签显示名索引。 */
 const tagNameById = computed(() => new Map(props.tags.map((tag) => [tag.id, tag.name])));
-
-/** 正在编辑的已保存预设；没有时为 null。 */
-const editingTag = computed(
-  () => props.tags.find((tag) => tag.id === editingTagId.value) ?? null,
-);
 
 /** 正在编辑的暂存标签；没有时为 null。 */
 const editingDraft = computed(() => findDraftById(drafts.value, editingDraftId.value));
@@ -215,18 +200,6 @@ const draftMemberCandidates = computed(() =>
         (entry) => entry.kind === 'draft' && entry.draftId === draft.id,
       ),
   ),
-);
-
-/** 等待确认删除的标签。 */
-const deletingTag = computed(() =>
-  props.tags.find((tag) => tag.id === deletingTagId.value) ?? null,
-);
-
-/** 删除这个标签会波及的范围。 */
-const deletingImpact = computed(() =>
-  deletingTag.value === null
-    ? { groupNames: [], fileCount: 0 }
-    : props.lexicon.deleteImpact(deletingTag.value.id),
 );
 
 /** 真实词典操作适配出的暂存保存上下文；每次调用读取最新清单。 */
@@ -299,32 +272,6 @@ function parseMemberCandidate(value: string): MemberDraftEntry | null {
   return null;
 }
 
-/** 标签的同名文件数文案；预设与文件标签相互独立，这里只统计同名数量。 */
-function fileCountText(tagId: string): string {
-  const count = props.tagFileCounts[tagId] ?? 0;
-  return count === 0
-    ? t('tagManager.fileCount.zero')
-    : t('tagManager.fileCount.count', { count });
-}
-
-/** 删除影响文案：只影响常用组与预设建议，不改动文件上已有的标签。 */
-const deleteImpactText = computed(() => {
-  const impact = deletingImpact.value;
-  const groups =
-    impact.groupNames.length === 0
-      ? t('tagManager.impact.notInGroups')
-      : t('tagManager.impact.inGroups', {
-          groups: impact.groupNames
-            .map((name) => t('tagManager.groupQuoted', { name }))
-            .join(t('common.listSeparator')),
-        });
-  const files =
-    impact.fileCount === 0
-      ? t('tagManager.impact.noFiles')
-      : t('tagManager.impact.files', { count: impact.fileCount });
-  return `${groups}${files}`;
-});
-
 /** 把新建标签放入内存暂存区，不请求服务端。 */
 function submitNewTag(): void {
   if (!canStage.value) {
@@ -350,37 +297,8 @@ async function submitNewGroup(): Promise<void> {
   }
 }
 
-/** 开始编辑已保存预设：名称与颜色都对齐到清单里的当前值，展开已保存预设区并滚到编辑表单。 */
-function startTagEdit(tag: ProjectTag): void {
-  cancelDraftEdit();
-  savedExpanded.value = true;
-  editingTagId.value = tag.id;
-  editingTagName.value = tag.name;
-  editingTagColor.value = tag.color ?? DEFAULT_TAG_COLOR;
-  revealEditor();
-}
-
-/** 提交已保存预设的编辑：名称与颜色一起写入。 */
-async function submitTagEdit(): Promise<void> {
-  const tagId = editingTagId.value;
-  if (tagId === '') {
-    return;
-  }
-  if (await props.lexicon.renameTag(tagId, editingTagName.value, editingTagColor.value)) {
-    cancelTagEdit();
-  }
-}
-
-/** 取消已保存预设编辑，清空草稿。 */
-function cancelTagEdit(): void {
-  editingTagId.value = '';
-  editingTagName.value = '';
-  editingTagColor.value = DEFAULT_TAG_COLOR;
-}
-
 /** 开始编辑暂存标签：名称与颜色都对齐到暂存区里的当前值。 */
 function startDraftEdit(draft: TagDraft): void {
-  cancelTagEdit();
   editingDraftId.value = draft.id;
   editingDraftName.value = draft.name;
   editingDraftColor.value = draft.color;
@@ -408,18 +326,6 @@ function cancelDraftEdit(): void {
   editingDraftColor.value = DEFAULT_TAG_COLOR;
 }
 
-/** 切换已保存预设区的展开状态；编辑表单在折叠区之外，收起或展开都不打断正在进行的编辑。 */
-function toggleSaved(): void {
-  savedExpanded.value = !savedExpanded.value;
-}
-
-/** 把已保存预设的编辑表单滚到可见位置；从已保存列表或左侧标签区进入都走这里，没有挂载时什么也不做。 */
-function revealEditor(): void {
-  void nextTick(() => {
-    editorEl.value?.scrollIntoView({ block: 'start' });
-  });
-}
-
 /** 把暂存标签的编辑面板滚到可见位置；没有挂载到页面时什么也不做。 */
 function revealDraftEditor(): void {
   void nextTick(() => {
@@ -436,24 +342,17 @@ function revealNewTagForm(): void {
 
 /**
  * 响应左侧标签区的编辑请求：
- * 名称命中已保存预设时展开已保存预设区，打开与已保存列表共用的编辑表单并滚到表单；
  * 命中暂存标签时打开暂存编辑面板；
  * 都未命中时按同名新建暂存处理，颜色先给纯白，等用户选好再进入暂存区。
  */
 function openTagEditByName(name: string): void {
   const key = normalizeText(name);
-  const existing = props.tags.find((tag) => normalizeText(tag.name) === key);
-  if (existing !== undefined) {
-    startTagEdit(existing);
-    return;
-  }
   const staged = drafts.value.find((draft) => normalizeText(draft.name) === key);
   if (staged !== undefined) {
     startDraftEdit(staged);
     revealDraftEditor();
     return;
   }
-  cancelTagEdit();
   cancelDraftEdit();
   newTagName.value = name;
   newTagColor.value = DEFAULT_TAG_COLOR;
@@ -654,17 +553,14 @@ function removeMember(entry: MemberDraftEntry): void {
   );
 }
 
-/** 成员草稿里上移或下移一位。 */
+/** 按偏移量移动草稿成员。 */
 function shiftMember(index: number, offset: number): void {
   const target = index + offset;
   const next = [...memberDraft.value];
   const moved = next[index];
-  const swapped = next[target];
-  if (moved === undefined || swapped === undefined) {
-    return;
-  }
-  next[index] = swapped;
-  next[target] = moved;
+  if (!moved || !next[target]) return;
+  next.splice(index, 1);
+  next.splice(target, 0, moved);
   memberDraft.value = next;
 }
 
@@ -710,35 +606,6 @@ function resetMembers(): void {
   groupNotice.value = null;
 }
 
-/** 请用户确认删除预设，并先把影响算出来给他看。 */
-function askDeleteTag(tag: ProjectTag): void {
-  deletingTagId.value = tag.id;
-}
-
-/** 确认删除预设标签。 */
-async function confirmDeleteTag(): Promise<void> {
-  const tagId = deletingTagId.value;
-  if (tagId === '') {
-    return;
-  }
-  if (await props.lexicon.deleteTag(tagId)) {
-    deletingTagId.value = '';
-    if (editingTagId.value === tagId) {
-      cancelTagEdit();
-    }
-    if (memberDraft.value.some((entry) => entry.kind === 'tag' && entry.tagId === tagId)) {
-      memberDraft.value = memberDraft.value.filter(
-        (entry) => !(entry.kind === 'tag' && entry.tagId === tagId),
-      );
-    }
-  }
-}
-
-/** 取消删除预设标签。 */
-function cancelDeleteTag(): void {
-  deletingTagId.value = '';
-}
-
 /** 请用户确认删除快捷组。 */
 function askDelete(group: ProjectGroup): void {
   deletingGroupId.value = group.id;
@@ -764,6 +631,38 @@ async function confirmDelete(): Promise<void> {
 /** 取消删除快捷组。 */
 function cancelDelete(): void {
   deletingGroupId.value = '';
+}
+
+/** 仅响应本面板把手发起的拖动，成员与组分开处理。 */
+type SortKind = 'group' | 'member';
+const dragging = ref<{ kind: SortKind; index: number; target: number } | null>(null);
+
+function startSort(event: DragEvent, kind: SortKind, index: number): void {
+  if (!event.dataTransfer) return;
+  event.dataTransfer.effectAllowed = 'move';
+  event.dataTransfer.setData('application/x-tag-haven-sort', kind);
+  dragging.value = { kind, index, target: index };
+}
+
+/** 高亮目标行，跨多行时按插入位置移动，其他行保持相对顺序。 */
+function overSort(event: DragEvent, kind: SortKind, target: number): void {
+  if (dragging.value?.kind !== kind) return;
+  event.preventDefault();
+  dragging.value.target = target;
+}
+
+function dropSort(event: DragEvent, kind: SortKind, target: number): void {
+  const source = dragging.value;
+  if (source?.kind !== kind) return;
+  event.preventDefault();
+  dragging.value = null;
+  if (source.index === target || !canStage.value) return;
+  if (kind === 'member') {
+    shiftMember(source.index, target - source.index);
+  } else {
+    const group = props.groups[source.index];
+    if (group && canWrite.value) void props.lexicon.moveGroup(group.id, target);
+  }
 }
 
 /** 上移或下移一个快捷组。 */
@@ -953,142 +852,6 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
         </li>
       </ul>
 
-      <div class="tag-manager__saved">
-        <button
-          type="button"
-          class="tag-manager__saved-toggle"
-          :aria-expanded="savedExpanded"
-          :aria-controls="fieldId('saved-panel')"
-          @click="toggleSaved"
-        >
-          <AppIcon :name="savedExpanded ? 'chevron-down' : 'chevron-right'" :size="14" />
-          <span class="tag-manager__saved-title">{{ t('tagManager.savedPresets') }}</span>
-          <span class="tag-manager__badge">{{ tags.length }}</span>
-          <span class="tag-manager__saved-hint">
-            {{ savedExpanded ? t('tagManager.collapseSaved') : t('tagManager.expandSaved') }}
-          </span>
-        </button>
-
-        <section
-          v-if="editingTag"
-          ref="editorEl"
-          class="tag-manager__editor"
-          :aria-label="t('tagManager.editTagAria')"
-        >
-          <header class="tag-manager__editor-head">
-            <TagPill :name="editingTag.name" size="md" :interactive="false" />
-            <h4 class="tag-manager__editor-title">{{ t('tagManager.editTagTitle', { name: editingTag.name }) }}</h4>
-          </header>
-          <form class="tag-manager__editor-form" @submit.prevent="submitTagEdit">
-            <label class="tag-manager__label" :for="fieldId('edit-tag')">{{ t('tagManager.tagFieldsLabel') }}</label>
-            <div class="tag-manager__row">
-              <input
-                :id="fieldId('edit-tag')"
-                v-model="editingTagName"
-                class="th-input tag-manager__input"
-                type="text"
-                autocomplete="off"
-                spellcheck="false"
-                :aria-label="t('tagManager.renameTagAria', { name: editingTag.name })"
-              />
-              <button
-                type="submit"
-                class="th-btn th-btn--primary"
-                :disabled="!canWrite"
-              >
-                {{ t('tagManager.save') }}
-              </button>
-              <button type="button" class="th-btn th-btn--ghost" @click="cancelTagEdit">
-                {{ t('tagManager.cancel') }}
-              </button>
-            </div>
-            <TagPalette
-              :key="editingTag.id"
-              v-model="editingTagColor"
-              :name="editingTagName"
-              :disabled="!canWrite"
-            />
-            <p class="tag-manager__note">
-              {{ t('tagManager.savedNote') }}
-            </p>
-          </form>
-        </section>
-
-        <div
-          v-if="savedExpanded"
-          :id="fieldId('saved-panel')"
-          class="tag-manager__saved-body"
-        >
-          <p v-if="tags.length === 0" class="tag-manager__empty">{{ t('tagManager.noSavedTags') }}</p>
-          <ul v-else class="tag-manager__list">
-            <li
-              v-for="tag in tags"
-              :key="tag.id"
-              class="tag-manager__tag-row"
-              :class="{
-                'is-editing': editingTagId === tag.id,
-                'is-deleting': deletingTagId === tag.id,
-              }"
-            >
-              <div class="tag-manager__tag-main">
-                <TagPill
-                  :name="tag.name"
-                  size="md"
-                  :title="t('tagManager.clickEditTag', { name: tag.name })"
-                  @click="startTagEdit(tag)"
-                />
-                <span class="tag-manager__tag-count">{{ fileCountText(tag.id) }}</span>
-                <span class="tag-manager__actions">
-                  <button
-                    type="button"
-                    class="th-btn th-btn--sm th-btn--ghost"
-                    :aria-label="t('tagManager.editTagAriaNamed', { name: tag.name })"
-                    :aria-expanded="editingTagId === tag.id"
-                    @click="startTagEdit(tag)"
-                  >
-                    <AppIcon name="edit" :size="13" />
-                    <span>{{ t('tagManager.edit') }}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="th-btn th-btn--sm th-btn--ghost tag-manager__danger-btn"
-                    :aria-label="t('tagManager.deleteTagAria', { name: tag.name })"
-                    :aria-expanded="deletingTagId === tag.id"
-                    @click="askDeleteTag(tag)"
-                  >
-                    <AppIcon name="trash" :size="13" />
-                    <span>{{ t('tagManager.delete') }}</span>
-                  </button>
-                </span>
-              </div>
-              <div
-                v-if="deletingTagId === tag.id"
-                class="tag-manager__confirm"
-                role="group"
-                :aria-label="t('tagManager.confirmDeleteTagAria', { name: tag.name })"
-              >
-                <p class="tag-manager__confirm-title">{{ t('tagManager.confirmDeleteTagTitle', { name: tag.name }) }}</p>
-                <p class="tag-manager__confirm-text">
-                  {{ t('tagManager.confirmDeleteTagText', { impact: deleteImpactText }) }}
-                </p>
-                <div class="tag-manager__confirm-actions">
-                  <button
-                    type="button"
-                    class="th-btn th-btn--sm th-btn--danger"
-                    :disabled="!canWrite"
-                    @click="confirmDeleteTag"
-                  >
-                    {{ t('tagManager.confirmDelete') }}
-                  </button>
-                  <button type="button" class="th-btn th-btn--sm" @click="cancelDeleteTag">
-                    {{ t('tagManager.cancel') }}
-                  </button>
-                </div>
-              </div>
-            </li>
-          </ul>
-        </div>
-      </div>
     </section>
 
     <section class="tag-manager__panel" :aria-labelledby="fieldId('groups-title')">
@@ -1131,6 +894,9 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
           v-for="(group, index) in groups"
           :key="group.id"
           class="tag-manager__group"
+          @dragover="overSort($event, 'group', index)"
+          @drop="dropSort($event, 'group', index)"
+          :data-target="dragging?.kind === 'group' && dragging.target === index && dragging.index !== index"
           :class="{
             'is-editing': editingGroupId === group.id,
             'is-members-open': memberGroupId === group.id,
@@ -1159,11 +925,22 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
               </button>
             </form>
             <template v-else>
+              <span
+                class="tag-manager__grip"
+                :title="t('tagManager.dragSort')"
+                :draggable="canWrite"
+                @dragstart="startSort($event, 'group', index)"
+                @dragend="dragging = null"
+              ></span>
               <span class="tag-manager__group-order" aria-hidden="true">{{ index + 1 }}</span>
               <span class="tag-manager__group-icon" aria-hidden="true">
                 <AppIcon name="folder" :size="15" />
               </span>
               <span class="tag-manager__group-name" :title="group.name">{{ group.name }}</span>
+              <label class="tag-manager__visibility">
+                <input type="checkbox" :checked="!hiddenGroups.has(group.id)" @change="emit('toggleGroup', group.id)" />
+                {{ t('tagManager.visible') }}
+              </label>
               <span class="tag-manager__group-count">{{ t('tagManager.memberCount', { count: group.tagIds.length }) }}</span>
               <span class="tag-manager__actions">
                 <button
@@ -1263,7 +1040,17 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                   v-for="(entry, memberIndex) in memberDraft"
                   :key="memberEntryKey(entry)"
                   class="tag-manager__member"
+                  @dragover="overSort($event, 'member', memberIndex)"
+                  @drop="dropSort($event, 'member', memberIndex)"
+                  :data-target="dragging?.kind === 'member' && dragging.target === memberIndex && dragging.index !== memberIndex"
                 >
+                  <span
+                    class="tag-manager__grip"
+                    :title="t('tagManager.dragSort')"
+                    :draggable="canStage"
+                    @dragstart="startSort($event, 'member', memberIndex)"
+                    @dragend="dragging = null"
+                  ></span>
                   <span class="tag-manager__member-index" aria-hidden="true">{{ memberIndex + 1 }}</span>
                   <TagPill
                     v-if="entry.kind === 'tag'"
@@ -1280,6 +1067,16 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
                     <span class="tag-manager__draft-tag">{{ t('tagManager.stagedTag') }}</span>
                   </span>
                   <span class="tag-manager__member-actions">
+                    <button
+                      v-if="entry.kind === 'tag'"
+                      type="button"
+                      class="th-btn th-btn--sm th-btn--ghost"
+                      :disabled="!canStage"
+                      :aria-label="t('tagManager.editTagAriaNamed', { name: memberEntryName(entry) })"
+                      @click="emit('editTag', entry.tagId)"
+                    >
+                      <AppIcon name="edit" :size="13" /> {{ t('tagManager.edit') }}
+                    </button>
                     <button
                       type="button"
                       class="tag-manager__icon-btn"
@@ -2018,7 +1815,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
   }
 }
 
-/* ---------- 暂存区与折叠的已保存预设 ---------- */
+/* ---------- 暂存区 ---------- */
 
 .tag-manager__subhead {
   display: flex;
@@ -2150,60 +1947,27 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
   height: 28px;
 }
 
-/* ---------- 已保存预设：折叠区 ---------- */
-
-.tag-manager__saved {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 2px;
-  padding-top: 12px;
-  border-top: 1px dashed var(--th-border);
-}
-
-.tag-manager__saved-toggle {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  width: 100%;
-  min-width: 0;
-  padding: 7px 10px;
-  border: 1px solid var(--th-border);
-  border-radius: var(--th-radius-sm);
-  background: var(--th-surface);
-  color: var(--th-text);
-  font: inherit;
-  font-size: 12.5px;
-  text-align: start;
-  cursor: pointer;
-  transition:
-    border-color 0.12s ease,
-    background-color 0.12s ease;
-}
-
-.tag-manager__saved-toggle:hover {
-  border-color: var(--th-border-strong);
-  background: var(--th-surface-muted);
-}
-
-.tag-manager__saved-toggle .app-icon {
+.tag-manager__grip {
   flex: none;
+  width: 18px;
+  height: 24px;
   color: var(--th-text-muted);
+  background: radial-gradient(circle, currentColor 1.4px, transparent 1.6px) center / 6px 6px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+  background-origin: content-box;
+  cursor: grab;
 }
 
-.tag-manager__saved-title {
-  font-weight: 600;
-}
-
-.tag-manager__saved-hint {
-  margin-inline-start: auto;
-  color: var(--th-text-faint);
-  font-size: 11.5px;
-}
-
-.tag-manager__saved-body {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+.tag-manager__grip:active { cursor: grabbing; }
+.tag-manager [data-target="true"] { outline: 2px solid var(--th-accent); }
+.tag-manager__visibility {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--th-text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  accent-color: var(--th-accent);
 }
 </style>

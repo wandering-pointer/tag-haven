@@ -22,6 +22,7 @@ import {
   BROWSING_SORT_ORDER_LABELS,
   clampPage,
   isBrowsingSortBy,
+  nearbyPages,
   pageCountOf,
   pageSizeOptionsOf,
   visibleRange,
@@ -193,6 +194,10 @@ const totalPages = computed(() => pageCountOf(props.browsing.total, props.browsi
 /** 当前页码；越界时按有效范围显示。 */
 const currentPage = computed(() => clampPage(props.browsing.page, totalPages.value));
 
+/** 跳页输入只在提交时生效，切换页码后同步。 */
+const jumpPage = ref<number | string>(currentPage.value);
+watch(currentPage, (page) => { jumpPage.value = page; });
+
 /** 分页下拉可选的每页条数。 */
 const pageSizeOptions = computed(() => pageSizeOptionsOf(props.browsing.pageSize));
 
@@ -345,6 +350,7 @@ function goToPage(nextPage: number): void {
   if (target === props.browsing.page) {
     return;
   }
+  if (scrollEl.value) scrollEl.value.scrollTop = 0;
   emit('browse', { page: target });
 }
 
@@ -557,22 +563,37 @@ defineExpose({ revealActive });
           type="button"
           class="th-btn th-btn--sm file-list__page-btn"
           :disabled="props.busy || currentPage <= 1"
+          :aria-label="t('fileList.prev')"
           @click="goToPage(currentPage - 1)"
         >
           <AppIcon name="chevron-left" :size="13" />
-          {{ t('fileList.prev') }}
         </button>
-        <span class="file-list__page-info">{{ t('fileList.pageInfo', { page: currentPage, total: totalPages }) }}</span>
+        <button
+          v-for="page in nearbyPages(currentPage, totalPages)"
+          :key="page"
+          type="button"
+          class="th-btn th-btn--sm file-list__page-btn"
+          :class="{ 'th-btn--primary': page === currentPage }"
+          :aria-current="page === currentPage ? 'page' : undefined"
+          :disabled="props.busy"
+          @click="goToPage(page)"
+        >{{ page }}</button>
         <button
           type="button"
           class="th-btn th-btn--sm file-list__page-btn"
           :disabled="props.busy || currentPage >= totalPages"
+          :aria-label="t('fileList.next')"
           @click="goToPage(currentPage + 1)"
         >
-          {{ t('fileList.next') }}
           <AppIcon name="chevron-right" :size="13" />
         </button>
       </div>
+      <form class="file-list__field" @submit.prevent="goToPage(Number(jumpPage))">
+        <input v-model.number="jumpPage" class="file-list__select file-list__jump" type="number"
+          min="1" :max="totalPages" required :aria-label="t('fileList.jumpPage')" @focus="($event.target as HTMLInputElement).select()" />
+        <span class="file-list__page-info">/ {{ totalPages }}</span>
+        <button class="th-btn th-btn--sm" :disabled="props.busy">{{ t('fileList.jump') }}</button>
+      </form>
     </div>
   </section>
   <Teleport to="body">
@@ -643,7 +664,7 @@ defineExpose({ revealActive });
   min-height: 0;
   overflow-y: auto;
   overflow-anchor: none;
-  padding: 6px 10px 0;
+  padding: 0 10px;
   display: flex;
   flex-direction: column;
 }
@@ -658,7 +679,8 @@ defineExpose({ revealActive });
   align-items: center;
   justify-content: space-between;
   gap: 6px 10px;
-  padding: 4px 4px 8px;
+  margin-inline: -10px;
+  padding: 6px 14px;
   background: var(--th-surface);
 }
 
@@ -932,10 +954,6 @@ defineExpose({ revealActive });
 
 /* ---------- 网格视图 ---------- */
 
-.file-list--grid {
-  padding: 10px 12px 0;
-}
-
 .file-list--grid .file-list__items {
   display: grid;
   flex: none;
@@ -1075,8 +1093,18 @@ defineExpose({ revealActive });
 .file-list__page-nav {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-left: auto;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin-inline: auto;
+}
+
+.file-list__page-btn {
+  min-width: 26px;
+  padding-inline: 5px;
+}
+
+.file-list__jump {
+  width: 5em;
 }
 
 .file-list__page-info {

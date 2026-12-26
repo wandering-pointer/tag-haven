@@ -23,6 +23,7 @@ import {
   DEFAULT_BROWSING_PAGE_SIZE,
   DEFAULT_BROWSING_STATE,
   isBrowsingSortBy,
+  nearbyPages,
   pageCountOf,
   pageSizeOptionsOf,
   visibleRange,
@@ -90,6 +91,7 @@ describe('列表浏览：浏览状态与选项', () => {
       20,
       DEFAULT_BROWSING_PAGE_SIZE,
       100,
+      200,
     ]);
   });
 });
@@ -120,11 +122,19 @@ describe('列表浏览：页码换算', () => {
     assert.equal(clampPage(2, 0), 1);
   });
 
+  it('临近页码在首尾补足，短列表只展示实际页数', () => {
+    assert.deepEqual(nearbyPages(1, 1), [1]);
+    assert.deepEqual(nearbyPages(2, 3), [1, 2, 3]);
+    assert.deepEqual(nearbyPages(1, 10), [1, 2, 3, 4, 5]);
+    assert.deepEqual(nearbyPages(5, 10), [3, 4, 5, 6, 7]);
+    assert.deepEqual(nearbyPages(10, 10), [6, 7, 8, 9, 10]);
+  });
+
   it('每页条数选项在默认档位之外补上当前值', () => {
     assert.deepEqual(pageSizeOptionsOf(50), [...BROWSING_PAGE_SIZE_OPTIONS]);
-    assert.deepEqual(pageSizeOptionsOf(30), [20, 30, 50, 100]);
+    assert.deepEqual(pageSizeOptionsOf(30), [20, 30, 50, 100, 200]);
     assert.deepEqual(pageSizeOptionsOf(0), [...BROWSING_PAGE_SIZE_OPTIONS]);
-    assert.deepEqual(pageSizeOptionsOf(25), [20, 25, 50, 100]);
+    assert.deepEqual(pageSizeOptionsOf(25), [20, 25, 50, 100, 200]);
   });
 });
 

@@ -370,6 +370,10 @@ describe('标签管理：纯计算', () => {
     const ids = [GROUP_INBOX, GROUP_ARCHIVE];
     assert.deepEqual(movedGroupIds(ids, GROUP_ARCHIVE, 'up'), [GROUP_ARCHIVE, GROUP_INBOX]);
     assert.deepEqual(movedGroupIds(ids, GROUP_INBOX, 'down'), [GROUP_ARCHIVE, GROUP_INBOX]);
+    assert.deepEqual(movedGroupIds(['a', 'b', 'c'], 'a', 2), ['b', 'c', 'a']);
+    assert.deepEqual(movedGroupIds(['a', 'b', 'c'], 'c', 0), ['c', 'a', 'b']);
+    assert.equal(movedGroupIds(ids, GROUP_INBOX, 0), null);
+    assert.equal(movedGroupIds(ids, GROUP_INBOX, ids.length), null);
     assert.equal(movedGroupIds(ids, GROUP_INBOX, 'up'), null);
     assert.equal(movedGroupIds(ids, GROUP_ARCHIVE, 'down'), null);
     assert.equal(movedGroupIds(ids, 'group-missing', 'up'), null);

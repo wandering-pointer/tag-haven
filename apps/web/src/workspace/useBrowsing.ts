@@ -44,7 +44,7 @@ export const BROWSING_SORT_OPTIONS: ReadonlyArray<{ value: BrowsingSortBy; label
 export const DEFAULT_BROWSING_PAGE_SIZE = 50;
 
 /** 分页可选每页条数。 */
-export const BROWSING_PAGE_SIZE_OPTIONS: readonly number[] = [20, DEFAULT_BROWSING_PAGE_SIZE, 100];
+export const BROWSING_PAGE_SIZE_OPTIONS: readonly number[] = [20, DEFAULT_BROWSING_PAGE_SIZE, 100, 200];
 
 /** 排序方向的当前界面语言文案；读取时求值，切换语言后更新。 */
 export const BROWSING_SORT_ORDER_LABELS: Readonly<Record<BrowsingSortOrder, string>> = {
@@ -86,6 +86,14 @@ export function clampPage(page: number, totalPages: number): number {
   const safePages = Number.isFinite(totalPages) ? Math.max(1, Math.floor(totalPages)) : 1;
   const safePage = Number.isFinite(page) ? Math.floor(page) : 1;
   return Math.min(Math.max(1, safePage), safePages);
+}
+
+/** 页码窗口最多五项，接近首尾时向另一侧补足。 */
+const PAGE_WINDOW = 5;
+export function nearbyPages(page: number, totalPages: number): number[] {
+  const count = Math.min(totalPages, PAGE_WINDOW);
+  const first = Math.max(1, Math.min(page - Math.floor(count / 2), totalPages - count + 1));
+  return Array.from({ length: count }, (_, index) => first + index);
 }
 
 /** 分页下拉可选的每页条数；当前值不在默认档位里时补进列表，避免下拉显示为空。 */
