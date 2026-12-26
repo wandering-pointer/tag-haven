@@ -7,6 +7,7 @@
  * 不使用物理外键，所有查询与写入都显式限定 projectId。每次替换都在一个事务内完成，并推进索引代次。
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 
 import {
@@ -1048,79 +1049,164 @@ function projectionMatches(rows: RawProjectionRows, plan: ProjectionPlan): boole
   return true;
 }
 
+/** 同一业务键下的关联一起替换，避免组成员换序时违反唯一约束。 */
+function changedRows<T>(before: T[], after: T[], key: (row: T) => string) {
+  function group(rows: T[]) {
+    const groups = new Map<string, T[]>();
+    for (const row of rows) {
+      const id = key(row);
+      const list = groups.get(id);
+      if (list) list.push(row);
+      else groups.set(id, [row]);
+    }
+    return groups;
+  }
+  const previous = group(before);
+  const current = group(after);
+  const changed = new Set([...previous.keys(), ...current.keys()]);
+  for (const id of changed) {
+    if (isDeepStrictEqual(previous.get(id), current.get(id))) changed.delete(id);
+  }
+  return {
+    remove: [...changed].filter((id) => previous.has(id)),
+    insert: after.filter((row) => changed.has(key(row))),
+  };
+}
+
+/** 仅在同一项目的写前核对通过后计算差量。 */
+function projectionDelta(before: ProjectionPlan, after: ProjectionPlan) {
+  return {
+    spaces: changedRows(before.spaces, after.spaces, (row) => row.directoryKey),
+    files: changedRows(before.files, after.files, (row) => row.id),
+    tags: changedRows(before.tags, after.tags, (row) => row.id),
+    fileTags: changedRows(before.fileTags, after.fileTags, (row) => row.fileId),
+    groups: changedRows(before.groups, after.groups, (row) => row.id),
+    groupMembers: changedRows(before.groupMembers, after.groupMembers, (row) => row.groupId),
+  };
+}
+
+/** 为项目条件预留参数，限制单次 SQLite 删除的绑定变量数。 */
+const DELETE_BATCH_SIZE = 500;
+
+/** 批量删除有变化的旧记录，之后统一插入，允许唯一键互换。 */
+async function deleteBatches(keys: string[], remove: (batch: string[]) => Promise<unknown>) {
+  for (let start = 0; start < keys.length; start += DELETE_BATCH_SIZE) {
+    await remove(keys.slice(start, start + DELETE_BATCH_SIZE));
+  }
+}
+
 /**
  * 项目关系投影访问入口。调用方注入 PrismaClient，实例本身不保存连接状态；
  * 替换以单个事务完成，读取始终限定项目。
  */
 export class ProjectIndex {
   private readonly prisma: PrismaClient;
+  /** 同一只读快照可复用派生计划和检索记录。 */
+  private queryView?: {
+    snapshot: ProjectSnapshot;
+    plan: ProjectionPlan;
+    search: ProjectIndexSearchSnapshot;
+  };
+  /** 已核对的写入基线。 */
+  private baseline?: { plan: ProjectionPlan; generation: number };
 
   constructor(prisma: PrismaClient) {
     this.prisma = prisma;
   }
 
   /**
-   * 按项目整体替换投影：在同一事务内删除该项目旧投影、写入清单与文件的新投影，
+   * 默认完整重建；写前已核对时可在事务内仅替换变化的行，
    * 并把索引代次加一。任何身份、引用或比较键冲突都在写入前拒绝，事务失败时旧投影保持。
    */
-  async replace(snapshot: ProjectSnapshot): Promise<ProjectIndexReplaceResult> {
+  async replace(snapshot: ProjectSnapshot, incremental = false): Promise<ProjectIndexReplaceResult> {
     const projection = canonicalizeSnapshot(snapshot);
     const plan = buildProjectionPlan(projection);
     const { manifest } = plan;
     const projectId = manifest.projectId;
 
+    const base = this.baseline;
+    this.baseline = undefined;
+    this.queryView = undefined;
+    const delta = incremental && base?.plan.manifest.projectId === projectId
+      ? projectionDelta(base.plan, plan)
+      : undefined;
+
     try {
       return await this.prisma.$transaction(async (tx: Prisma.TransactionClient) => {
-      const existing = await tx.projectIndex.findUnique({ where: { id: projectId } });
-      const indexGeneration = existing === null ? 1 : existing.indexGeneration + 1;
+        const existing = await tx.projectIndex.findUnique({ where: { id: projectId } });
+        const indexGeneration = existing === null ? 1 : existing.indexGeneration + 1;
 
-      await deleteProjectProjection(tx, projectId);
+        const changes = delta && existing?.indexGeneration === base?.generation ? delta : null;
+        if (changes) {
+          await deleteBatches(changes.groupMembers.remove, (ids) =>
+            tx.groupMember.deleteMany({ where: { projectId, groupId: { in: ids } } }));
+          await deleteBatches(changes.fileTags.remove, (ids) =>
+            tx.fileTag.deleteMany({ where: { projectId, fileId: { in: ids } } }));
+          await deleteBatches(changes.groups.remove, (ids) =>
+            tx.tagGroup.deleteMany({ where: { projectId, id: { in: ids } } }));
+          await deleteBatches(changes.tags.remove, (ids) =>
+            tx.tagIndex.deleteMany({ where: { projectId, id: { in: ids } } }));
+          await deleteBatches(changes.files.remove, (ids) =>
+            tx.fileIndex.deleteMany({ where: { projectId, id: { in: ids } } }));
+          await deleteBatches(changes.spaces.remove, (keys) =>
+            tx.space.deleteMany({ where: { projectId, directoryKey: { in: keys } } }));
+        } else {
+          await deleteProjectProjection(tx, projectId);
+        }
+        const insert = changes ? {
+          spaces: changes.spaces.insert,
+          files: changes.files.insert,
+          tags: changes.tags.insert,
+          fileTags: changes.fileTags.insert,
+          groups: changes.groups.insert,
+          groupMembers: changes.groupMembers.insert,
+        } : plan;
 
-      await tx.space.createMany({
-        data: plan.spaces.map((space) => ({ id: randomUUID(), ...space })),
-      });
-      if (plan.files.length > 0) {
-        await tx.fileIndex.createMany({ data: plan.files });
-      }
-      if (plan.tags.length > 0) {
-        await tx.tagIndex.createMany({ data: plan.tags });
-      }
-      if (plan.fileTags.length > 0) {
-        await tx.fileTag.createMany({
-          data: plan.fileTags.map((pair) => ({ id: randomUUID(), ...pair })),
+        if (insert.spaces.length) await tx.space.createMany({
+          data: insert.spaces.map((space) => ({ id: randomUUID(), ...space })),
         });
-      }
-      if (plan.groups.length > 0) {
-        await tx.tagGroup.createMany({ data: plan.groups });
-      }
-      if (plan.groupMembers.length > 0) {
-        await tx.groupMember.createMany({
-          data: plan.groupMembers.map((member) => ({ id: randomUUID(), ...member })),
+        if (insert.files.length > 0) {
+          await tx.fileIndex.createMany({ data: insert.files });
+        }
+        if (insert.tags.length > 0) {
+          await tx.tagIndex.createMany({ data: insert.tags });
+        }
+        if (insert.fileTags.length > 0) {
+          await tx.fileTag.createMany({
+            data: insert.fileTags.map((pair) => ({ id: randomUUID(), ...pair })),
+          });
+        }
+        if (insert.groups.length > 0) {
+          await tx.tagGroup.createMany({ data: insert.groups });
+        }
+        if (insert.groupMembers.length > 0) {
+          await tx.groupMember.createMany({
+            data: insert.groupMembers.map((member) => ({ id: randomUUID(), ...member })),
+          });
+        }
+
+        const projectData = {
+          name: manifest.name,
+          formatVersion: manifest.formatVersion,
+          manifestRevision: manifest.revision,
+          indexGeneration,
+          manifestUpdatedAt: new Date(manifest.updatedAt),
+        };
+        await tx.projectIndex.upsert({
+          where: { id: projectId },
+          create: { id: projectId, ...projectData },
+          update: projectData,
         });
-      }
 
-      const projectData = {
-        name: manifest.name,
-        formatVersion: manifest.formatVersion,
-        manifestRevision: manifest.revision,
-        indexGeneration,
-        manifestUpdatedAt: new Date(manifest.updatedAt),
-      };
-      await tx.projectIndex.upsert({
-        where: { id: projectId },
-        create: { id: projectId, ...projectData },
-        update: projectData,
-      });
-
-      return {
-        projectId,
-        manifestRevision: manifest.revision,
-        indexGeneration,
-        fileCount: plan.files.length,
-        tagCount: plan.tags.length,
-        spaceCount: plan.spaces.length,
-        groupCount: plan.groups.length,
-      };
+        return {
+          projectId,
+          manifestRevision: manifest.revision,
+          indexGeneration,
+          fileCount: plan.files.length,
+          tagCount: plan.tags.length,
+          spaceCount: plan.spaces.length,
+          groupCount: plan.groups.length,
+        };
       });
     } catch (error) {
       if (error instanceof ProjectIndexError) {
@@ -1163,18 +1249,22 @@ export class ProjectIndex {
    * 不一致都判定为不可用，必须由调用方显式重建，不能继续用旧索引。
    * 项目没有投影时返回 null。
    */
-  async inspect(snapshot: ProjectSnapshot): Promise<ProjectIndexInspection | null> {
-    const plan = buildProjectionPlan(canonicalizeSnapshot(snapshot));
+  async inspect(snapshot: ProjectSnapshot, reuse = false): Promise<ProjectIndexInspection | null> {
+    // 只有服务私有的只读快照允许按引用复用。每次仍逐字段核对实际数据库。
+    const cached = reuse && this.queryView?.snapshot === snapshot ? this.queryView : undefined;
+    this.baseline = undefined;
+    this.queryView = undefined;
+    const plan = cached?.plan ?? buildProjectionPlan(canonicalizeSnapshot(snapshot));
     const rows = await readRawProjectionRows(this.prisma, plan.manifest.projectId);
-    if (rows === null) {
-      return null;
-    }
-    const indexed = toIndexSnapshot(rows);
-    return {
-      consistent: projectionMatches(rows, plan),
-      indexGeneration: indexed.project.indexGeneration,
-      searchSnapshot: toSearchSnapshot(indexed),
-    };
+    if (rows === null) return null;
+    const consistent = projectionMatches(rows, plan);
+    const indexGeneration = rows.project.indexGeneration;
+    const searchSnapshot = consistent && cached?.search.indexGeneration === indexGeneration
+      ? cached.search
+      : toSearchSnapshot(toIndexSnapshot(rows));
+    if (consistent && reuse) this.queryView = { snapshot, plan, search: searchSnapshot };
+    if (consistent && !reuse) this.baseline = { plan, generation: indexGeneration };
+    return { consistent, indexGeneration, searchSnapshot };
   }
 }
 

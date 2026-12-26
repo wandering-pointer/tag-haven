@@ -931,11 +931,19 @@ export class ProjectFiles {
   /** 清单文件磁盘原始内容的摘要，用于提交时判断外部修改。 */
   private manifestDigest = '';
 
+  /** 目录层串行操作的序号。 */
+  private snapshotEpoch = 0;
+
+  /** 供串行项目服务判断检索副本是否仍有效。 */
+  get epoch(): number {
+    return this.snapshotEpoch;
+  }
+
   /** 以文件标识为键的逐文件文档与磁盘摘要。 */
   private docs = new Map<string, DocRecord>();
 
   /** 缺少原件的文档标识（已排序）。 */
-  private missingIds: string[] = [];
+  private missingIds = new Set<string>();
 
   /** 原件目录下真实存在的子目录（相对路径、已排序），用于空间视图。 */
   private directories: string[] = [];
@@ -1044,6 +1052,17 @@ export class ProjectFiles {
     return this.buildSnapshot();
   }
 
+  /** 单文件操作仅复制目标文档，保留预览服务需要的项目归属与缺失信息。 */
+  snapshotForFile(fileId: string): ProjectSnapshot {
+    this.assertAccepting();
+    const record = this.docs.get(fileId);
+    return {
+      manifest: structuredClone(this.requireManifest()),
+      files: record ? [structuredClone(record.file)] : [],
+      missingIds: this.missingIds.has(fileId) ? [fileId] : [],
+    };
+  }
+
   /** 同步返回只读快照的深拷贝。 */
   get snapshot(): ProjectSnapshot {
     this.assertAccepting();
@@ -1108,7 +1127,7 @@ export class ProjectFiles {
         claimedPaths.add(record.file.relativePath);
       }
       const newPaths = [...tree.files].filter((relativePath) => !claimedPaths.has(relativePath)).sort();
-      this.missingIds = computeMissingIds(this.docs, tree.files);
+      this.missingIds = new Set(computeMissingIds(this.docs, tree.files));
       this.directories = tree.directories;
       return { newPaths, missingIds: [...this.missingIds] };
     });
@@ -1631,7 +1650,11 @@ export class ProjectFiles {
 
   /** 串行执行写操作并把任意异常归一为 ProjectFilesError。 */
   private exclusive<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(() => task());
+    const run = this.queue.then(() => {
+      // 即使队列操作中途失败，也不能再复用操作前的检索快照。
+      this.snapshotEpoch += 1;
+      return task();
+    });
     this.queue = run.then(
       () => undefined,
       () => undefined,
@@ -2280,7 +2303,7 @@ export class ProjectFiles {
     this.manifest = manifestInfo.manifest;
     this.manifestDigest = manifestInfo.digest;
     this.docs = docs;
-    this.missingIds = computeMissingIds(docs, tree.files);
+    this.missingIds = new Set(computeMissingIds(docs, tree.files));
     this.directories = tree.directories;
   }
 
@@ -2320,7 +2343,7 @@ export class ProjectFiles {
   /** 重新扫描原件目录并更新缺失原件标识与真实目录列表。 */
   private async refreshOriginalState(): Promise<void> {
     const tree = await this.scanOriginalTree();
-    this.missingIds = computeMissingIds(this.docs, tree.files);
+    this.missingIds = new Set(computeMissingIds(this.docs, tree.files));
     this.directories = tree.directories;
   }
 
@@ -2604,6 +2627,10 @@ export class ProjectFiles {
     await this.preflightTargets(targets);
     await this.publishTargets(targets);
 
+    // 清单、标签与备注不改变原件位置。新增或重绑定仍重新对账。
+    const pathsChanged = providedFiles?.some(
+      (file) => this.docs.get(file.fileId)?.file.relativePath !== file.relativePath,
+    );
     if (manifestChanged) {
       this.manifest = nextManifest;
       this.manifestDigest = sha256Hex(nextManifestContent);
@@ -2617,7 +2644,7 @@ export class ProjectFiles {
         });
       }
     }
-    await this.refreshOriginalState();
+    if (pathsChanged) await this.refreshOriginalState();
     return this.buildSnapshot();
   }
 

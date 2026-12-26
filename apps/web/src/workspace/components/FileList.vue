@@ -24,6 +24,7 @@ import {
   isBrowsingSortBy,
   pageCountOf,
   pageSizeOptionsOf,
+  visibleRange,
   type BrowsingMode,
   type BrowsingSortOrder,
   type BrowsingState,
@@ -244,9 +245,61 @@ function onRowClick(event: MouseEvent, fileId: string): void {
   emit('activate', fileId, event);
 }
 
+/** 选择集仅在选择变化时构造一次。 */
+const selectedSet = computed(() => new Set(props.selectedIds));
+
+/** 无限滚动按整行裁切，前后保留缓冲，网格列数以实际 CSS 布局为准。 */
+const listEl = ref<HTMLElement | null>(null);
+const viewportHeight = ref(0);
+const scrollTop = ref(0);
+const columns = ref(1);
+const stride = ref(0);
+
+/** 工具栏在滚动时吸顶，滚动量即被遮住的列表高度。 */
+function measureList(): void {
+  const list = listEl.value;
+  const container = scrollEl.value;
+  if (!list || !container) return;
+  const style = getComputedStyle(list);
+  columns.value = style.display === 'grid' ? style.gridTemplateColumns.split(' ').length : 1;
+  stride.value = parseFloat(style.getPropertyValue('--row-height')) + parseFloat(style.rowGap);
+  viewportHeight.value = container.clientHeight;
+  scrollTop.value = container.scrollTop;
+}
+
+watch([listEl, () => props.viewMode, isInfinite], (_, __, cleanup) => {
+  if (!listEl.value || !scrollEl.value || !isInfinite.value) return;
+  measureList();
+  const observer = new ResizeObserver(measureList);
+  observer.observe(scrollEl.value);
+  observer.observe(listEl.value);
+  window.addEventListener('resize', measureList);
+  cleanup(() => {
+    observer.disconnect();
+    window.removeEventListener('resize', measureList);
+  });
+}, { flush: 'post' });
+
+/** 用上下内边距保留总滚动高度，末行不足一整行时也按一行计算。 */
+const windowed = computed(() => {
+  const rows = props.rows;
+  const step = stride.value;
+  if (!isInfinite.value) return { rows, style: undefined };
+  // 首次布局先挂载容器，测得列数与行高后再创建可见文件组件。
+  if (!step) return { rows: [], style: undefined };
+  const range = visibleRange(rows.length, columns.value, step, scrollTop.value, viewportHeight.value);
+  return {
+    rows: rows.slice(range.start, range.end),
+    style: {
+      paddingTop: range.above + 'px',
+      paddingBottom: `calc(var(--bottom-space) + ${range.below}px)`,
+    },
+  };
+});
+
 /** 这一行是否被选中。 */
 function isSelected(fileId: string): boolean {
-  return props.selectedIds.includes(fileId);
+  return selectedSet.value.has(fileId);
 }
 
 /** 切换排序字段：回到第 1 页，方向保持不变。 */
@@ -321,6 +374,7 @@ function maybeRequestMore(): void {
 
 /** 滚动时检查是否该载入下一页。 */
 function onScroll(): void {
+  scrollTop.value = scrollEl.value?.scrollTop ?? 0;
   closeMenu();
   maybeRequestMore();
 }
@@ -456,9 +510,10 @@ watch(
       </slot>
     </div>
 
-    <ul v-else class="file-list__items">
+    <ul v-else ref="listEl" class="file-list__items" :class="{ 'is-windowed': isInfinite }"
+      :style="windowed.style">
       <li
-        v-for="row in props.rows"
+        v-for="row in windowed.rows"
         :key="row.id"
         class="file-item"
         :class="{
@@ -751,13 +806,32 @@ watch(
 
 /* ---------- 列表视图 ---------- */
 
+/* 固定行高为缺失提示、窄屏换行和双行网格标题留出空间。 */
+.file-list__items {
+  --bottom-space: 14px;
+  --row-height: 64px;
+}
+
+.file-list--grid .file-list__items {
+  --row-height: 268px;
+}
+
+.file-list__items.is-windowed {
+  overflow-anchor: none;
+}
+
+.file-list__items.is-windowed .file-item {
+  box-sizing: border-box;
+  height: var(--row-height);
+}
+
 .file-list--list .file-list__items {
   display: flex;
   flex: none;
   flex-direction: column;
   gap: 1px;
   margin: 0;
-  padding: 0 0 14px;
+  padding: 0 0 var(--bottom-space);
   list-style: none;
 }
 
@@ -908,7 +982,7 @@ watch(
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 196px), 1fr));
   gap: 10px;
   margin: 0;
-  padding: 0 0 14px;
+  padding: 0 0 var(--bottom-space);
   list-style: none;
 }
 
@@ -1044,6 +1118,10 @@ watch(
 
 /* 窄屏：列表行标签换到名称下方。 */
 @media (max-width: 760px) {
+  .file-list--list .file-list__items {
+    --row-height: 98px;
+  }
+
   .file-list--list .file-item {
     grid-template-columns: auto minmax(0, 1fr);
   }

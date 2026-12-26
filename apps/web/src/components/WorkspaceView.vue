@@ -440,10 +440,11 @@ function setViewMode(next: ViewMode): void {
 }
 
 /** 搜索框输入：写回查询文本。 */
-function onQueryInput(event: Event): void {
+function onQueryInput(event: Event, immediate = false): void {
   const target = event.target;
   if (target instanceof HTMLInputElement) {
-    active.value.queryText.value = target.value;
+    if (real.value) real.value.inputQuery(target.value, immediate);
+    else active.value.queryText.value = target.value;
   }
 }
 
@@ -747,7 +748,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', applyWidthLimits);
   bodyObserver?.disconnect();
   bodyObserver = null;
-  switcher.real.value?.disposePreview();
+  switcher.real.value?.invalidateSession();
 });
 </script>
 
@@ -816,7 +817,8 @@ onBeforeUnmount(() => {
             spellcheck="false"
             :placeholder="t('workspace.searchPlaceholder')"
             :aria-label="t('workspace.searchAria')"
-            @input="onQueryInput"
+            @input="onQueryInput($event)"
+            @keydown.enter="!$event.isComposing && onQueryInput($event, true)"
           />
           <button
             v-if="active.queryText.value || active.untagged.value"

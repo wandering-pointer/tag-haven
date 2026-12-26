@@ -909,7 +909,7 @@ function toResultItem(file: PreparedFile): SearchResultItem {
     fileId: file.fileId,
     relativePath: file.relativePath,
     updatedAt: file.updatedAt,
-    tagIds: file.tagIds,
+    tagIds: [...file.tagIds],
     previewable: file.previewable,
   };
 }
@@ -933,6 +933,15 @@ function buildQueryFingerprint(
   return fingerprint;
 }
 
+/** 每个项目服务最多保留一份预处理结果和最近一种排序，随快照引用失效。 */
+export interface SearchCache {
+  view?: {
+    snapshot: SearchSnapshot;
+    context: SearchContext;
+    result?: { key: string; matched: PreparedFile[]; positions: Map<string, number> };
+  };
+}
+
 /**
  * 在项目快照上执行条件树检索，返回一页结果与下一页锚点。
  *
@@ -944,7 +953,7 @@ function buildQueryFingerprint(
  * 更新时间降序解释。分页锚点必须与当前项目、查询条件、目录范围、无标签筛选、排序方式及索引代次
  * 一致，否则抛出 ANCHOR_MISMATCH。
  */
-export function searchFiles(snapshot: SearchSnapshot, request: SearchRequest): SearchPage {
+export function searchFiles(snapshot: SearchSnapshot, request: SearchRequest, cache?: SearchCache): SearchPage {
   if (!isRecord(snapshot)) {
     throw invalidSnapshot('快照必须是对象');
   }
@@ -988,25 +997,33 @@ export function searchFiles(snapshot: SearchSnapshot, request: SearchRequest): S
       : toDirectoryKey(spaceScope);
   const queryFingerprint = buildQueryFingerprint(query, spaceKey, untagged);
 
-  const { tagIdsByName, activeTagIds } = collectActiveTags(snapshot, request.projectId);
-  const files = prepareFiles(snapshot, request.projectId, activeTagIds, toDirectoryKey);
-  const allFileIds = new Set(files.map((file) => file.fileId));
-  const context: SearchContext = {
-    files,
-    allFileIds,
-    tagIdsByName,
-    fileIdsByTagId: buildFileIdsByTagId(files),
-    toDirectoryKey,
-  };
-
-  const matchedFileIds = query === null ? allFileIds : evaluateNode(query, context);
-  const matched = files.filter(
-    (file) =>
-      matchedFileIds.has(file.fileId) &&
-      isSameOrDescendantDirectory(file.directoryKey, spaceKey) &&
+  let view = cache?.view;
+  if (view?.snapshot !== snapshot || view.context.toDirectoryKey !== toDirectoryKey) {
+    const { tagIdsByName, activeTagIds } = collectActiveTags(snapshot, request.projectId);
+    const files = prepareFiles(snapshot, request.projectId, activeTagIds, toDirectoryKey);
+    const context: SearchContext = {
+      files,
+      allFileIds: new Set(files.map((file) => file.fileId)),
+      tagIdsByName,
+      fileIdsByTagId: buildFileIdsByTagId(files),
+      toDirectoryKey,
+    };
+    view = { snapshot, context };
+    if (cache) cache.view = view;
+  }
+  const key = JSON.stringify([queryFingerprint, sortBy, sortOrder]);
+  if (view.result?.key !== key) {
+    const { context } = view;
+    const ids = query === null ? context.allFileIds : evaluateNode(query, context);
+    const matched = context.files.filter((file) =>
+      ids.has(file.fileId) && isSameOrDescendantDirectory(file.directoryKey, spaceKey) &&
       (!untagged || file.tagIds.length === 0),
-  );
-  matched.sort((left, right) => comparePreparedFiles(left, right, sortBy, sortOrder));
+    );
+    matched.sort((left, right) => comparePreparedFiles(left, right, sortBy, sortOrder));
+    const positions = new Map(matched.map((file, index) => [file.fileId, index]));
+    view.result = { key, matched, positions };
+  }
+  const { matched, positions } = view.result;
 
   let startIndex = 0;
   if (anchor !== undefined) {
@@ -1022,10 +1039,8 @@ export function searchFiles(snapshot: SearchSnapshot, request: SearchRequest): S
     if (anchor.sortBy !== sortBy || anchor.sortOrder !== sortOrder) {
       throw anchorMismatch('排序方式已变化，请从第一页重新查询');
     }
-    const anchorIndex = matched.findIndex(
-      (file) => file.fileId === anchor.fileId && matchesAnchorValue(file, sortBy, anchor.sortValue),
-    );
-    if (anchorIndex === -1) {
+    const anchorIndex = positions.get(anchor.fileId);
+    if (anchorIndex === undefined || !matchesAnchorValue(matched[anchorIndex], sortBy, anchor.sortValue)) {
       throw anchorMismatch('翻页锚点不在当前结果中，请从第一页重新查询');
     }
     startIndex = anchorIndex + 1;

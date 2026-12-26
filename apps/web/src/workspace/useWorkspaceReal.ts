@@ -171,6 +171,8 @@ export interface LexiconController {
 
 /** 真实项目模式对外暴露的状态与操作。 */
 export interface RealWorkspace extends WorkspaceController {
+  /** 仅键入时延迟检索，回车立即提交。 */
+  inputQuery: (text: string, immediate?: boolean) => void;
   /** 连接阶段。 */
   phase: Ref<RealPhase>;
   /** 失败原因；`not-ready` 时是桌面端后端未就绪的说明。 */
@@ -414,6 +416,25 @@ export function useWorkspaceReal(): RealWorkspace {
   let sessionEpoch = 0;
   /** 查询请求序号：同一会话里后发的查询会让先发的响应失效。 */
   let querySerial = 0;
+  /** 键盘连续输入只发送末次有效查询。 */
+  const QUERY_DELAY_MS = 250;
+  let pendingText: string | undefined;
+  let queryTimer: ReturnType<typeof setTimeout> | undefined;
+  let queryAbort: AbortController | undefined;
+
+  /** 清除定时与在途请求，同时防止已到达的响应覆盖新查询。 */
+  function cancelQuery(): void {
+    clearTimeout(queryTimer);
+    queryTimer = undefined;
+    pendingText = undefined;
+    querySerial += 1;
+    if (queryAbort) {
+      queryAbort.abort();
+      queryAbort = undefined;
+      busy.value = false;
+    }
+  }
+
   /** 预览请求序号：同一文件后发的预览会让先发的响应失效。 */
   let previewSerial = 0;
   /** 文件写操作序号：同一会话里后发的写操作会让先发的写响应不再覆盖反馈或重跑查询。 */
@@ -422,7 +443,7 @@ export function useWorkspaceReal(): RealWorkspace {
   /** 作废所有在途响应；`clear` 为真时同时清空已载入的数据。 */
   function invalidate(clear: boolean): void {
     sessionEpoch += 1;
-    querySerial += 1;
+    cancelQuery();
     previewSerial += 1;
     busy.value = false;
     // 预览资源随会话一起回收：中止在途图片请求并释放对象 URL。
@@ -654,11 +675,14 @@ export function useWorkspaceReal(): RealWorkspace {
    * 发出时记下会话代次与请求序号，响应回来先核对再回写。
    */
   async function runQuery(append = false): Promise<void> {
+    if (append && queryTimer !== undefined) return;
+    cancelQuery();
     if (manifest.value === null || queryTree.value === undefined) {
       return;
     }
     const epoch = sessionEpoch;
-    querySerial += 1;
+    const controller = new AbortController();
+    queryAbort = controller;
     const serial = querySerial;
     busy.value = true;
     try {
@@ -672,7 +696,7 @@ export function useWorkspaceReal(): RealWorkspace {
         sortOrder: options.value.sortOrder,
         offset: options.value.mode === 'pages' ? (options.value.page - 1) * options.value.pageSize : undefined,
         anchor: append && nextAnchor.value !== null ? nextAnchor.value : undefined,
-      });
+      }, controller.signal);
       if (serial !== querySerial || epoch !== sessionEpoch) return;
       // 写入后最后一页可能已空，自动回到仍有数据的最后一页。
       const last = Math.max(1, Math.ceil(page.total / options.value.pageSize));
@@ -695,6 +719,7 @@ export function useWorkspaceReal(): RealWorkspace {
       if (append) nextAnchor.value = null;
     } finally {
       if (epoch === sessionEpoch && serial === querySerial) {
+        queryAbort = undefined;
         busy.value = false;
       }
     }
@@ -713,8 +738,15 @@ export function useWorkspaceReal(): RealWorkspace {
 
   watch(queryText, (text) => {
     options.value.page = 1;
+    const delay = pendingText === text && text.length > 0;
+    cancelQuery();
     parseQueryText(text);
-    void runQuery();
+    nextAnchor.value = null;
+    if (delay && queryTree.value !== undefined) {
+      queryTimer = setTimeout(() => void runQuery(), QUERY_DELAY_MS);
+    } else {
+      void runQuery();
+    }
   });
 
   watch(selectedSpace, () => {
@@ -1671,6 +1703,15 @@ export function useWorkspaceReal(): RealWorkspace {
 
   return {
     mode: 'real',
+    inputQuery(text, immediate = false) {
+      if (text !== queryText.value) {
+        pendingText = immediate ? undefined : text;
+        queryText.value = text;
+      } else if (immediate) {
+        pendingText = undefined;
+        if (queryTimer !== undefined) void runQuery();
+      }
+    },
     saveNote,
     addSpace,
     renameFile,

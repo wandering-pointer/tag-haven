@@ -71,6 +71,8 @@ async function settle(times = 6): Promise<void> {
 
 /** 一次被拦下的请求。 */
 interface PendingRequest {
+  /** 观察客户端是否实际中止过期请求。 */
+  signal?: InternalAxiosRequestConfig['signal'];
   /** 请求路径（不含基址）。 */
   path: string;
   /** 请求体。 */
@@ -145,6 +147,7 @@ function installFakeBackend(): FakeBackend {
     }
     return new Promise((resolvePromise, rejectPromise) => {
       pending.push({
+        signal: config.signal,
         path,
         body,
         client,
@@ -291,6 +294,37 @@ afterEach(() => {
 });
 
 describe('真实模式：迟到的查询响应', () => {
+  it('键入合并请求，回车立即查询，后续输入取消旧请求，离开时清理定时器', async (t) => {
+    const backend = installFakeBackend();
+    const real = useWorkspaceReal();
+    backend.replyNext(STATE_PATH, stateOf(PROJECT_A, '项目 A', []));
+    backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, []));
+    await real.connect(ROOT_A);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    real.inputQuery('甲');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    real.inputQuery('甲乙');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(backend.count(QUERY_PATH), 0);
+    real.inputQuery('甲乙', true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(backend.count(QUERY_PATH), 1);
+    const old = backend.peek(QUERY_PATH);
+    real.inputQuery('乙');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(old.signal?.aborted, true);
+    t.mock.timers.tick(300);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(backend.count(QUERY_PATH), 2);
+    real.inputQuery('丙');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    real.invalidateSession();
+    t.mock.timers.tick(300);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(backend.count(QUERY_PATH), 2);
+    for (const request of [...backend.pending]) release(backend, request, pageOf(PROJECT_A, []));
+  });
+
   it('先发的旧查询晚到时，不会覆盖后发的新查询结果', async () => {
     const backend = installFakeBackend();
     const real = useWorkspaceReal();

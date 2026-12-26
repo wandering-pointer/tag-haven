@@ -37,6 +37,7 @@ import {
 import {
   searchFiles,
   type SearchAnchor,
+  type SearchCache,
   type SearchResultItem,
   type SearchSortBy,
   type SearchSortOrder,
@@ -496,6 +497,14 @@ export class ProjectService {
   private readonly openPathWithSystem: (absolutePath: string) => Promise<void>;
   private owned?: PrismaClient;
   private index!: ProjectIndex;
+  /** 仅供查询使用，页面响应不暴露缓存的元数据引用。 */
+  private queryView?: {
+    epoch: number;
+    snapshot: ProjectSnapshot;
+    missing: Set<string>;
+    fileById: Map<string, ProjectSnapshot['files'][number]>;
+    cache: SearchCache;
+  };
   private files: ProjectFiles | null = null;
   private queue: Promise<void> = Promise.resolve();
 
@@ -587,9 +596,9 @@ export class ProjectService {
   }
 
   /** 读快照并把目录层异常转换为编排错误。 */
-  private snapshotOf(files: ProjectFiles): ProjectSnapshot {
+  private snapshotOf(files: ProjectFiles, fileId?: string): ProjectSnapshot {
     try {
-      return files.snapshot;
+      return fileId === undefined ? files.snapshot : files.snapshotForFile(fileId);
     } catch (error) {
       throw mapProjectFilesError(error);
     }
@@ -609,10 +618,10 @@ export class ProjectService {
    * 有效赋标、快捷组与组成员顺序都要匹配；任何遗漏或孤立关联都视为索引不可用。
    * 由 ProjectIndex.inspect 单次读取并比对，避免服务层重复读库或维护第二套比较规则。
    */
-  private async inspectIndex(snapshot: ProjectSnapshot): Promise<IndexCheck> {
+  private async inspectIndex(snapshot: ProjectSnapshot, reuse = false): Promise<IndexCheck> {
     let inspection;
     try {
-      inspection = await this.index.inspect(snapshot);
+      inspection = await this.index.inspect(snapshot, reuse);
     } catch (error) {
       if (error instanceof ProjectIndexError) {
         // 快照自身不合法属于内部异常，按索引不可用处理并交给重建流程暴露问题。
@@ -636,7 +645,7 @@ export class ProjectService {
     snapshot: ProjectSnapshot,
     purpose: 'write' | 'query',
   ): Promise<IndexCheck> {
-    const status = await this.inspectIndex(snapshot);
+    const status = await this.inspectIndex(snapshot, purpose === 'query');
     if (!status.indexReady) {
       const message =
         purpose === 'query' ? MESSAGE_INDEX_UNAVAILABLE_QUERY : MESSAGE_INDEX_UNAVAILABLE_WRITE;
@@ -645,10 +654,10 @@ export class ProjectService {
     return status;
   }
 
-  /** 按当前快照整体替换关系投影；失败只记日志并返回不可用状态，不回滚已提交 JSON。 */
-  private async tryReplaceIndex(snapshot: ProjectSnapshot): Promise<IndexStatus> {
+  /** 按当前快照同步关系投影；失败只记日志并返回不可用状态，不回滚已提交 JSON。 */
+  private async tryReplaceIndex(snapshot: ProjectSnapshot, incremental = false): Promise<IndexStatus> {
     try {
-      const result = await this.index.replace(snapshot);
+      const result = await this.index.replace(snapshot, incremental);
       return { indexReady: true, indexGeneration: result.indexGeneration };
     } catch (error) {
       this.logger?.error({ err: error }, '项目索引更新失败');
@@ -674,7 +683,7 @@ export class ProjectService {
       throw new ProjectError('PROJECT_NOT_INITIALIZED', MESSAGE_PROJECT_NOT_INITIALIZED, 409);
     }
     const result = await this.withFiles(() => files.commit(request));
-    const indexStatus = await this.tryReplaceIndex(result.snapshot);
+    const indexStatus = await this.tryReplaceIndex(result.snapshot, true);
     return { snapshot: result.snapshot, ...indexStatus };
   }
 
@@ -776,7 +785,7 @@ export class ProjectService {
         }),
       );
       const afterAdopt = this.snapshotOf(files);
-      await this.tryReplaceIndex(afterAdopt);
+      await this.tryReplaceIndex(afterAdopt, true);
       const state = await this.buildState(files);
       const missing = new Set(state.missingIds);
       return { state, file: toPublicFile(adopted, missing) };
@@ -804,7 +813,7 @@ export class ProjectService {
         }),
       );
       const afterAdopt = this.snapshotOf(files);
-      await this.tryReplaceIndex(afterAdopt);
+      await this.tryReplaceIndex(afterAdopt, true);
       return { state: await this.buildState(files) };
     });
   }
@@ -846,7 +855,7 @@ export class ProjectService {
         }),
       );
       const afterRebind = this.snapshotOf(files);
-      await this.tryReplaceIndex(afterRebind);
+      await this.tryReplaceIndex(afterRebind, true);
       return this.buildState(files);
     });
   }
@@ -1216,7 +1225,7 @@ export class ProjectService {
         };
       }
       const afterRename = this.snapshotOf(files);
-      const indexAfter = await this.tryReplaceIndex(afterRename);
+      const indexAfter = await this.tryReplaceIndex(afterRename, true);
       return {
         manifest: afterRename.manifest,
         manifestChanged: false,
@@ -1245,7 +1254,7 @@ export class ProjectService {
         files.deleteFile(fileId, { expectedRevision }),
       );
       const afterDelete = this.snapshotOf(files);
-      const indexStatus = await this.tryReplaceIndex(afterDelete);
+      const indexStatus = await this.tryReplaceIndex(afterDelete, true);
       return {
         manifest: afterDelete.manifest,
         manifestChanged: false,
@@ -1467,7 +1476,17 @@ export class ProjectService {
       if (body.untagged !== undefined && typeof body.untagged !== 'boolean') {
         throw invalidInput('无标签筛选必须为布尔值');
       }
-      const snapshot = this.snapshotOf(files);
+      if (this.queryView?.epoch !== files.epoch) {
+        const snapshot = this.snapshotOf(files);
+        this.queryView = {
+          epoch: files.epoch,
+          snapshot,
+          fileById: new Map(snapshot.files.map((file) => [file.fileId, file])),
+          missing: new Set(snapshot.missingIds),
+          cache: {},
+        };
+      }
+      const { snapshot, fileById, missing, cache } = this.queryView;
       const indexCheck = await this.requireIndexReady(snapshot, 'query');
       const projectId = snapshot.manifest.projectId;
       // 复用一致性核对同一次读取得到的检索快照，避免再读一次关系库。
@@ -1488,10 +1507,8 @@ export class ProjectService {
         offset: body.offset as number | undefined,
         sortBy: body.sortBy as SearchSortBy | undefined,
         sortOrder: body.sortOrder as SearchSortOrder | undefined,
-      });
+      }, cache);
 
-      const missing = new Set(snapshot.missingIds);
-      const fileById = new Map(snapshot.files.map((file) => [file.fileId, file]));
       const items: ProjectQueryItem[] = page.items.map((item: SearchResultItem) => {
         const file = fileById.get(item.fileId);
         return {
@@ -1530,7 +1547,7 @@ export class ProjectService {
       const files = await this.requireOpened();
       const fileId = readPathIdentifier(fileIdRaw, '文件标识');
       const maxBytes = readPreviewMaxBytes(maxBytesRaw);
-      const snapshot = this.snapshotOf(files);
+      const snapshot = this.snapshotOf(files, fileId);
       return previewTextFile({
         root: this.root,
         projectId: snapshot.manifest.projectId,
@@ -1550,7 +1567,7 @@ export class ProjectService {
       const files = await this.requireOpened();
       const fileId = readPathIdentifier(fileIdRaw, '文件标识');
       const maxBytes = readPreviewMaxBytes(maxBytesRaw);
-      const snapshot = this.snapshotOf(files);
+      const snapshot = this.snapshotOf(files, fileId);
       return previewImageFile({
         root: this.root,
         projectId: snapshot.manifest.projectId,
@@ -1570,7 +1587,7 @@ export class ProjectService {
     return this.enqueue(async () => {
       const files = await this.requireOpened();
       const fileId = readPathIdentifier(fileIdRaw, '文件标识');
-      const snapshot = this.snapshotOf(files);
+      const snapshot = this.snapshotOf(files, fileId);
       const target = await resolveProjectOriginal({
         root: this.root,
         projectId: snapshot.manifest.projectId,
@@ -1598,7 +1615,7 @@ export class ProjectService {
     return this.enqueue(async () => {
       const files = await this.requireOpened();
       const fileId = readPathIdentifier(fileIdRaw, '文件标识');
-      const snapshot = this.snapshotOf(files);
+      const snapshot = this.snapshotOf(files, fileId);
       const located = await resolveProjectOriginal({
         root: this.root,
         projectId: snapshot.manifest.projectId,
@@ -1613,6 +1630,7 @@ export class ProjectService {
   close(): Promise<void> {
     return this.enqueue(async () => {
       const files = this.files;
+      this.queryView = undefined;
       this.files = null;
       if (files !== null) {
         try {

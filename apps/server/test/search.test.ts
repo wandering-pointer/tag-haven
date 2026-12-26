@@ -928,3 +928,16 @@ test('untagged 为 true 时只保留无在用标签的文件，并与查询条�
   // 非布尔类型按参数错误拒绝。
   captureSearchError(() => run(null, { snapshot, untagged: 'yes' as never }), 'INVALID_QUERY');
 });
+
+test('分页缓存与独立计算一致，切换排序、目录和快照后不沿用旧结果', () => {
+  const cache = {};
+  const snapshot = snapshotA();
+  const request = { projectId: PROJECT_A, query: null, limit: 1 };
+  const first = searchFiles(snapshot, request, cache);
+  assert.ok(first.nextAnchor);
+  for (const change of [{ anchor: first.nextAnchor }, { sortBy: 'name' as const }, { space: 'docs' }]) {
+    const page = { ...request, ...change };
+    assert.deepEqual(searchFiles(snapshot, page, cache), searchFiles(snapshot, page));
+  }
+  assert.equal(searchFiles(snapshotA([]), request, cache).total, 0);
+});

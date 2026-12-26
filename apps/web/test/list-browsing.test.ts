@@ -25,6 +25,7 @@ import {
   isBrowsingSortBy,
   pageCountOf,
   pageSizeOptionsOf,
+  visibleRange,
 } from '../src/workspace/useBrowsing';
 import { setLocalePreference } from './test-languages';
 
@@ -165,5 +166,22 @@ describe('列表浏览：标签按实际宽度自适应', () => {
 
   it('只有一个标签且放不下时压缩为 +1', () => {
     assert.equal(fitTagCount([100], 90, TAG_GAP_PX, 20), 0);
+  });
+});
+
+describe('无限滚动窗口', () => {
+  it('长列表仅挂载视口与缓冲区，滚动高度保持不变', () => {
+    const range = visibleRange(50000, 1, 60, 6000, 600);
+    assert.ok(range.start < 100 && range.end > 110);
+    assert.ok(range.end - range.start < 30);
+    assert.equal(range.above + range.below + (range.end - range.start) * 60, 50000 * 60);
+  });
+
+  it('网格按整行裁切，缩短结果时保留最后一个不完整行', () => {
+    const range = visibleRange(101, 3, 200, 20000, 600);
+    assert.equal(range.start % 3, 0);
+    assert.equal(range.end, 101);
+    assert.equal(range.below, 0);
+    assert.ok(range.start < range.end);
   });
 });

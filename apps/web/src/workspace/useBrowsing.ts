@@ -99,3 +99,25 @@ export function pageSizeOptionsOf(currentPageSize: number): number[] {
   }
   return [...BROWSING_PAGE_SIZE_OPTIONS, size].sort((left, right) => left - right);
 }
+
+/** 视口上下额外挂载的行数，滚动时提前准备缩略图。 */
+const BUFFER_ROWS = 5;
+
+/** 按整行截取无限列表，网格末行不足一行仍保留高度。 */
+export function visibleRange(
+  length: number,
+  columns: number,
+  step: number,
+  top: number,
+  height: number,
+) {
+  const count = Math.ceil(length / columns);
+  const first = Math.max(0, Math.min(count - 1, Math.floor(top / step)) - BUFFER_ROWS);
+  const end = Math.min(count, Math.ceil((Math.max(0, top) + height) / step) + BUFFER_ROWS);
+  return {
+    start: first * columns,
+    end: Math.min(length, end * columns),
+    above: first * step,
+    below: (count - end) * step,
+  };
+}

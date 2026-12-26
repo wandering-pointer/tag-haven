@@ -2087,3 +2087,24 @@ test('恢复记录里的磁盘操作必须路径合法、同目录且与受管�
   assert.equal((await opened.read()).files.length, 1);
   await opened.close();
 });
+
+test('单文件快照隔离变更，纯标签提交不重新扫描无关目录', async (t) => {
+  const root = path.join(await createTempRoot(t), 'project');
+  const project = await ProjectFiles.initialize(root, { name: '示例项目', projectId: PROJECT_ID });
+  t.after(() => project.close());
+  for (const name of ['a.txt', 'b.txt']) {
+    await fs.writeFile(path.join(root, 'files', name), name);
+    await project.adoptFile(name, { confirm: true });
+  }
+  const [first, second] = project.snapshot.files;
+  const single = project.snapshotForFile(first.fileId);
+  assert.deepEqual(single.files, [first]);
+  single.files[0].tags.push('临时');
+  assert.deepEqual(project.snapshotForFile(first.fileId).files, [first]);
+  await fs.rename(path.join(root, 'files', 'b.txt'), path.join(root, 'files', 'moved.txt'));
+  await project.commit({ files: [{ ...first, revision: first.revision + 1, tags: ['新标签'] }] });
+  assert.deepEqual(project.snapshotForFile(second.fileId).missingIds, []);
+  await project.refresh();
+  assert.deepEqual(project.snapshotForFile(second.fileId).missingIds, [second.fileId]);
+  assert.deepEqual(project.snapshotForFile(first.fileId).missingIds, []);
+});

@@ -1067,3 +1067,25 @@ test('inspect 识别检索字段变化、缺失关联与孤立关联', async (t)
   );
   assert.equal((await index.inspect(snapshot))?.consistent, true);
 });
+
+test('增量同步保留未变化的关联，缓存命中仍能发现同代篡改', async (t) => {
+  const { prisma } = await createTestDatabase(t);
+  const index = new ProjectIndex(prisma);
+  const snapshot = consistencySnapshot();
+  await index.replace(snapshot);
+  const where = { projectId: PROJECT_ID, fileId: FILE_B };
+  const original = await prisma.fileTag.findMany({ where });
+  assert.equal(original.length, 1);
+  assert.ok((await index.inspect(snapshot))?.consistent);
+  const next = structuredClone(snapshot);
+  next.files[0].tags = ['新标签'];
+  next.files[0].revision += 1;
+  await index.replace(next, true);
+  assert.deepEqual(await prisma.fileTag.findMany({ where }), original);
+  const first = await index.inspect(next, true);
+  assert.ok(first?.consistent);
+  assert.equal(first.indexGeneration, 2);
+  assert.equal((await index.inspect(next, true))?.searchSnapshot, first.searchSnapshot);
+  await prisma.fileTag.deleteMany({ where });
+  assert.equal((await index.inspect(next, true))?.consistent, false);
+});

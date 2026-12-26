@@ -514,9 +514,10 @@ export interface QueryRequest {
 export function queryProject(
   projectRoot: string | null,
   request: QueryRequest,
+  signal?: AbortSignal,
 ): Promise<ProjectQueryResponse> {
   return send<ProjectQueryResponse>(
-    { method: 'POST', url: `${PROJECT_PREFIX}/query`, data: request },
+    { method: 'POST', url: `${PROJECT_PREFIX}/query`, data: request, ...(signal ? { signal } : {}) },
     projectRoot,
   );
 }
