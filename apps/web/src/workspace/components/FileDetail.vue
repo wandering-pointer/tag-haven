@@ -481,7 +481,7 @@ function reorderClass(name: string): Record<string, boolean> {
         </button>
       </header>
 
-      <section class="detail__preview" :aria-label="t('workspace.previewAria')">
+      <section class="detail__preview" data-tutorial="preview" :aria-label="t('workspace.previewAria')">
         <div class="detail__section-head">
           <h3>{{ t('detail.preview.title') }}</h3>
           <span v-if="props.preview.kind === 'ready' && props.preview.truncated" class="detail__hint">
@@ -560,7 +560,7 @@ function reorderClass(name: string): Record<string, boolean> {
           <span v-if="props.busy" class="detail__hint">{{ t('detail.saving') }}</span>
         </div>
 
-        <form class="detail__tag-form" @submit.prevent="onSubmitAdd">
+        <form class="detail__tag-form" data-tutorial="tag" @submit.prevent="onSubmitAdd">
           <input
             v-model="quickInput"
             class="th-input detail__tag-input"

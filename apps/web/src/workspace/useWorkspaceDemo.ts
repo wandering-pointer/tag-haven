@@ -10,7 +10,8 @@
 
 import { computed, ref, watch } from 'vue';
 import type { ProjectManifest, PublicFile } from '../api/project';
-import { createDemoProject, getDemoPreviewText } from './demoData';
+import { demoLexicon } from './demoLexicon';
+import { createDemoProject, getDemoPreviewText, ICON_ID, ICON_URL } from './demoData';
 import { DEFAULT_BROWSING_STATE, type BrowsingState } from './useBrowsing';
 import { filterFileIds } from './filter';
 import {
@@ -159,8 +160,14 @@ function toOutcome(
   return { ok: true, message: t('batchOutcome.added', { count: changedCount, label, suffix }) };
 }
 
-/** 创建一份独立的内存示例状态。 */
-export function useWorkspaceDemo(): WorkspaceController {
+/** 示例工作台只接受已有文件标识，不接收系统文件。 */
+export interface DemoWorkspace extends WorkspaceController {
+  lexicon: ReturnType<typeof demoLexicon>;
+  moveFiles: (ids: string[], directory: string) => string | undefined;
+}
+
+/** 每次进入示例都创建单独的文件集合与词典。 */
+export function useWorkspaceDemo(): DemoWorkspace {
   const initial = createDemoProject();
   const manifest = ref<ProjectManifest>(initial.manifest);
   /** 示例里就地新建预设标签时的序号，用来生成不与现有标识冲突的标识。 */
@@ -266,6 +273,9 @@ export function useWorkspaceDemo(): WorkspaceController {
     if (fileId === null) {
       return { kind: 'none' };
     }
+    if (fileId === ICON_ID) {
+      return { kind: 'image', objectUrl: ICON_URL, mimeType: 'image/svg+xml' };
+    }
     const text = getDemoPreviewText(fileId);
     return text === null
       ? { kind: 'failed', message: t('common.previewUnsupported') }
@@ -368,6 +378,39 @@ export function useWorkspaceDemo(): WorkspaceController {
 
   return {
     mode: 'demo',
+    lexicon: demoLexicon(manifest, files, feedback),
+    /** 只接收示例文件标识，移动前检查整组选中文件是否重名。 */
+    moveFiles(ids, directory) {
+      if (directory && !allSpaces.value.includes(directory)) return;
+      const moving = new Set(ids);
+      const paths = new Set(files.value.filter((file) => !moving.has(file.fileId))
+        .map((file) => normalizeText(file.relativePath)));
+      const replacements = new Map<string, string>();
+      for (const id of moving) {
+        const file = files.value.find((item) => item.fileId === id);
+        if (!file?.present) return;
+        const name = fileNameOf(file.relativePath);
+        const path = directory ? directory + '/' + name : name;
+        if (paths.has(normalizeText(path))) {
+          feedback.value = { ok: false, message: t('common.renameConflict') };
+          return;
+        }
+        paths.add(normalizeText(path));
+        replacements.set(id, path);
+      }
+      if (!ids.length) return;
+      const updatedAt = new Date().toISOString();
+      files.value = files.value.map((file) => {
+        const relativePath = replacements.get(file.fileId);
+        return relativePath ? { ...file, relativePath, updatedAt, revision: file.revision + 1 } : file;
+      });
+      queryFiles.value = files.value;
+      selectedSpace.value = directory;
+      selectedIds.value = [...moving];
+      activeFileId.value = ids[0];
+      feedback.value = { ok: true, message: t('real.transferred', { count: moving.size }) };
+      return ids[0];
+    },
     browsing: computed(() => ({ ...options.value, total: matches.value.length })),
     browse(patch) {
       queryFiles.value = files.value;

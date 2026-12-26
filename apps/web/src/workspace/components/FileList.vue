@@ -31,6 +31,7 @@ import {
   type BrowsingState,
 } from '../useBrowsing';
 import FileTagList from './FileTagList.vue';
+import { ICON_ID, ICON_URL } from '../demoData';
 import FileThumbnail from './FileThumbnail.vue';
 
 const props = defineProps<{
@@ -518,7 +519,7 @@ defineExpose({ revealActive });
         v-for="row in windowed.rows"
         :key="row.id"
         class="file-item"
-        :draggable="allowTransfer && row.present && !busy"
+        :draggable="(!realProject || allowTransfer) && row.present && !busy"
         @dragstart="startMove($event, row.id)"
         @dragend="endMove"
         :class="{
@@ -547,10 +548,11 @@ defineExpose({ revealActive });
         <button
           type="button"
           class="file-item__main"
+          :data-file-id="row.id"
           :aria-current="row.id === props.activeFileId ? 'true' : undefined"
           :title="row.name"
         >
-          <FileThumbnail :key="thumbnailEpoch" :row="row" :enabled="realProject && row.present" :grid="viewMode === 'grid'" />
+          <FileThumbnail :sample="!realProject && row.id === ICON_ID ? ICON_URL : undefined" :key="thumbnailEpoch" :row="row" :enabled="realProject && row.present" :grid="viewMode === 'grid'" />
           <span class="file-item__info">
             <span class="file-item__name">{{ row.name }}</span>
             <span class="file-item__meta">

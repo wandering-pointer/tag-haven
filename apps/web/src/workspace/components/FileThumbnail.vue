@@ -5,7 +5,7 @@ import type { FileRowItem } from '../types';
 import FileTypeIcon from './FileTypeIcon.vue';
 import { enqueueThumbnail } from '../thumbnailQueue';
 
-const props = defineProps<{ row: FileRowItem; enabled: boolean; grid: boolean }>();
+const props = defineProps<{ row: FileRowItem; sample?: string; enabled: boolean; grid: boolean }>();
 /** 图像和视频以外的文件不占用桌面解码队列。 */
 const MEDIA = /\.(?:jpe?g|jpe|jfif|png|apng|gif|webp|avif|bmp|ico|heic|heif|tiff?|mp4|m4v|mov|mkv|avi|webm|wmv|flv|3gp|mpe?g)$/i;
 const holder = ref<HTMLElement>();
@@ -33,7 +33,7 @@ watch([visible, () => props.enabled, () => props.row.id, () => props.row.name, (
 
 <template>
   <span ref="holder" class="thumb" :class="{ 'thumb--grid': grid }">
-    <img v-if="source" :src="source" alt="" draggable="false" @error="source = ''" />
+    <img v-if="sample || source" :src="sample || source" alt="" draggable="false" @error="source = ''" />
     <FileTypeIcon v-else :file-name="row.name" :size="grid ? 'lg' : 'md'" />
   </span>
 </template>

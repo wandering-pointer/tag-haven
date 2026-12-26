@@ -271,7 +271,7 @@ onBeforeUnmount(() => {
         <li
           v-for="entry in groups"
           :key="entry.group.id"
-          class="tag-panel__group"
+          class="tag-panel__group" :data-group-id="entry.group.id"
           :class="{ 'is-drop-target': entry.group.id === dropGroupId }"
           @dragover="onGroupDragOver($event, entry.group.id)"
           @dragleave="onGroupDragLeave($event, entry.group.id)"
@@ -341,7 +341,7 @@ onBeforeUnmount(() => {
           </form>
 
           <ul v-if="!isCollapsed(entry.group.id)" class="tag-panel__group-tags">
-            <li v-for="tag in entry.tags" :key="tag.id" class="tag-row">
+            <li v-for="tag in entry.tags" :key="tag.id" class="tag-row" :data-preset-id="tag.id">
               <TagPill
                 :name="tag.name"
                 :count="countOf(tag.name)"
@@ -432,6 +432,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="tag-row__filter"
+              :data-filter-tag="entry.name"
               :class="{ 'is-active': isTagActive(entry.name) }"
               :disabled="busy"
               :title="t('tagPanel.filterTitle', { name: entry.name })"
@@ -739,6 +740,21 @@ onBeforeUnmount(() => {
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.12s ease;
+}
+
+/* 教程期间将目标放大镜固定在对应标签旁，避免浮层盖住上一行。 */
+.tag-row__actions:has([data-guided]) {
+  position: static;
+  margin-left: 4px;
+  opacity: 1;
+  pointer-events: auto;
+  transition: none;
+}
+.tag-row__actions:has([data-guided]) .tag-row__assign {
+  display: none;
+}
+.tag-row__filter[data-guided] {
+  color: var(--th-accent-strong);
 }
 
 .tag-row:hover .tag-row__actions,

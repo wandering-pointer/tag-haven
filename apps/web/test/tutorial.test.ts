@@ -1,0 +1,111 @@
+/** 教程推进、跳过与示例会话隔离。界面定位另由实际窗口验证。 */
+import assert from 'node:assert/strict';
+import { it } from 'node:test';
+import { nextTick } from 'vue';
+import { setLocalePreference } from './test-languages';
+import { IMPORTANT_ID, MEETING_ID, ICON_ID, REPORT_FOLDER } from '../src/workspace/demoData';
+import { useWorkspace } from '../src/workspace/useWorkspace';
+import { useTutorial } from '../src/workspace/useTutorial';
+
+setLocalePreference('zh-CN');
+
+it('介绍手动推进，选错文件、赋错标签或筛错条件时不会完成任务', async () => {
+  const app = useWorkspace();
+  app.enterDemo();
+  const demo = app.demo.value!;
+  const guide = app.tutorial.value!;
+  const step = () => guide.step.value;
+  assert.equal(step(), 'welcome');
+  guide.next();
+  guide.next();
+  demo.setActiveFile(ICON_ID);
+  await nextTick();
+  assert.equal(step(), 'select');
+  assert.deepEqual(demo.preview.value, {
+    kind: 'image', objectUrl: '/app-icon.svg', mimeType: 'image/svg+xml',
+  });
+  demo.setActiveFile(MEETING_ID);
+  await nextTick();
+  assert.equal(step(), 'preview');
+  guide.next();
+  await demo.applyNames(['其他'], 'append', [MEETING_ID]);
+  await nextTick();
+  assert.equal(step(), 'assign');
+  assert.equal(guide.wrongTag.value, true);
+  await demo.applyNames([guide.tag], 'append', [MEETING_ID]);
+  await nextTick();
+  assert.equal(step(), 'filter');
+  demo.filterByTag('重要');
+  await nextTick();
+  assert.equal(step(), 'filter');
+  demo.filterByTag(guide.tag);
+  await nextTick();
+  assert.equal(step(), 'clear');
+  assert.deepEqual(demo.rows.value.map((row) => row.id), [MEETING_ID]);
+  demo.queryText.value = '';
+  await nextTick();
+  assert.equal(step(), 'dragTag');
+  demo.dropOnFile(MEETING_ID, { kind: 'tag', tagId: IMPORTANT_ID });
+  await nextTick();
+  assert.equal(step(), 'dragFile');
+  assert.equal(demo.moveFiles([MEETING_ID], REPORT_FOLDER), MEETING_ID);
+  await nextTick();
+  assert.equal(demo.activeFile.value?.space, REPORT_FOLDER);
+  assert.ok(demo.activeFileTags.value.some((item) => item.name === guide.tag));
+  assert.equal(step(), 'edit');
+  await demo.lexicon.renameTag(IMPORTANT_ID, '会议重点');
+  guide.savedTag();
+  assert.equal(step(), 'manage');
+  guide.openManager();
+  assert.equal(step(), 'createGroup');
+  await demo.lexicon.createGroup('会议跟进');
+  await nextTick();
+  assert.equal(step(), 'dragGroup');
+  guide.demonstrate();
+  await nextTick();
+  assert.deepEqual(guide.newGroup.value?.tagIds, [IMPORTANT_ID]);
+  assert.equal(step(), 'scan');
+  guide.finishScan();
+  assert.equal(step(), 'done');
+  guide.skip();
+  assert.equal(step(), 'free');
+  assert.ok(demo.usedTags.value.some((item) => item.name === guide.tag));
+  app.enterReal();
+  app.enterDemo();
+  const fresh = app.demo.value!;
+  fresh.setActiveFile(MEETING_ID);
+  assert.equal(fresh.activeFile.value?.space, '');
+  assert.ok(!fresh.lexicon.groups.value.some((group) => group.name === '会议跟进'));
+  assert.ok(!fresh.lexicon.tags.value.some((item) => item.name === '会议重点'));
+  app.enterReal();
+});
+
+it('跳过保留本次操作，重开与退出再进入都重建示例', async () => {
+  const app = useWorkspace();
+  app.enterDemo();
+  for (const exit of [false, true]) {
+    const demo = app.demo.value!;
+    const guide = useTutorial(demo);
+    guide.next();
+    guide.skip();
+    demo.setActiveFile(MEETING_ID);
+    await demo.applyNames([guide.tag], 'append', [MEETING_ID]);
+    await demo.saveNote(MEETING_ID, '临时备注');
+    demo.filterByTag(guide.tag);
+    demo.tagDraft.value = '草稿';
+    await nextTick();
+    assert.equal(guide.step.value, 'free');
+    assert.equal(demo.visibleCount.value, 1);
+    if (exit) app.enterReal();
+    app.enterDemo();
+    const fresh = app.demo.value!;
+    assert.notEqual(fresh, demo);
+    assert.equal(useTutorial(fresh).step.value, 'welcome');
+    assert.equal(fresh.queryText.value, '');
+    assert.equal(fresh.tagDraft.value, '');
+    assert.equal(fresh.usedTags.value.some((item) => item.name === guide.tag), false);
+    fresh.setActiveFile(MEETING_ID);
+    assert.notEqual(fresh.activeFile.value?.note, '临时备注');
+  }
+  app.enterReal();
+});

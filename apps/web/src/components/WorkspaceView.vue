@@ -20,7 +20,9 @@ import MaintenanceDialog from './MaintenanceDialog.vue';
 import ProjectPicker from './ProjectPicker.vue';
 import { closeProjectDirectory } from '../api/recent';
 import { t } from '../i18n';
-import { demoNoticeSuffix, demoNoticeText } from '../workspace/constants';
+import DemoMaintenance from '../workspace/components/DemoMaintenance.vue';
+import TutorialGuide from '../workspace/components/TutorialGuide.vue';
+import { demoNoticeSuffix } from '../workspace/constants';
 import { type FileDrop, getDragPayload, takeDragPayload, type DragPayload } from '../workspace/dragState';
 import {
   clampPreviewWidth,
@@ -151,8 +153,10 @@ const isReady = computed(() => mode.value === 'demo' || phase.value === 'ready')
 /** 是否显示项目选择页。 */
 const showPicker = computed(() => mode.value === 'real' && phase.value !== 'ready');
 
-/** 真实模式的标签与常用组管理；示例模式没有这一块，保持独立。 */
-const lexicon = computed(() => real.value?.lexicon ?? null);
+/** 标签管理与拖放始终使用当前会话对应的控制器。 */
+const demo = switcher.demo;
+const tutorial = switcher.tutorial;
+const lexicon = computed(() => real.value?.lexicon ?? demo.value?.lexicon);
 
 /** 真实模式里原件缺失的文件；示例模式没有这一块。 */
 const missingFiles = computed(() => real.value?.missingFiles.value ?? []);
@@ -230,6 +234,18 @@ const crumbs = computed<SpaceCrumb[]>(() => {
 
 /** 当前视图模式；默认列表。 */
 const viewMode = ref<ViewMode>(readViewMode());
+/** 重建工作台子组件，丢弃目录展开状态、输入草稿和滚动位置。 */
+const demoSession = ref(0);
+function startTutorial(): void {
+  clearTagDrafts();
+  queryOpen.value = false;
+  selectionAnchor.value = null;
+  pendingReveal.value = null;
+  hiddenGroups.value = new Set();
+  viewMode.value = 'list';
+  demoSession.value++;
+  switcher.enterDemo();
+}
 
 /** 高级查询面板是否展开。 */
 const queryOpen = ref(false);
@@ -261,6 +277,7 @@ function toggleGroup(id: string): void {
   const hidden = hiddenGroups.value;
   if (hidden.has(id)) hidden.delete(id);
   else hidden.add(id);
+  if (mode.value === 'demo') return;
   try {
     localStorage.setItem(HIDDEN_GROUPS_KEY, JSON.stringify([...hidden]));
   } catch {
@@ -288,6 +305,17 @@ function onEditTag(name: string): void {
 
 /** 项目维护弹窗是否打开。 */
 const maintenanceOpen = ref(false);
+
+/** 在弹窗任务与工作台拖动之间切换，目录展开只用于移动练习。 */
+watch(() => tutorial.value?.step.value, (step) => {
+  if (step === 'dragTag') onClearSelection();
+  if (step === 'dragFile') spaceTree.value?.reveal('');
+  if (step === 'dragGroup' || step === 'free') managerOpen.value = false;
+  if (step === 'free') {
+    editingTagId.value = '';
+    maintenanceOpen.value = false;
+  }
+});
 
 /** Shift 连选的锚点文件标识。 */
 const selectionAnchor = ref<string | null>(null);
@@ -477,7 +505,7 @@ watch(showPicker, (picker) => {
 /** 切换视图模式并记住偏好。 */
 function setViewMode(next: ViewMode): void {
   viewMode.value = next;
-  writeViewMode(next);
+  if (mode.value === 'real') writeViewMode(next);
 }
 
 /** 搜索框输入：写回查询文本。 */
@@ -507,10 +535,12 @@ const fileList = ref<InstanceType<typeof FileList>>();
 const pendingReveal = ref<string | null>(null);
 /** 文件列表使用当前目录，树节点使用松手时的路径。 */
 async function transferFiles(payload: FileDrop, path = active.value.selectedSpace.value ?? ''): Promise<void> {
-  const current = real.value;
-  if (!current || current.busy.value) return;
-  const id = await current.transferFiles(payload, path);
-  if (!id || current !== real.value) return;
+  const current = active.value;
+  if (current.busy.value) return;
+  const id = demo.value
+    ? 'ids' in payload && demo.value.moveFiles(payload.ids, path)
+    : await real.value?.transferFiles(payload, path);
+  if (!id || current !== active.value) return;
   spaceTree.value?.reveal(path);
   selectionAnchor.value = id;
   pendingReveal.value = id;
@@ -718,6 +748,8 @@ async function onSwitchProject(): Promise<void> {
   if (mode.value === 'demo') {
     clearTagDrafts();
     switcher.closeProject();
+    hiddenGroups.value = readHiddenGroups();
+    viewMode.value = readViewMode();
     switcher.enterReal();
     return;
   }
@@ -851,7 +883,7 @@ onBeforeUnmount(() => {
       @retry="onRetryProject"
       @initialize="onInitializeProject"
       @back="onBackToPicker"
-      @demo="switcher.enterDemo()"
+      @demo="startTutorial"
     />
 
     <template v-else-if="isReady">
@@ -898,7 +930,7 @@ onBeforeUnmount(() => {
           <button
             v-if="active.queryText.value || active.untagged.value"
             type="button"
-            class="ws-search__clear"
+            class="ws-search__clear" data-tutorial="clear"
             :title="t('workspace.clearSearch')"
             :aria-label="t('workspace.clearSearch')"
             @click="clearQuery"
@@ -924,12 +956,12 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="ws-topbar__actions">
-          <template v-if="mode === 'real'">
             <button
+              data-tutorial="manage"
               type="button"
               class="th-btn th-btn--ghost th-btn--sm"
               :title="t('workspace.manageTagsTitle')"
-              @click="editName = undefined; managerOpen = true"
+              @click="editName = undefined; managerOpen = true; tutorial?.openManager()"
             >
               <AppIcon name="tag" :size="14" />
               <span>{{ t('workspace.manageTags') }}</span>
@@ -937,24 +969,28 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="th-btn th-btn--ghost th-btn--sm"
-              :title="t('workspace.maintenanceTitle')"
+              data-tutorial="scan"
+              :title="demo ? t('tutorial.simulation') : t('workspace.maintenanceTitle')"
               @click="maintenanceOpen = true"
             >
               <AppIcon name="wrench" :size="14" />
               <span>{{ t('workspace.maintenance') }}</span>
               <span v-if="maintenanceBadge > 0" class="th-badge th-badge--warn">{{ maintenanceBadge }}</span>
             </button>
-          </template>
           <button class="th-btn th-btn--ghost th-btn--sm" :title="t('workspace.settings')" @click="openSettings()">
             <AppIcon name="settings" :size="14" />{{ t('workspace.settings') }}
           </button>
         </div>
       </header>
 
-      <div ref="bodyEl" class="ws-body" :class="{ 'is-resizing': resizing !== null }">
+      <TutorialGuide v-if="tutorial" :key="demoSession" :tutorial="tutorial"
+        :suspended="!!editingTag || maintenanceOpen"
+        @exit="onSwitchProject" @restart="startTutorial" />
+      <div :key="'body-' + demoSession" ref="bodyEl" class="ws-body"
+        :class="{ 'is-resizing': resizing !== null, 'is-guided': tutorial && tutorial.step.value !== 'free' }">
         <aside class="ws-sidebar" :aria-label="t('workspace.navAria')" :style="{ width: `${widths.sidebar}px` }">
           <SpaceTree ref="spaceTree"
-            :allow-transfer="!!real && switcher.indexReady.value"
+            :allow-transfer="!!demo || switcher.indexReady.value" :internal-only="!!demo"
             @transfer="transferFiles"
             :node="active.spaceTree.value"
             :selected-space="active.selectedSpace.value"
@@ -1024,11 +1060,6 @@ onBeforeUnmount(() => {
               {{ t('workspace.queryErrorSuffix', { error: active.queryError.value }) }}
             </p>
           </section>
-
-          <div v-if="mode === 'demo'" class="ws-banner ws-banner--demo">
-            <AppIcon name="info" :size="15" />
-            <span><strong>{{ t('workspace.demoBannerTitle') }}</strong> {{ demoNoticeText() }}</span>
-          </div>
 
           <div
             v-if="mode === 'real' && !switcher.indexReady.value"
@@ -1238,7 +1269,7 @@ onBeforeUnmount(() => {
                 @toggle-group="toggleGroup"
                 @edit-tag="editingTagId = $event"
                 :busy="active.busy.value"
-                :index-ready="switcher.indexReady.value"
+                :index-ready="!!demo || switcher.indexReady.value"
                 :lexicon="lexicon"
               />
             </div>
@@ -1252,10 +1283,22 @@ onBeforeUnmount(() => {
         :tag="editingTag"
         :lexicon="lexicon"
         :busy="active.busy.value"
-        :index-ready="switcher.indexReady.value"
+        :index-ready="!!demo || switcher.indexReady.value"
+        :guided="tutorial?.step.value === 'edit'"
         :error="feedback && !feedback.ok ? feedback.message : ''"
+        @saved="tutorial?.savedTag()"
         @close="editingTagId = ''"
-      />
+      >
+        <div v-if="tutorial?.step.value === 'edit'" class="th-alert">
+          <span>{{ t('tutorial.edit.hint') }}</span>
+          <button type="button" class="th-btn th-btn--sm" @click="tutorial.skip">{{ t('tutorial.skip') }}</button>
+          <button type="button" class="th-btn th-btn--sm" @click="onSwitchProject">{{ t('tutorial.exit') }}</button>
+        </div>
+      </TagEditor>
+
+      <DemoMaintenance v-if="maintenanceOpen && tutorial" :guided="tutorial.step.value === 'scan'"
+        @close="maintenanceOpen = false" @finish="maintenanceOpen = false; tutorial.finishScan()"
+        @skip="tutorial.skip" @exit="onSwitchProject" />
 
       <MaintenanceDialog
         v-if="maintenanceOpen && real"
@@ -1490,6 +1533,12 @@ button.ws-project:disabled {
   overflow-y: hidden;
 }
 
+/* 教学目标居中时，窄窗口中换行的排序和分页栏不能盖住文件。 */
+.ws-body.is-guided :deep(.file-list__toolbar),
+.ws-body.is-guided :deep(.file-list__pager) {
+  position: static;
+}
+
 .ws-body.is-resizing {
   cursor: col-resize;
   user-select: none;
@@ -1635,12 +1684,6 @@ button.ws-project:disabled {
 
 .ws-banner strong {
   margin-inline-end: 4px;
-}
-
-.ws-banner--demo {
-  border: 1px solid #f0e2bd;
-  background: #fbf6e8;
-  color: #7a5a17;
 }
 
 .ws-banner--warn {

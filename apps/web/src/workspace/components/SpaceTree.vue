@@ -20,6 +20,7 @@ const props = defineProps<{
   addSpace: (path: string) => Promise<boolean>;
   busy: boolean;
   allowTransfer: boolean;
+  internalOnly?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -113,7 +114,7 @@ function overDirectory(event: DragEvent, row: SpaceRow): void {
   const effect = fileEffect(event.dataTransfer);
   if (!effect || !event.dataTransfer) return;
   event.preventDefault();
-  if (!props.allowTransfer || props.busy) {
+  if (!props.allowTransfer || props.busy || (props.internalOnly && effect !== 'move')) {
     event.dataTransfer.dropEffect = 'none';
     leaveDirectory();
     return;
@@ -130,7 +131,7 @@ function dropDirectory(event: DragEvent, path: string): void {
   leaveDirectory();
   if (!event.dataTransfer || !fileEffect(event.dataTransfer)) return;
   event.preventDefault();
-  if (!props.allowTransfer || props.busy) return;
+  if (!props.allowTransfer || props.busy || (props.internalOnly && fileEffect(event.dataTransfer) !== 'move')) return;
   const payload = readFileDrop(event.dataTransfer);
   if (payload) emit('transfer', payload, path);
 }
@@ -168,7 +169,7 @@ async function create(): Promise<void> {
     <ul ref="tree" class="space-tree__list">
       <li v-for="row in rows" :key="row.path" class="space-tree__item">
         <div
-          class="space-tree__row"
+          class="space-tree__row" :data-folder="row.path"
           @dragover="overDirectory($event, row)"
           @dragleave="hovered === row.path && !($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node | null) && leaveDirectory()"
           @drop="dropDirectory($event, row.path)"

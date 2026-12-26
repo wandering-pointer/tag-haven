@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 标签与快捷组管理面板：只用于真实项目模式，接入 useWorkspaceReal 暴露的词典操作。
+ * 标签与快捷组管理面板，使用当前工作台传入的词典操作。
  *
  * 在常用组内编辑成员草稿，已保存标签交给工作台共用的编辑弹窗处理。
  *
@@ -14,7 +14,7 @@
  * 退出项目时由父组件调用 clearTagDrafts() 清空。
  * 命中暂存标签则打开暂存编辑面板，都未命中则打开同名的新建暂存表单并先按纯白调色。
  * 删除预设与快捷组前会讲清影响并等待确认；每个服务端写入都带调用者所见的清单修订号，冲突由状态层重新载入。
- * 内存示例模式不使用本组件，示例数据保持独立。
+ * 内存示例使用独立清单，保存操作不访问服务端。
  */
 import { computed, nextTick, ref, useId, watch } from 'vue';
 import type { ProjectGroup, ProjectTag, TagColor } from '../api/project';
@@ -202,7 +202,7 @@ const draftMemberCandidates = computed(() =>
   ),
 );
 
-/** 真实词典操作适配出的暂存保存上下文；每次调用读取最新清单。 */
+/** 当前词典操作适配出的暂存保存上下文；每次调用读取最新清单。 */
 const saveContext: DraftSaveContext = {
   tags: () => props.lexicon.tags.value,
   groups: () => props.lexicon.groups.value,
@@ -870,7 +870,7 @@ async function moveGroup(groupId: string, direction: 'up' | 'down'): Promise<voi
         </div>
       </header>
 
-      <form class="tag-manager__creator tag-manager__creator--compact" @submit.prevent="submitNewGroup">
+      <form class="tag-manager__creator tag-manager__creator--compact" data-tutorial="createGroup" @submit.prevent="submitNewGroup">
         <label class="tag-manager__label" :for="fieldId('new-group')">{{ t('tagManager.newGroupLabel') }}</label>
         <div class="tag-manager__row">
           <input

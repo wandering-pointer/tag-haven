@@ -9,13 +9,14 @@ import AppIcon from './AppIcon.vue';
 import TagPalette from './TagPalette.vue';
 
 const props = defineProps<{
+  guided?: boolean;
   tag: ProjectTag;
   lexicon: LexiconController;
   busy: boolean;
   indexReady: boolean;
   error: string;
 }>();
-const emit = defineEmits<{ close: [] }>();
+const emit = defineEmits<{ close: []; saved: [] }>();
 
 /** 本次编辑的临时值，保存成功才关闭。 */
 const dialog = ref<HTMLDialogElement>();
@@ -54,8 +55,10 @@ async function submit(): Promise<void> {
   const ok = deleting.value
     ? await props.lexicon.deleteTag(props.tag.id)
     : await props.lexicon.renameTag(props.tag.id, name.value, color.value);
-  if (ok) emit('close');
-  else failed.value = true;
+  if (ok) {
+    if (!deleting.value) emit('saved');
+    emit('close');
+  } else failed.value = true;
 }
 </script>
 
@@ -69,6 +72,7 @@ async function submit(): Promise<void> {
       </button>
     </header>
     <form class="th-modal__body" @submit.prevent="submit">
+      <slot />
       <template v-if="deleting">
         <strong>{{ t('tagManager.confirmDeleteTagTitle', { name: tag.name }) }}</strong>
         <p>{{ t('tagManager.confirmDeleteTagText', { impact: deleteImpactText }) }}</p>
@@ -85,7 +89,7 @@ async function submit(): Promise<void> {
       <p v-if="!indexReady" role="alert">{{ t('tagManager.indexWarning') }}</p>
       <p v-else-if="failed" role="alert">{{ error }}</p>
       <footer>
-        <button v-if="!deleting" type="button" class="th-btn th-btn--ghost" :disabled="!canWrite"
+        <button v-if="!deleting && !guided" type="button" class="th-btn th-btn--ghost" :disabled="!canWrite"
           @click="deleting = true">{{ t('tagManager.delete') }}</button>
         <button type="button" class="th-btn" @click="deleting ? deleting = false : emit('close')">
           {{ t('tagManager.cancel') }}

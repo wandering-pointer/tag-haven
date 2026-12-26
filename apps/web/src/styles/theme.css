@@ -523,12 +523,6 @@ textarea {
 
 /* ---------- 暗色模式：兼容仍使用固定色值的组件细节 ---------- */
 
-html.dark .ws-banner--demo {
-  border-color: #4a4026;
-  background: #2e2a1b;
-  color: #e3c67e;
-}
-
 html.dark .ws-banner--warn {
   border-color: #574626;
 }

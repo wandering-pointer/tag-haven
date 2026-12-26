@@ -21,6 +21,8 @@ interface MissingFileItem {
 const props = defineProps<{
   /** 原件缺失的文件列表。 */
   missingFiles: MissingFileItem[];
+  /** 示例只展示候选扫描与勾选纳管区域。 */
+  simulation?: boolean;
   /** 已扫描出的未纳管原件路径。 */
   candidates: string[];
   /** 是否已经扫描过未纳管原件。 */
@@ -197,6 +199,7 @@ onBeforeUnmount(() => {
           </button>
         </header>
 
+        <slot />
         <div v-if="progress" class="maint-progress">
           <div role="status">
             {{ progressText }}
@@ -224,7 +227,7 @@ onBeforeUnmount(() => {
             <span>{{ props.feedback.message }}</span>
           </div>
 
-          <section class="maint-block" :aria-label="t('maint.index.aria')">
+          <section v-if="!simulation" class="maint-block" :aria-label="t('maint.index.aria')">
             <div class="maint-block__head">
               <h3>{{ t('maint.index.title') }}</h3>
               <span class="th-badge" :class="{ 'th-badge--warn': !props.indexReady }">
@@ -259,7 +262,7 @@ onBeforeUnmount(() => {
               {{ t('maint.scan.text') }}
             </p>
             <div class="maint-actions">
-              <button type="button" class="th-btn th-btn--sm" :disabled="props.busy" @click="emit('refresh')">
+              <button v-if="!simulation" type="button" class="th-btn th-btn--sm" :disabled="props.busy" @click="emit('refresh')">
                 <AppIcon name="refresh" :size="13" />
                 {{ t('maint.scan.refresh') }}
               </button>
@@ -311,7 +314,7 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <section class="maint-block" :aria-label="t('maint.rebind.aria')">
+          <section v-if="!simulation" class="maint-block" :aria-label="t('maint.rebind.aria')">
             <div class="maint-block__head">
               <h3>{{ t('maint.rebind.title') }}</h3>
               <span v-if="props.missingFiles.length > 0" class="th-badge th-badge--warn">

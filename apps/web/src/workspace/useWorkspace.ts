@@ -9,10 +9,11 @@
  * 不自动回退到示例模式。切换项目会作废旧会话的在途响应。
  */
 
-import { computed, ref, type ComputedRef, type Ref } from 'vue';
+import { computed, effectScope, getCurrentScope, onScopeDispose, ref, shallowRef, watch, type ComputedRef, type Ref } from 'vue';
 import { selectProjectDirectory } from '../api/client';
 import { t } from '../i18n';
-import { useWorkspaceDemo } from './useWorkspaceDemo';
+import { useTutorial } from './useTutorial';
+import { useWorkspaceDemo, type DemoWorkspace } from './useWorkspaceDemo';
 import { useWorkspaceReal, type RealPhase, type RealWorkspace } from './useWorkspaceReal';
 import type { WorkspaceController } from './model';
 import type { CandidatesResponse } from '../api/project';
@@ -26,6 +27,9 @@ export interface WorkspaceSwitch {
   mode: Ref<WorkspaceMode>;
   /** 当前模式的工作台控制器。 */
   workspace: ComputedRef<WorkspaceController>;
+  /** 示例业务与引导共用一个会话作用域。 */
+  demo: ComputedRef<DemoWorkspace | undefined>;
+  tutorial: ComputedRef<ReturnType<typeof useTutorial> | undefined>;
   /** 真实模式的控制器；示例模式下为 null。 */
   real: ComputedRef<RealWorkspace | null>;
   /** 真实模式的连接阶段。 */
@@ -62,14 +66,27 @@ export interface WorkspaceSwitch {
 
 /** 创建模式选择状态。 */
 export function useWorkspace(): WorkspaceSwitch {
-  const demo = useWorkspaceDemo();
+  /** 退出或重开时释放本次体验的全部侦听器。 */
+  const demo = shallowRef<DemoWorkspace>();
+  const tutorial = shallowRef<ReturnType<typeof useTutorial>>();
+  let session: ReturnType<typeof effectScope> | undefined;
+  function disposeDemo(): void {
+    session?.stop();
+    session = undefined;
+    demo.value = undefined;
+    tutorial.value = undefined;
+  }
+  if (getCurrentScope()) onScopeDispose(disposeDemo);
   const real = useWorkspaceReal();
 
   const mode = ref<WorkspaceMode>('real');
   /** 项目根输入框内容；只保存在内存里，不写存储。 */
   const locationDraft = ref('');
 
-  const workspace = computed<WorkspaceController>(() => (mode.value === 'real' ? real : demo));
+  watch(mode, (next) => {
+    if (next === 'real') disposeDemo();
+  }, { flush: 'sync' });
+  const workspace = computed<WorkspaceController>(() => demo.value ?? real);
 
   const projectName = computed(() =>
     mode.value === 'demo' ? t('workspace.demoBannerTitle') : real.projectName.value,
@@ -122,6 +139,8 @@ export function useWorkspace(): WorkspaceSwitch {
   return {
     mode,
     workspace,
+    demo: computed(() => demo.value),
+    tutorial: computed(() => tutorial.value),
     real: computed(() => (mode.value === 'real' ? real : null)),
     phase: computed(() => real.phase.value),
     failure: computed(() => real.failure.value),
@@ -141,6 +160,14 @@ export function useWorkspace(): WorkspaceSwitch {
       if (mode.value === 'real') {
         real.invalidateSession();
       }
+      disposeDemo();
+      session = effectScope(true);
+      session.run(() => {
+        demo.value = useWorkspaceDemo();
+        tutorial.value = useTutorial(demo.value);
+      });
+      // 全部教学目标放在同一页，避免虚拟列表卸载目标行。
+      demo.value?.browse({ mode: 'pages' });
       mode.value = 'demo';
     },
     enterReal() {

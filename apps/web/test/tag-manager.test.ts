@@ -3,7 +3,7 @@
  *
  * 覆盖范围：`useWorkspaceReal` 暴露的词典操作（新建、改名、删除标签，新建、改名、删除快捷组，
  * 替换成员、重排顺序）、删除影响与排序的纯计算、请求的路径、请求头与请求体、清单冲突后重新载入、
- * 空名称与越界移动时不发请求，以及内存示例模式不提供词典管理。
+ * 空名称与越界移动时不发请求，以及内存示例的独立词典管理。
  *
  * 边界：这里不挂载 Vue 组件，也不启动后端；请求由替换后的 axios 适配器按路径应答，
  * 不验证模板渲染、确认对话框与样式。真实接口与真实窗口里的行为仍由服务端测试与手工测试覆盖。
@@ -381,9 +381,26 @@ describe('标签管理：纯计算', () => {
     assert.deepEqual(ids, [GROUP_INBOX, GROUP_ARCHIVE], '不修改传入的数组');
   });
 
-  it('内存示例模式不提供词典管理', () => {
-    const demo = useWorkspaceDemo() as unknown as Record<string, unknown>;
-    assert.equal(Object.hasOwn(demo, 'lexicon'), false);
+  it('示例预设和组仅修改内存清单，不改文件标签', async () => {
+    const demo = useWorkspaceDemo();
+    const lexicon = demo.lexicon;
+    const tag = lexicon.tags.value[0];
+    const old = tag.name;
+    const count = lexicon.tagFileCounts.value[tag.id];
+    assert.ok(count > 0);
+    assert.equal(await lexicon.renameTag(tag.id, '新名称'), true);
+    assert.equal(lexicon.tagFileCounts.value[tag.id], 0);
+    assert.ok(demo.usedTags.value.some((item) => item.name === old && item.count === count));
+    assert.equal(await lexicon.createTag('新名称'), false);
+    assert.equal(await lexicon.createGroup('演示组'), true);
+    const group = lexicon.groups.value.at(-1)!;
+    assert.equal(await lexicon.setGroupTags(group.id, [tag.id]), true);
+    assert.equal(await lexicon.moveGroup(group.id, 0), true);
+    assert.equal(lexicon.groups.value[0].id, group.id);
+    assert.equal(await lexicon.deleteTag(tag.id), true);
+    assert.deepEqual(group.tagIds, []);
+    assert.equal(await lexicon.deleteGroup(group.id), true);
+    assert.equal(useWorkspaceDemo().lexicon.tags.value[0].name, old);
   });
 });
 

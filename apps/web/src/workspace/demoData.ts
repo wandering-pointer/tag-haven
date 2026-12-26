@@ -11,12 +11,23 @@ import type { ProjectGroup, ProjectManifest, ProjectTag, PublicFile } from '../a
 /** 示例项目标识。 */
 export const DEMO_PROJECT_ID = 'demo-project';
 
+/** 教程通过稳定标识定位示例文件。 */
+export const IMPORTANT_ID = 'tag-important';
+export const REPORT_FOLDER = '报告';
+export const MEETING_ID = 'file-03';
+export const ICON_ID = 'file-04';
+/** 语言包使用示例中的实际文件路径。 */
+export const MEETING_PATH = '会议纪要-0312.md';
+export const ICON_PATH = '设计/项目图标.svg';
+/** 随前端分发的项目图标。 */
+export const ICON_URL = '/app-icon.svg';
+
 /** 示例项目的固定时间。 */
 const DEMO_TIME = '2025-03-16T06:20:00Z';
 
 /** 示例标签词典。 */
 const DEMO_TAGS: ProjectTag[] = [
-  { id: 'tag-important', name: '重要' },
+  { id: IMPORTANT_ID, name: '重要' },
   { id: 'tag-report', name: '报告' },
   { id: 'tag-todo', name: '待整理' },
   { id: 'tag-idea', name: '灵感' },
@@ -81,8 +92,8 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     revision: 1,
     createdAt: '2025-03-12T17:10:00Z',
     updatedAt: '2025-03-12T17:10:00Z',
-    fileId: 'file-03',
-    relativePath: '会议纪要-0312.md',
+    fileId: MEETING_ID,
+    relativePath: MEETING_PATH,
     tags: ['待整理'],
     observation: { sizeBytes: '6120', modifiedAt: '2025-03-12T16:40:00Z' },
     present: true,
@@ -108,10 +119,10 @@ const DEMO_FILES: Array<PublicFile & { previewText?: string }> = [
     revision: 1,
     createdAt: '2025-03-10T11:25:00Z',
     updatedAt: '2025-03-10T11:25:00Z',
-    fileId: 'file-04',
-    relativePath: '设计/界面草图.png',
+    fileId: ICON_ID,
+    relativePath: ICON_PATH,
     tags: ['灵感', '参考'],
-    observation: { sizeBytes: '842137', modifiedAt: '2025-03-10T11:25:00Z' },
+    observation: { sizeBytes: '832', modifiedAt: '2025-03-10T11:25:00Z' },
     present: true,
   },
   {
