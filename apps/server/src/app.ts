@@ -2,6 +2,7 @@
  * 应用入口组装：本机限定的请求边界、可信来源与 Host 校验、中文错误处理、
  * 项目路由挂载点与应用工厂。环境变量的读取只放在入口文件，便于测试直接注入。
  */
+import { readFileSync } from 'node:fs';
 import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import { APP_NAME } from '@tag-haven/shared';
@@ -26,8 +27,10 @@ export { isUsableProjectRoot } from './middleware/project-auth.js';
 /** 项目路由统一挂载前缀；业务插件在子实例上注册相对路径 */
 export const PROJECT_ROUTE_PREFIX = '/api/project';
 
-/** 应用版本号 */
-export const APP_VERSION = '0.1.0';
+/** 开发态直接读取根清单，编译后的独立服务只依赖随包生成的版本标记。 */
+export const APP_VERSION: string = import.meta.url.endsWith('.ts')
+  ? JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')).version
+  : readFileSync(new URL('./version.txt', import.meta.url), 'utf8').trim();
 
 /** 允许的跨域预检缓存时间（秒） */
 const CORS_MAX_AGE_SECONDS = 600;

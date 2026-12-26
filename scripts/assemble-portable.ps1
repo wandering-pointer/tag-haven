@@ -1,9 +1,12 @@
 # 在仓库根目录构建完成后运行。输入为已物化的生产依赖和迁移后的空白库，拒绝覆盖成品。
 param(
   [Parameter(Mandatory)][string]$ServerBase,
-  [string]$Destination = 'apps/desktop/release/TagHaven-v2'
+  [string]$Destination
 )
 $ErrorActionPreference = 'Stop'
+$version = node scripts/version.mjs portable
+if ($LASTEXITCODE -ne 0 -or !$version) { throw '请检查项目版本并重新执行 pnpm build' }
+if (!$Destination) { $Destination = "apps/desktop/release/TagHaven-$version-win-x64" }
 $base = (Resolve-Path -LiteralPath $ServerBase).Path
 $runtime = (Resolve-Path -LiteralPath 'apps/desktop/node_modules/electron/dist').Path
 foreach ($item in 'node_modules/.prisma/client/query_engine-windows.dll.node','node_modules/@tag-haven/shared/package.json') {
@@ -35,9 +38,10 @@ foreach ($file in 'main.js','preload.js','server-host.js','window-security.js','
 }
 $web = New-Item -ItemType Directory -Path (Join-Path $app.FullName 'web')
 Get-ChildItem apps/web/dist -Exclude languages,language-files.json | Copy-Item -Destination $web.FullName -Recurse
-@{name='TagHaven'; version=(node -p "require('./apps/desktop/package.json').version"); main='portable-main.cjs'} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $app.FullName 'package.json') -Encoding utf8NoBOM
+@{name='TagHaven'; version=$version; main='portable-main.cjs'} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $app.FullName 'package.json') -Encoding utf8NoBOM
 Copy-Item -LiteralPath $modules,'apps/server/dist','apps/server/package.json' -Destination $server.FullName -Recurse
+Copy-Item packages/shared/package.json (Join-Path $server.FullName 'node_modules/@tag-haven/shared/package.json') -Force
 Copy-Item packages/shared/dist/* (Join-Path $server.FullName 'node_modules/@tag-haven/shared/dist') -Recurse -Force
 $prisma = New-Item -ItemType Directory -Path (Join-Path $server.FullName 'prisma')
 Copy-Item apps/server/prisma/schema.prisma,apps/server/prisma/migrations $prisma.FullName -Recurse
-Write-Output "已组装：$dest"
+Write-Output "已组装 TagHaven ${version}：$dest"

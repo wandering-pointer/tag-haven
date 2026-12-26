@@ -20,7 +20,7 @@ function main() {
   const desktopRequire = createRequire(desktopPackagePath);
   const builderPackagePath = desktopRequire.resolve('electron-builder/package.json');
   const ResEdit = createRequire(builderPackagePath)('resedit');
-  const version = JSON.parse(fs.readFileSync(desktopPackagePath, 'utf8')).version;
+  const version = require('../package.json').version;
   const exePath = path.resolve(exeArg);
   const iconPath = path.resolve(iconArg);
 
@@ -39,7 +39,12 @@ function main() {
   const versionInfos = ResEdit.Resource.VersionInfo.fromEntries(resource.entries);
   for (const versionInfo of versionInfos) {
     for (const language of versionInfo.getAllLanguagesForStringValues()) {
+      // PE 数值字段固定四段，最后覆盖资源管理器显示的文本以保留三段版本号。
+      versionInfo.setFileVersion(version, language.lang);
+      versionInfo.setProductVersion(version, language.lang);
       versionInfo.setStringValues(language, {
+        FileVersion: version,
+        ProductVersion: version,
         FileDescription: 'TagHaven 文件标签工作台',
         ProductName: 'TagHaven',
         CompanyName: 'TagHaven',
@@ -47,8 +52,6 @@ function main() {
         OriginalFilename: 'TagHaven.exe',
         LegalCopyright: 'Copyright (c) 2026 WanderingPointer',
       });
-      versionInfo.setFileVersion(version, language.lang);
-      versionInfo.setProductVersion(version, language.lang);
     }
     versionInfo.outputToResourceEntries(resource.entries);
   }

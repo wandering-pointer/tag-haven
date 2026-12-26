@@ -4,6 +4,7 @@
  * 通过 Fastify inject 模拟请求，不启动端口；不连接真实数据库，使用可注入的占位 Prisma。
  */
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
@@ -115,7 +116,8 @@ test('健康检查与占位接口保持可用且不要求项目请求头', async
     const healthBody = health.json() as { status: string; app: string; version: string };
     assert.equal(healthBody.status, 'ok');
     assert.equal(healthBody.app, 'TagHaven');
-    assert.equal(healthBody.version, '0.1.0');
+    const rootPackage = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'));
+    assert.equal(healthBody.version, rootPackage.version);
 
     const placeholder = await injectLocal(app, { url: '/api/placeholder' });
     assert.equal(placeholder.statusCode, 200);

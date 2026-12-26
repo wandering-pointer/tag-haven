@@ -1,12 +1,11 @@
 {
   "name": "@tag-haven/web",
-  "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "predev": "pnpm --filter @tag-haven/shared build",
     "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build && node ../../scripts/build-languages.mjs web",
+    "build": "vue-tsc --noEmit && vite build && node ../../scripts/build-languages.mjs web && node ../../scripts/version.mjs stamp",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit"
   },

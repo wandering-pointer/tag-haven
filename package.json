@@ -1,6 +1,6 @@
 {
   "name": "tag-haven",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "TagHaven - 高度定制化文件标签管理工具",
   "packageManager": "pnpm@11.7.0",
@@ -14,10 +14,12 @@
     "dev:server": "pnpm --filter @tag-haven/server dev",
     "dev:web": "pnpm --filter @tag-haven/web dev",
     "dev:desktop": "pnpm --filter @tag-haven/shared build && pnpm --filter @tag-haven/server build && pnpm --filter @tag-haven/desktop dev",
-    "build": "pnpm -r build",
+    "build": "pnpm version:check && pnpm -r build",
+    "version:check": "node scripts/version.mjs check",
+    "version:bump": "node scripts/version.mjs bump",
     "typecheck": "pnpm -r typecheck",
     "docs:check": "node scripts/check-docs.mjs",
-    "test": "pnpm --filter @tag-haven/shared build && pnpm --filter @tag-haven/server build && tsx --test --test-concurrency=1 packages/shared/test/*.test.ts apps/server/test/*.test.ts apps/web/test/*.test.ts apps/desktop/test/*.test.ts",
+    "test": "pnpm --filter @tag-haven/shared build && pnpm --filter @tag-haven/server build && tsx --test --test-concurrency=1 scripts/*.test.mjs packages/shared/test/*.test.ts apps/server/test/*.test.ts apps/web/test/*.test.ts apps/desktop/test/*.test.ts",
     "prisma:generate": "pnpm --filter @tag-haven/server prisma:generate"
   },
   "devDependencies": {
