@@ -112,6 +112,7 @@ async function createContext(
   const tempParent = await fs.mkdtemp(path.join(TEMP_ROOT, 'tag-haven-integration-'));
   const projectRoot = path.join(tempParent, 'project');
   const databasePath = path.join(tempParent, 'integration.db');
+  await fs.writeFile(databasePath, '', { flag: 'wx' });
   await fs.mkdir(projectRoot, { recursive: true });
   const databaseUrl = `file:${databasePath.replace(/\\/g, '/')}`;
 

@@ -86,6 +86,7 @@ async function createTestContext(
   const tempParent = await fs.mkdtemp(path.join(tempBase, 'project-test-'));
   const projectRoot = path.join(tempParent, 'project');
   const databasePath = path.join(tempParent, 'test.db');
+  await fs.writeFile(databasePath, '', { flag: 'wx' });
   await fs.mkdir(projectRoot, { recursive: true });
   const databaseUrl = `file:${databasePath.replace(/\\/g, '/')}`;
   const schemaPath = path.join(REPOSITORY_ROOT, 'apps', 'server', 'prisma', 'schema.prisma');

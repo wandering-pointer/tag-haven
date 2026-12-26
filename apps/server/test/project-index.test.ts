@@ -84,7 +84,9 @@ async function createTestDatabase(t: { after: (fn: () => Promise<void> | void) =
   const tempBase = path.join(WORKSPACE_ROOT, '.temp');
   await fs.mkdir(tempBase, { recursive: true });
   const root = await fs.mkdtemp(path.join(tempBase, 'index-test-'));
-  const databaseUrl = `file:${path.join(root, 'test.db').replace(/\\/g, '/')}`;
+  const databasePath = path.join(root, 'test.db');
+  await fs.writeFile(databasePath, '', { flag: 'wx' });
+  const databaseUrl = `file:${databasePath.replace(/\\/g, '/')}`;
   const schemaPath = path.join(REPOSITORY_ROOT, 'apps', 'server', 'prisma', 'schema.prisma');
   const migrationResult = spawnSync(
     process.execPath,

@@ -14,6 +14,8 @@ await fs.mkdir(temp, { recursive: true });
 const dir = await fs.mkdtemp(path.join(temp, 'index-template-'));
 const database = path.join(dir, 'seed.db');
 try {
+  // Windows 上 Prisma 迁移可能无法直接打开不存在的 SQLite 文件。
+  await fs.writeFile(database, '', { flag: 'wx' });
   const result = spawnSync(process.execPath, [cli, 'migrate', 'deploy'], {
     cwd: server, stdio: 'inherit',
     env: { ...process.env, DATABASE_URL: `file:${database.replaceAll('\\', '/')}` },
