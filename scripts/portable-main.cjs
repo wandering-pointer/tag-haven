@@ -122,7 +122,7 @@ async function start() {
 
 /** 先停止页面，再通知后端释放项目写锁，最后退出。 */
 app.on('before-quit', (event) => {
-  if (closed) return;
+  if (closed || !ownsInstance) return;
   event.preventDefault();
   if (closing) return;
   closing = true;
@@ -135,7 +135,14 @@ app.on('before-quit', (event) => {
   });
 });
 app.on('window-all-closed', () => app.quit());
-if (!app.requestSingleInstanceLock()) app.quit();
+const ownsInstance = app.requestSingleInstanceLock();
+app.on('second-instance', () => {
+  if (closing || !main || main.isDestroyed()) return;
+  if (main.isMinimized()) main.restore();
+  main.show();
+  main.focus();
+});
+if (!ownsInstance) app.quit();
 else app.whenReady().then(start).catch(() => {
   if (!closing) {
     if (!locale) {

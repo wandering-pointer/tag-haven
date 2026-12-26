@@ -21,7 +21,7 @@ export const PROJECT_MANIFEST_FILE = 'manifest.json';
 /** 配置目录下的恢复记录子目录名。 */
 export const PROJECT_RECOVERY_DIRECTORY = 'recovery';
 
-/** 配置目录下的写锁文件名。 */
+/** 兼容旧版项目遗留的普通文件，不再用于判定占用。 */
 export const PROJECT_LOCK_FILE = 'project.lock';
 
 /** 每个项目独占的关系投影与 SQLite 运行期间的伴随文件。 */

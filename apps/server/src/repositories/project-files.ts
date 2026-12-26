@@ -11,6 +11,7 @@
 import { MaintenanceStopped, type MaintenanceTask } from '../lib/maintenance-task.js';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
+import { createServer, type Server } from 'node:net';
 import path from 'node:path';
 
 import {
@@ -513,6 +514,18 @@ async function syncDirectoryBestEffort(directory: string): Promise<void> {
   }
 }
 
+/** 限制同时打开的文件数，按原顺序消费结果。失败时先等同批读取结束再释放项目。 */
+async function* readBatches<T>(names: string[], read: (name: string) => Promise<T>): AsyncGenerator<T> {
+  const concurrency = 32;
+  for (let i = 0; i < names.length; i += concurrency) {
+    const results = await Promise.allSettled(names.slice(i, i + concurrency).map(read));
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+      yield result.value;
+    }
+  }
+}
+
 /**
  * 递归遍历普通目录树：拒绝链接、重解析点（realpath 与期望路径不一致）与特殊文件；
  * 返回相对该目录的文件与子目录路径（`/` 分隔、已排序）。不跟随链接。
@@ -526,15 +539,12 @@ async function walkRegularTree(
   const directories: string[] = [];
   const visit = async (directoryAbs: string, relativePrefix: string): Promise<void> => {
     const names = (await fs.readdir(directoryAbs)).sort();
-    for (const name of names) {
-      task?.checkpoint('scanning', files.length);
+    const entries = readBatches(names, async (name) => {
       const entryAbs = path.join(directoryAbs, name);
       const relativePath = relativePrefix === '' ? name : `${relativePrefix}/${name}`;
       const labelPath = `${tree.prefix}/${relativePath}`;
       const stats = await lstatOrNull(entryAbs);
-      if (stats === null) {
-        continue;
-      }
+      if (stats === null) return null;
       if (stats.isSymbolicLink()) {
         throw new ProjectFilesError('CONFLICT', `${tree.label}包含链接：${labelPath}`);
       }
@@ -542,7 +552,19 @@ async function walkRegularTree(
       if (normalizeComparablePath(resolvedEntry) !== normalizeComparablePath(entryAbs)) {
         throw new ProjectFilesError('CONFLICT', `${tree.label}包含链接或重解析点：${labelPath}`);
       }
+      return { stats, relativePath, entryAbs, labelPath };
+    });
+    for await (const entry of entries) {
+      task?.checkpoint('scanning', files.length);
+      if (!entry) continue;
+      const { stats, relativePath, entryAbs, labelPath } = entry;
       if (stats.isDirectory()) {
+        // 前一个子树可能耗时很长，进入目录前重新核对本批次预读的路径。
+        const current = await fs.lstat(entryAbs);
+        if (!current.isDirectory() || current.isSymbolicLink() ||
+            normalizeComparablePath(await fs.realpath(entryAbs)) !== normalizeComparablePath(entryAbs)) {
+          throw new ProjectFilesError('CONFLICT', `${tree.label}目录已变化：${labelPath}`);
+        }
         directories.push(relativePath);
         await visit(entryAbs, relativePath);
       } else if (stats.isFile()) {
@@ -933,7 +955,7 @@ function parseRecoveryRecordText(
 
 /**
  * 项目目录访问入口：打开项目后提供只读快照、显式纳管、元数据提交与关闭。
- * 同一规范化根路径在当前进程内只能打开一次；跨进程通过 config/project.lock 排他。
+ * 同一规范化根路径在当前进程内只能打开一次；本机跨进程通过系统通信端点排他。
  */
 export class ProjectFiles {
   /** 当前进程内已打开的项目根（规范化、可比较形式）。 */
@@ -942,8 +964,8 @@ export class ProjectFiles {
   /** 项目根的真实绝对路径；只在本模块内部使用，不对外返回。 */
   private readonly rootPath: string;
 
-  /** 写锁文件路径。 */
-  private readonly lockPath: string;
+  /** 仅占用名称，不接收业务数据。进程退出时系统自动释放。 */
+  private lock?: Server;
 
   /** 当前清单（规范化）。 */
   private manifest: ProjectManifest | null = null;
@@ -970,9 +992,6 @@ export class ProjectFiles {
   /** 首次拖放前确认项目卷支持独占发布，避免不支持硬链接的卷留下无法重放的记录。 */
   private linksChecked = false;
 
-  /** 本实例持有的写锁令牌。 */
-  private lockToken: string | null = null;
-
   /** 串行化写操作的队列。 */
   private queue: Promise<void> = Promise.resolve();
 
@@ -987,7 +1006,6 @@ export class ProjectFiles {
 
   private constructor(rootPath: string) {
     this.rootPath = rootPath;
-    this.lockPath = path.join(rootPath, PROJECT_CONFIG_DIRECTORY, PROJECT_LOCK_FILE);
   }
 
   /**
@@ -1909,65 +1927,40 @@ export class ProjectFiles {
     }
   }
 
-  /** 获取跨进程写锁：独占创建 config/project.lock；已存在时拒绝，不按年龄抢占。 */
+  /** 本机同一项目只允许一个后端持有端点，独立启动的服务也参与互斥。 */
   private async acquireLock(): Promise<void> {
-    const token = randomUUID();
-    const payload = `${JSON.stringify({
-      pid: process.pid,
-      token,
-      openedAt: new Date().toISOString(),
-    })}\n`;
-    let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+    const key = sha256Hex(normalizeComparablePath(this.rootPath));
+    const lock = createServer((socket) => socket.destroy());
     try {
-      handle = await fs.open(this.lockPath, 'wx');
-      await handle.writeFile(payload, 'utf8');
-      await handle.sync();
-      await handle.close();
-      handle = undefined;
-      const stats = await fs.lstat(this.lockPath);
-      if (!stats.isFile()) {
-        throw new ProjectFilesError('CONFLICT', `写锁不是普通文件：${CONFIG_PREFIX}/${PROJECT_LOCK_FILE}`);
-      }
-      this.lockToken = token;
-    } catch (error) {
-      if (handle !== undefined) {
-        await handle.close().catch(() => undefined);
-      }
-      if (error instanceof ProjectFilesError) {
-        throw error;
-      }
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-        throw new ProjectFilesError(
-          'LOCKED',
-          `该项目已被其他进程占用：${CONFIG_PREFIX}/${PROJECT_LOCK_FILE}`,
-        );
-      }
-      throw new ProjectFilesError('CONFLICT', `无法创建项目写锁：${CONFIG_PREFIX}/${PROJECT_LOCK_FILE}`, {
-        cause: error,
+      await new Promise<void>((resolve, reject) => {
+        lock.once('error', reject);
+        const ready = () => {
+          lock.off('error', reject);
+          resolve();
+        };
+        if (process.platform === 'win32') {
+          lock.listen('\\\\.\\pipe\\tag-haven-' + key, ready);
+        } else if (process.platform === 'linux') {
+          lock.listen('\0tag-haven-' + key, ready);
+        } else {
+          // 无抽象套接字的平台使用回环端口，端口冲突时保守拒绝打开。
+          const port = 49152 + (Number.parseInt(key.slice(0, 4), 16) % 16384);
+          lock.listen({ host: '127.0.0.1', port, exclusive: true }, ready);
+        }
       });
+      this.lock = lock.unref();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+        throw new ProjectFilesError('LOCKED', '该项目已被其他进程占用');
+      }
+      throw new ProjectFilesError('CONFLICT', '无法获取项目写锁', { cause: error });
     }
   }
 
-  /** 释放写锁并注销进程内打开登记；仅当锁文件仍属于本实例时删除。 */
+  /** 关闭端点后再允许同一进程重新打开项目。 */
   private async releaseLockAndUnregister(): Promise<void> {
-    const token = this.lockToken;
-    this.lockToken = null;
-    if (token !== null) {
-      try {
-        const raw = await fs.readFile(this.lockPath, 'utf8');
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(raw) as unknown;
-        } catch {
-          parsed = null;
-        }
-        if (isPlainObject(parsed) && parsed.token === token) {
-          await fs.unlink(this.lockPath);
-        }
-      } catch {
-        // 锁文件已不存在或不可读：不删除他人内容，留给下次打开核验。
-      }
-    }
+    const lock = this.lock;
+    if (lock) await new Promise<void>((resolve) => lock.close(() => resolve()));
     ProjectFiles.openRoots.delete(normalizeComparablePath(this.rootPath));
   }
 
@@ -1983,8 +1976,8 @@ export class ProjectFiles {
     }
     const appliedRecordPaths: string[] = [];
     await this.replayRecoveryRecords(appliedRecordPaths);
-    await this.cleanupTempFiles();
-    await this.loadDiskState();
+    const dataFiles = await this.cleanupTempFiles();
+    await this.loadDiskState(dataFiles);
     // 只有在完整状态加载与引用校验通过后才清理已完成的恢复记录。
     for (const recordRelativePath of appliedRecordPaths) {
       await this.deleteFileSafe(recordRelativePath);
@@ -2371,7 +2364,7 @@ export class ProjectFiles {
   }
 
   /** 清理本应用遗留的原子写入临时文件（固定前缀 + UUID）；链接与未知内容不删除。 */
-  private async cleanupTempFiles(): Promise<void> {
+  private async cleanupTempFiles(): Promise<string[]> {
     const configTree = await walkRegularTree(path.join(this.rootPath, PROJECT_CONFIG_DIRECTORY), {
       label: '配置目录',
       prefix: CONFIG_PREFIX,
@@ -2386,32 +2379,29 @@ export class ProjectFiles {
         tempFiles.push(`${CONFIG_PREFIX}/${relativePath}`);
       }
     }
+    const dataFiles: string[] = [];
     for (const relativePath of dataTree.files) {
       if (isTempFileName(path.posix.basename(relativePath))) {
         tempFiles.push(`${DATA_PREFIX}${relativePath}`);
+      } else {
+        dataFiles.push(relativePath);
       }
     }
     for (const relativePath of tempFiles) {
       await this.deleteFileSafe(relativePath);
     }
+    // 复用已校验的目录遍历结果，避免再扫描一遍全部元数据。
+    return dataFiles;
   }
 
   /** 从磁盘加载清单、逐文件文档与原件扫描结果，校验全部引用关系。 */
-  private async loadDiskState(): Promise<void> {
+  private async loadDiskState(dataFiles: string[]): Promise<void> {
     const manifestInfo = await this.readManifestRaw();
-    const dataTree = await walkRegularTree(path.join(this.rootPath, PROJECT_DATA_DIRECTORY), {
-      label: '数据目录',
-      prefix: PROJECT_DATA_DIRECTORY,
-    });
-
     const docs = new Map<string, DocRecord>();
     const files: FileMetadata[] = [];
-    for (const relativePath of dataTree.files) {
-      const docRelativePath = `${DATA_PREFIX}${relativePath}`;
+    const records = readBatches(dataFiles, async (relativePath) => {
+      const docRelativePath = DATA_PREFIX + relativePath;
       const baseName = path.posix.basename(relativePath);
-      if (isTempFileName(baseName)) {
-        continue;
-      }
       if (!UUID_JSON_FILE_PATTERN.test(baseName)) {
         throw new ProjectFilesError('UNKNOWN_CONTENT', `数据目录包含未知内容：${docRelativePath}`);
       }
@@ -2445,10 +2435,14 @@ export class ProjectFiles {
           `文档所在镜像目录与 relativePath 不一致：${docRelativePath}`,
         );
       }
+      return { file, docRelativePath, digest: fileInfo.digest };
+    });
+    for await (const record of records) {
+      const { file, docRelativePath } = record;
       if (docs.has(file.fileId)) {
         throw new ProjectFilesError('CONFLICT', `文件标识重复：${docRelativePath}`);
       }
-      docs.set(file.fileId, { file, docRelativePath, digest: fileInfo.digest });
+      docs.set(file.fileId, record);
       files.push(file);
     }
 

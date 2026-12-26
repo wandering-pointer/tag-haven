@@ -216,7 +216,15 @@ function registerShutdown(): void {
   });
 }
 
-app.whenReady().then(async () => {
+/** 重复启动时只唤回原窗口，不再启动第二个后端。 */
+function focusMainWindow(): void {
+  if (quitting || !mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+async function start(): Promise<void> {
   // 先解析语言配置，后续窗口标题、目录选择框与托管后端环境变量都使用同一结果。
   try {
     localeContext = detectLocaleContext();
@@ -235,12 +243,15 @@ app.whenReady().then(async () => {
       createWindow();
     }
   });
-});
+}
 
-registerShutdown();
-
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', focusMainWindow);
+  registerShutdown();
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+  void app.whenReady().then(start);
+}

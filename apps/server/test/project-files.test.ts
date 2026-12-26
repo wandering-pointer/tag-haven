@@ -192,7 +192,7 @@ test('initialize 只在空目录创建固定布局，快照不包含绝对路径
   assert.deepEqual(entries, ['config', 'data', 'files']);
   assert.ok((await fs.stat(path.join(root, 'config', 'recovery'))).isDirectory());
   assert.ok((await fs.stat(path.join(root, 'config', 'manifest.json'))).isFile());
-  assert.ok((await fs.stat(path.join(root, 'config', 'project.lock'))).isFile());
+  await assert.rejects(fs.stat(path.join(root, 'config', 'project.lock')), { code: 'ENOENT' });
 
   const snapshot = await project.read();
   assert.equal(snapshot.manifest.name, '示例项目');
@@ -373,7 +373,26 @@ test('open 接受不依赖预设的文件标签，并拒绝旧代次清单与逐
   assert.equal(await fs.readFile(docPath, 'utf8'), legacyDocText, '旧代次文档原文应保留');
 });
 
-test('同一进程与跨进程均拒绝重复打开；关闭后可重新打开', async (t) => {
+test('跨批次读取全部文档，第二批损坏仍拒绝打开且修复后能重试', async (t) => {
+  const root = await createTempRoot(t);
+  const project = await ProjectFiles.initialize(root, { name: '批量读取', projectId: PROJECT_ID });
+  await project.close();
+  const ids = Array.from({ length: 65 }, () => randomUUID()).sort();
+  const writeDoc = (id: string) => fs.writeFile(
+    path.join(root, 'data', id + '.json'), serializeFileMetadata(fileInput(id, id + '.txt')),
+  );
+  await Promise.all(ids.map(writeDoc));
+  const damaged = ids[40]!;
+  await fs.writeFile(path.join(root, 'data', damaged + '.json'), '{');
+  assert.equal((await captureError(ProjectFiles.open(root))).code, 'INVALID_METADATA');
+  await writeDoc(damaged);
+  const reopened = await ProjectFiles.open(root);
+  t.after(() => reopened.close());
+  assert.deepEqual(reopened.snapshot.missingIds, ids);
+  assert.equal(reopened.snapshot.files.length, ids.length);
+});
+
+test('同一进程与跨进程均拒绝重复打开；旧锁和进程崩溃不阻止重开', async (t) => {
   const base = await createTempRoot(t);
   const root = path.join(base, 'project');
   const project = await ProjectFiles.initialize(root, { name: '示例项目', projectId: PROJECT_ID });
@@ -382,17 +401,12 @@ test('同一进程与跨进程均拒绝重复打开；关闭后可重新打开',
   assert.equal(sameProcess.code, 'ALREADY_OPEN');
 
   const lockFile = path.join(root, 'config', 'project.lock');
-  const lockRaw = await fs.readFile(lockFile, 'utf8');
   await project.close();
-  assert.equal((await fs.readdir(path.join(root, 'config'))).includes('project.lock'), false);
-
-  // 手工放置他人写锁模拟其他进程占用。
-  await fs.writeFile(lockFile, lockRaw);
-  const locked = await captureError(ProjectFiles.open(root));
-  assert.equal(locked.code, 'LOCKED');
-  await fs.rm(lockFile);
+  // 旧版本崩溃时可能只写了一部分，兼容但不修改遗留内容。
+  await fs.writeFile(lockFile, '{"pid":');
   const reopened = await ProjectFiles.open(root);
   await reopened.close();
+  assert.equal(await fs.readFile(lockFile, 'utf8'), '{"pid":');
 
   // 真实子进程打开期间，父进程必须被写锁拒绝。
   const moduleUrl = new URL('../src/repositories/project-files.ts', import.meta.url).href;
@@ -436,7 +450,7 @@ test('同一进程与跨进程均拒绝重复打开；关闭后可重新打开',
   const crossProcess = await captureError(ProjectFiles.open(root));
   assert.equal(crossProcess.code, 'LOCKED');
   const exitPromise = new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
-  child.stdin.end();
+  assert.ok(child.kill('SIGKILL'));
   await exitPromise;
   const afterClose = await ProjectFiles.open(root);
   await afterClose.close();

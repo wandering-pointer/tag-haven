@@ -1222,6 +1222,11 @@ export class ProjectIndex {
     }
   }
 
+  /** 打开时只确认投影是否存在，完整内容在状态核对时读取。 */
+  async hasProject(id: string): Promise<boolean> {
+    return (await this.prisma.projectIndex.findUnique({ where: { id }, select: { id: true } })) !== null;
+  }
+
   /**
    * 按项目读取投影数据；项目没有投影时返回 null。
    * 返回的字段名与元数据模型对齐，可直接作为检索服务的只读输入。

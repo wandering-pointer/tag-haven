@@ -15,6 +15,7 @@ import type { LightMyRequestResponse } from 'fastify';
 import { createApp, type RegisterProjectRoutes } from '../src/app.js';
 import { registerProjectRoutes } from '../src/routes/project.js';
 import { MAX_IMAGE_PREVIEW_MAX_BYTES, MAX_PREVIEW_MAX_BYTES } from '../src/services/preview.js';
+import { ProjectFiles } from '../src/repositories/project-files.js';
 import { ProjectService } from '../src/services/project.js';
 
 /** 测试用固定 UUID：项目。 */
@@ -370,9 +371,8 @@ test('按请求切换真实项目目录，释放旧锁，交错写入只作用�
   await fs.mkdir(other);
   expectJson(await request('POST', '/initialize', { name: '甲' }));
   expectJson(await request('POST', '/initialize', { name: '乙' }, other));
-  const lock = (root: string) => path.join(root, 'config', 'project.lock');
-  await assert.rejects(fs.stat(lock(projectRoot)), { code: 'ENOENT' });
-  assert.ok((await fs.stat(lock(other))).isFile());
+  await (await ProjectFiles.open(projectRoot)).close();
+  await assert.rejects(ProjectFiles.open(other), { code: 'ALREADY_OPEN' });
   const writes = await Promise.all([projectRoot, other].map((root, index) =>
     request('POST', '/tags', { name: `预设${index}`, expectedRevision: 1 }, root),
   ));
@@ -380,7 +380,7 @@ test('按请求切换真实项目目录，释放旧锁，交错写入只作用�
   for (const [index, root] of [projectRoot, other].entries()) {
     const state = expectJson<StateBody>(await request('GET', '/state', undefined, root));
     assert.deepEqual(state.manifest?.tags.map((tag) => tag.name), [`预设${index}`]);
-    await assert.rejects(fs.stat(lock(index === 0 ? other : projectRoot)), { code: 'ENOENT' });
+    await (await ProjectFiles.open(index === 0 ? other : projectRoot)).close();
   }
 });
 

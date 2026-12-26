@@ -527,7 +527,7 @@ export class ProjectService {
       this.index = new ProjectIndex(database.prisma);
       const snapshot = this.snapshotOf(files);
       if (initializing || database.created || (!this.injected &&
-          !(await this.index.readProject(snapshot.manifest.projectId)))) {
+          !(await this.index.hasProject(snapshot.manifest.projectId)))) {
         await this.tryReplaceIndex(snapshot);
       }
       this.files = files;
@@ -689,8 +689,7 @@ export class ProjectService {
   }
 
   /** 组合已初始化项目的完整状态响应。 */
-  private async buildState(files: ProjectFiles): Promise<ProjectStateReady> {
-    const snapshot = this.snapshotOf(files);
+  private async buildState(files: ProjectFiles, snapshot = this.snapshotOf(files)): Promise<ProjectStateReady> {
     const indexStatus = await this.inspectIndex(snapshot);
     const missing = new Set(snapshot.missingIds);
     return {
@@ -707,12 +706,14 @@ export class ProjectService {
   /** 读取当前状态：未初始化与已初始化分别返回不同状态。 */
   getState(): Promise<ProjectState> {
     return this.enqueue(async () => {
+      const alreadyOpen = this.files !== null;
       const files = await this.ensureOpened();
       if (files === null) {
         return { status: 'uninitialized' } satisfies ProjectStateUninitialized;
       }
-      await this.withFiles(() => files.scanDirectories());
-      return this.buildState(files);
+      // 首次打开已扫描原件。后续状态请求仍刷新目录，并直接消费刷新返回的快照。
+      const snapshot = alreadyOpen ? await this.withFiles(() => files.scanDirectories()) : this.snapshotOf(files);
+      return this.buildState(files, snapshot);
     });
   }
 
