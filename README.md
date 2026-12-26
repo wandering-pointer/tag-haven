@@ -2,11 +2,13 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**Tag local audio, video, and images so you can find and reuse them later.**
+**A local media manager that stores tags and notes in one human-readable, editable JSON file per media file.**
 
-TagHaven helps you organize your personal media collection. Add tags and notes by topic, scene, or intended use, then find files by tag, keyword, or folder. TagHaven focuses on audio, video, and images, but you can also add, tag, and search other file types.
+TagHaven helps you organize personal collections of images, videos, and audio. Combine tags, keywords, and folder filters to find files. Each project keeps its own originals and metadata on your computer. No account or cloud service is required.
 
-> **TagHaven is a prototype.** Features, the interface, and data formats may change. Try a sample project first and back up your originals before working with important files.
+**JSON is the source of truth for metadata. SQLite holds a rebuildable search index.** You can inspect and edit tags and notes in a text editor, or write scripts to process, export, and migrate metadata in bulk. Neither workflow requires running TagHaven or connecting to a database.
+
+> **TagHaven is a prototype.** Features, the interface, and data formats may change. Back up the entire project folder before working with important media.
 
 ## Features
 
@@ -14,12 +16,40 @@ TagHaven helps you organize your personal media collection. Add tags and notes b
 - **Find files.** Filter by tag, filename keyword, or folder, or browse files that have no tags yet.
 - **Preview files and add notes.** Preview supported text and image files, save notes for each file, and generate thumbnails for images and videos.
 - **Maintain your projects.** Scan for files to add, reconnect originals after moving them, and rebuild the search index when needed.
-- **Back up or move a project.** Each project folder holds the originals, JSON metadata, and a rebuildable SQLite search index. Copy the whole folder to back up or transfer the project.
 - **Choose your interface language.** Select Simplified Chinese or English in Settings, or follow your system language.
 
-## Data and privacy
+## Project layout
 
-TagHaven runs locally and requires no account or cloud service. Your originals stay on your computer. JSON files in the project folder store tags, notes, and other metadata. SQLite speeds up searches. If the index becomes corrupted, you can rebuild it from the JSON files.
+Each project lives in its own directory. This example shows the main entries, with `media/` as a user-created subfolder.
+
+```text
+media-library/
+├── config/
+│   ├── manifest.json           # Project manifest, tag presets, and tag groups
+│   ├── index.db                # Rebuildable SQLite search index
+│   ├── thumbnails/             # Thumbnail cache
+│   └── recovery/               # Recovery records for interrupted writes
+├── files/                      # Original media files
+│   └── media/
+│       ├── cover.jpg
+│       ├── clip.mp4
+│       └── track.mp3
+└── data/                       # One metadata document per original
+    └── media/
+        ├── cover.jpg.json
+        ├── clip.mp4.json
+        └── track.mp3.json
+```
+
+The `data/` directory mirrors the folder structure of `files/`, where the originals live. By default, each metadata file takes the full original filename, including its extension, and appends `.json`. The [metadata specification](docs/设计/元数据模型.md) (in Chinese) covers long names, reserved names, and directory conflicts.
+
+Each document is indented UTF-8 JSON. The `relativePath` field points to the original, and `fileId` is a UUID that stays stable across renames and moves. The `tags` array contains tag names directly, and the optional `note` field contains plain text. Reading tags requires no ID lookups or access to a preset list.
+
+## Editing metadata offline
+
+**Close the project and back it up before editing JSON by hand or running a batch script.** When changing tags and notes, preserve the document structure, identifiers, and paths. TagHaven validates the JSON when you reopen the project. If the index is out of sync, rebuild it before searching or making further changes.
+
+Copy the entire project folder to back up or move the originals, project settings, and metadata together. Rebuilding the index cannot restore missing originals.
 
 **Permanent deletion removes the original file and bypasses the trash.** Check your selection carefully before confirming.
 
@@ -59,7 +89,7 @@ By default, the development servers use these addresses.
 - **Local server** — Node.js, Fastify, Prisma, and SQLite
 - **Desktop** — Electron
 
-The frontend and backend live in `apps/`, with shared types in `packages/`. You can develop and test them independently. The project's JSON files are the source of truth for metadata. SQLite stores a searchable index derived from that metadata.
+The frontend and backend live in `apps/`, with shared types in `packages/`. You can develop and test them independently.
 
 ## Development checks
 
