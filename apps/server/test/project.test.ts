@@ -714,7 +714,7 @@ test('文件赋标：直接追加、按名称、按快捷组、移除与修订�
 test('预设重命名、移除与项目重开不改变文件标签及其可检索性', async (t) => {
   const context = await createTestContext(t);
   const { fileId } = await initializeAndAdoptFile(context, 'a.txt', 'A', ['重要', '报告', '自定义']);
-  const docPath = path.join(context.projectRoot, 'data', fileId + '.json');
+  const docPath = path.join(context.projectRoot, 'data', 'a.txt.json');
   const before = await fs.readFile(docPath, 'utf8');
   const doc = JSON.parse(before);
   assert.equal(doc.formatVersion, 2);
@@ -1138,7 +1138,7 @@ test('关闭期间同修订离线编辑标签、赋标与成员顺序：旧索�
     }
     await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
-    const docPath = path.join(context.projectRoot, 'data', 'docs', `${adopted.fileId}.json`);
+    const docPath = path.join(context.projectRoot, 'data', 'docs', '报告.md.json');
     const doc = JSON.parse(await fs.readFile(docPath, 'utf8')) as {
       revision: number;
       updatedAt: string;
@@ -2458,7 +2458,7 @@ test('永久删除接口：删除在线原件、元数据与缩略图并同步�
     code: 'ENOENT',
   });
   await assert.rejects(
-    fs.stat(path.join(context.projectRoot, 'data', 'docs', `${fileId}.json`)),
+    fs.stat(path.join(context.projectRoot, 'data', 'docs', '删除.md.json')),
     { code: 'ENOENT' },
   );
   await assert.rejects(
@@ -2513,7 +2513,7 @@ test('永久删除接口：删除在线原件、元数据与缩略图并同步�
     404,
   );
   assert.match(missingMessage, /原件不存在/);
-  assert.ok(await fs.stat(path.join(context.projectRoot, 'data', 'docs', `${missingId}.json`)));
+  assert.ok(await fs.stat(path.join(context.projectRoot, 'data', 'docs', '离线.md.json')));
   assert.ok(await fs.stat(path.join(context.projectRoot, 'config', 'thumbnails', `${missingId}.png`)));
   expectJson<{ missingIds: string[] }>(await context.request('POST', '/refresh'));
   const afterMissing = expectJson<StateBody>(await context.request('GET', '/state'));

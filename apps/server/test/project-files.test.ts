@@ -98,24 +98,21 @@ async function writeThumbnail(root: string, fileId: string, content = 'thumb'): 
   await fs.writeFile(path.join(directory, `${fileId}.png`), content);
 }
 
-/** 构造更新逐文件文档的恢复目标。 */
-function updateDocTarget(
-  fileId: string,
-  oldContent: string,
-  newContent: string,
-): Record<string, unknown> {
-  return {
-    relativePath: `data/${fileId}.json`,
-    oldSha256: sha256(oldContent),
+/** 改名先发布新文档，再清理旧路径。 */
+function renameDocTargets(oldContent: string, newContent: string): Record<string, unknown>[] {
+  return [{
+    relativePath: `data/${JSON.parse(newContent).relativePath}.json`,
+    oldSha256: null,
     newSha256: sha256(newContent),
     content: newContent,
-  };
+  }, deleteDocTarget(oldContent)];
 }
 
-/** 构造删除逐文件文档的恢复目标。 */
-function deleteDocTarget(fileId: string, oldContent: string): Record<string, unknown> {
+/** 删除目标保留旧原文，供中断后核对文件身份。 */
+function deleteDocTarget(oldContent: string): Record<string, unknown> {
   return {
-    relativePath: `data/${fileId}.json`,
+    relativePath: `data/${JSON.parse(oldContent).relativePath}.json`,
+    oldContent,
     oldSha256: sha256(oldContent),
     newSha256: null,
     content: null,
@@ -300,7 +297,7 @@ test('文件标识重复与项目归属错误在打开时被拒绝', async (t) =
     ...fileInput('cccccccc-0000-4000-8000-000000000002', 'b.txt'),
     projectId: 'dddddddd-0000-4000-8000-000000000001',
   };
-  const badDocPath = path.join(root, 'data', `${badRef.fileId}.json`);
+  const badDocPath = path.join(root, 'data', 'b.txt.json');
   await fs.writeFile(badDocPath, serializeFileMetadata(badRef));
   const refError = await captureError(ProjectFiles.open(root));
   assert.equal(refError.code, 'INVALID_METADATA');
@@ -311,7 +308,7 @@ test('文件标识重复与项目归属错误在打开时被拒绝', async (t) =
   // 同一文件标识出现在另一镜像目录：文件名与 fileId 各自合法，但集合内标识重复。
   // 镜像目录与 relativePath 不一致会先被拒绝；无论如何都不得放行重复标识。
   const duplicate = { ...fileA, relativePath: 'other/other.txt' };
-  const duplicatePath = path.join(root, 'data', 'other', `${duplicate.fileId}.json`);
+  const duplicatePath = path.join(root, 'data', 'other', 'other.txt.json');
   await fs.mkdir(path.dirname(duplicatePath), { recursive: true });
   await fs.writeFile(duplicatePath, serializeFileMetadata(duplicate));
   const duplicateError = await captureError(ProjectFiles.open(root));
@@ -352,7 +349,7 @@ test('open 接受不依赖预设的文件标签，并拒绝旧代次清单与逐
   assert.equal(await fs.readFile(manifestPath, 'utf8'), legacyManifestText, '旧代次清单原文应保留');
   await fs.writeFile(manifestPath, manifestText);
 
-  const docPath = path.join(root, 'data', `${fileId}.json`);
+  const docPath = path.join(root, 'data', `a.txt.json`);
   const legacyDocText = `${JSON.stringify(
     {
       formatVersion: 1,
@@ -379,11 +376,11 @@ test('跨批次读取全部文档，第二批损坏仍拒绝打开且修复后�
   await project.close();
   const ids = Array.from({ length: 65 }, () => randomUUID()).sort();
   const writeDoc = (id: string) => fs.writeFile(
-    path.join(root, 'data', id + '.json'), serializeFileMetadata(fileInput(id, id + '.txt')),
+    path.join(root, 'data', id + '.txt.json'), serializeFileMetadata(fileInput(id, id + '.txt')),
   );
   await Promise.all(ids.map(writeDoc));
   const damaged = ids[40]!;
-  await fs.writeFile(path.join(root, 'data', damaged + '.json'), '{');
+  await fs.writeFile(path.join(root, 'data', damaged + '.txt.json'), '{');
   assert.equal((await captureError(ProjectFiles.open(root))).code, 'INVALID_METADATA');
   await writeDoc(damaged);
   const reopened = await ProjectFiles.open(root);
@@ -513,7 +510,7 @@ test('adoptFile 必须显式确认，落地镜像文档并记录观察值', asyn
   assert.equal(adopted.observation?.modifiedAt, (await fs.stat(path.join(root, 'files', 'docs', 'a.txt'))).mtime.toISOString());
   assert.equal(adopted.createdAt, '2025-03-04T05:06:07.000Z');
 
-  const docPath = path.join(root, 'data', 'docs', `${adopted.fileId}.json`);
+  const docPath = path.join(root, 'data', 'docs', `a.txt.json`);
   const onDisk = JSON.parse(await fs.readFile(docPath, 'utf8')) as FileMetadata;
   assert.deepEqual(onDisk, adopted);
   assert.ok(!('tagIds' in onDisk));
@@ -600,8 +597,8 @@ test('rebindFile 在外部移动后保留身份、标签与来源，只改项目
   assert.deepEqual(after.missingIds, []);
 
   // 旧镜像文档已清理，新镜像文档包含完整元数据；原件本身未被移动或改写。
-  await assert.rejects(fs.stat(path.join(root, 'data', `${fileId}.json`)), { code: 'ENOENT' });
-  const newDocPath = path.join(root, 'data', 'moved', `${fileId}.json`);
+  await assert.rejects(fs.stat(path.join(root, 'data', `old.txt.json`)), { code: 'ENOENT' });
+  const newDocPath = path.join(root, 'data', 'moved', `renamed.txt.json`);
   assert.equal(await fs.readFile(newDocPath, 'utf8'), serializeFileMetadata(rebound));
   assert.equal(await fs.readFile(path.join(root, 'files', 'moved', 'renamed.txt'), 'utf8'), 'hello');
   await assert.rejects(fs.stat(path.join(root, 'files', 'old.txt')), { code: 'ENOENT' });
@@ -692,7 +689,7 @@ test('rebindFile 校验显式确认、预期修订、路径与旧新原件状态
   assert.equal(renamed.fileId, fileA);
   assert.equal(renamed.relativePath, 'renamed.txt');
   assert.equal(renamed.revision, 2);
-  assert.equal(await fs.readFile(path.join(root, 'data', `${fileA}.json`), 'utf8'), serializeFileMetadata(renamed));
+  assert.equal(await fs.readFile(path.join(root, 'data', `renamed.txt.json`), 'utf8'), serializeFileMetadata(renamed));
   assert.equal(await fs.readFile(path.join(root, 'files', 'renamed.txt'), 'utf8'), 'a');
   // 已推进的修订不再匹配旧预期值。
   assert.equal(
@@ -737,8 +734,8 @@ test('跨目录移动先发布新镜像文档再清理旧文档，恢复记录�
   };
   const oldContent = serializeFileMetadata(oldFile);
   const newContent = serializeFileMetadata(newFile);
-  const oldDocPath = path.join(root, 'data', 'a', `${fileId}.json`);
-  const newDocPath = path.join(root, 'data', 'b', `${fileId}.json`);
+  const oldDocPath = path.join(root, 'data', 'a', 'old.txt.json');
+  const newDocPath = path.join(root, 'data', 'b', 'new.txt.json');
   await fs.mkdir(path.dirname(oldDocPath), { recursive: true });
   await fs.mkdir(path.dirname(newDocPath), { recursive: true });
 
@@ -752,13 +749,14 @@ test('跨目录移动先发布新镜像文档再清理旧文档，恢复记录�
       createdAt: '2025-03-04T05:06:07.100Z',
       targets: [
         {
-          relativePath: `data/b/${fileId}.json`,
+          relativePath: 'data/b/new.txt.json',
           oldSha256: null,
           newSha256: sha256(newContent),
           content: newContent,
         },
         {
-          relativePath: `data/a/${fileId}.json`,
+          relativePath: 'data/a/old.txt.json',
+          oldContent,
           oldSha256: sha256(oldContent),
           newSha256: null,
           content: null,
@@ -840,9 +838,9 @@ test('commit 原子写入清单与文档并校验引用、身份与外部修改'
     [fileBId, fileAId],
   );
 
-  const docA = await fs.readFile(path.join(root, 'data', `${fileAId}.json`), 'utf8');
+  const docA = await fs.readFile(path.join(root, 'data', `note.txt.json`), 'utf8');
   assert.equal(docA, serializeFileMetadata(fileA));
-  const docB = await fs.readFile(path.join(root, 'data', 'docs', '报告', `${fileBId}.json`), 'utf8');
+  const docB = await fs.readFile(path.join(root, 'data', 'docs', '报告', `年度.pdf.json`), 'utf8');
   assert.equal(docB, serializeFileMetadata(fileB));
   const manifestOnDisk = await fs.readFile(path.join(root, 'config', 'manifest.json'), 'utf8');
   assert.equal(manifestOnDisk, serializeProjectManifest(nextManifest));
@@ -876,11 +874,11 @@ test('commit 原子写入清单与文档并校验引用、身份与外部修改'
   const conflict = await captureError(project.commit({ files: [updatedFileA] }));
   assert.equal(conflict.code, 'CONFLICT');
   assert.equal(await fs.readFile(manifestPath, 'utf8'), externalManifest, '外部内容不得被覆盖');
-  assert.equal(await fs.readFile(path.join(root, 'data', `${fileAId}.json`), 'utf8'), docA);
+  assert.equal(await fs.readFile(path.join(root, 'data', `note.txt.json`), 'utf8'), docA);
 
   // 外部修改文档后拒绝覆盖。
   await fs.writeFile(manifestPath, manifestOnDisk);
-  const docAPath = path.join(root, 'data', `${fileAId}.json`);
+  const docAPath = path.join(root, 'data', `note.txt.json`);
   const externalDoc = `${docA} `;
   await fs.writeFile(docAPath, externalDoc);
   const docConflict = await captureError(project.commit({ files: [updatedFileA] }));
@@ -899,7 +897,7 @@ test('跨目录移动文件：文档镜像随父目录迁移并保持文件标�
   const fileId = 'cccccccc-0000-4000-8000-000000000001';
   const initial = fileInput(fileId, 'a/note.txt');
   await project.commit({ files: [initial] });
-  const oldDocPath = path.join(root, 'data', 'a', `${fileId}.json`);
+  const oldDocPath = path.join(root, 'data', 'a', `note.txt.json`);
   assert.ok((await fs.stat(oldDocPath)).isFile());
 
   const moved = { ...initial, relativePath: 'b/c/note.txt', revision: 2 };
@@ -907,7 +905,7 @@ test('跨目录移动文件：文档镜像随父目录迁移并保持文件标�
   assert.equal(result.snapshot.files[0]?.relativePath, 'b/c/note.txt');
 
   await assert.rejects(fs.stat(oldDocPath), { code: 'ENOENT' });
-  const newDocPath = path.join(root, 'data', 'b', 'c', `${fileId}.json`);
+  const newDocPath = path.join(root, 'data', 'b', 'c', `note.txt.json`);
   assert.equal(await fs.readFile(newDocPath, 'utf8'), serializeFileMetadata(moved));
 
   // 移动后的文档在重新打开时通过校验。
@@ -947,7 +945,7 @@ test('刷新与候选扫描不自动改写已有归属', async (t) => {
   assert.equal(refreshed.files.length, 1, '缺失原件不应删除文档');
   assert.equal(refreshed.files[0]?.fileId, adopted.fileId);
   const docs = await fs.readdir(path.join(root, 'data', 'sub'));
-  assert.deepEqual(docs, [`${adopted.fileId}.json`], '扫描不应生成新文档');
+  assert.deepEqual(docs, [`a.txt.json`], '扫描不应生成新文档');
 
   // 重新打开后依然按当前原件计算缺失，不需要常驻监听。
   await project.close();
@@ -1010,7 +1008,7 @@ test('多目标提交通过恢复记录补完：已新版跳过、旧版继续',
   const existing = fileInput(existingId, 'existing.txt', ['重要']);
   await project.commit({ files: [existing] });
   const oldManifestText = await fs.readFile(path.join(root, 'config', 'manifest.json'), 'utf8');
-  const oldDocText = await fs.readFile(path.join(root, 'data', `${existingId}.json`), 'utf8');
+  const oldDocText = await fs.readFile(path.join(root, 'data', `existing.txt.json`), 'utf8');
   await project.close();
 
   const newManifest = manifestInput({
@@ -1044,13 +1042,13 @@ test('多目标提交通过恢复记录补完：已新版跳过、旧版继续',
         content: newManifestText,
       },
       {
-        relativePath: `data/${existingId}.json`,
+        relativePath: `data/existing.txt.json`,
         oldSha256: sha256(oldDocText),
         newSha256: sha256(newExistingText),
         content: newExistingText,
       },
       {
-        relativePath: `data/docs/${newFileId}.json`,
+        relativePath: 'data/docs/new.txt.json',
         oldSha256: null,
         newSha256: sha256(newFileText),
         content: newFileText,
@@ -1080,8 +1078,8 @@ test('多目标提交通过恢复记录补完：已新版跳过、旧版继续',
       [existingId, '重要,报告'],
     ],
   );
-  assert.equal(await fs.readFile(path.join(root, 'data', `${existingId}.json`), 'utf8'), newExistingText);
-  assert.equal(await fs.readFile(path.join(root, 'data', 'docs', `${newFileId}.json`), 'utf8'), newFileText);
+  assert.equal(await fs.readFile(path.join(root, 'data', `existing.txt.json`), 'utf8'), newExistingText);
+  assert.equal(await fs.readFile(path.join(root, 'data', 'docs', 'new.txt.json'), 'utf8'), newFileText);
   assert.deepEqual(await fs.readdir(recordDir), [], '完成的恢复记录应被清理');
   await assert.rejects(fs.stat(tempData), { code: 'ENOENT' });
   await assert.rejects(fs.stat(tempConfig), { code: 'ENOENT' });
@@ -1101,7 +1099,7 @@ test('恢复记录遇到未知内容时保留现场并拒绝打开', async (t) =
   const newManifestText = serializeProjectManifest(newManifest);
   const newFileId = 'cccccccc-0000-4000-8000-000000000002';
   const newFileText = serializeFileMetadata(fileInput(newFileId, 'docs/new.txt'));
-  const docAbsPath = path.join(root, 'data', 'docs', `${newFileId}.json`);
+  const docAbsPath = path.join(root, 'data', 'docs', 'new.txt.json');
   await fs.mkdir(path.dirname(docAbsPath), { recursive: true });
   await fs.writeFile(docAbsPath, 'someone else wrote this');
 
@@ -1119,7 +1117,7 @@ test('恢复记录遇到未知内容时保留现场并拒绝打开', async (t) =
         content: newManifestText,
       },
       {
-        relativePath: `data/docs/${newFileId}.json`,
+        relativePath: 'data/docs/new.txt.json',
         oldSha256: null,
         newSha256: sha256(newFileText),
         content: newFileText,
@@ -1388,7 +1386,7 @@ test('renameFile 重命名原件并保留身份、标签、备注与来源，名
   await assert.rejects(fs.stat(path.join(root, 'files', 'docs', 'a.txt')), { code: 'ENOENT' });
   assert.equal(await fs.readFile(path.join(root, 'files', 'docs', 'b.txt'), 'utf8'), 'hello');
   assert.equal(
-    await fs.readFile(path.join(root, 'data', 'docs', `${fileId}.json`), 'utf8'),
+    await fs.readFile(path.join(root, 'data', 'docs', `b.txt.json`), 'utf8'),
     serializeFileMetadata(renamed.file),
   );
   // 改名保留缩略图缓存（内容与文件标识未变）。
@@ -1456,7 +1454,7 @@ test('renameFile 拒绝非法名称、修订冲突、占用目标、缺失原件
       fileInput(fileD, 'dir/linked.txt'),
     ],
   });
-  const docTextBefore = await fs.readFile(path.join(root, 'data', 'dir', `${fileA}.json`), 'utf8');
+  const docTextBefore = await fs.readFile(path.join(root, 'data', 'dir', `a.txt.json`), 'utf8');
 
   for (const badName of ['', '   ', 'a/b.txt', '../x', 'x.txt.', ' x.txt', 'con', 'a?b.txt', 'a\tb', 'a:b.txt']) {
     const error = await captureError(project.renameFile(fileA, badName, { expectedRevision: 1 }));
@@ -1474,7 +1472,7 @@ test('renameFile 拒绝非法名称、修订冲突、占用目标、缺失原件
   assert.equal((await captureError(project.renameFile(fileA, 'b.txt', { expectedRevision: 1 }))).code, 'CONFLICT');
   assert.equal((await captureError(project.renameFile(fileA, 'loose.txt', { expectedRevision: 1 }))).code, 'CONFLICT');
   assert.equal(await fs.readFile(path.join(root, 'files', 'dir', 'loose.txt'), 'utf8'), 'loose');
-  assert.equal(await fs.readFile(path.join(root, 'data', 'dir', `${fileA}.json`), 'utf8'), docTextBefore);
+  assert.equal(await fs.readFile(path.join(root, 'data', 'dir', `a.txt.json`), 'utf8'), docTextBefore);
 
   // 原件缺失时拒绝重命名。
   await fs.rm(path.join(root, 'files', 'dir', 'gone.txt'));
@@ -1585,7 +1583,7 @@ test('deleteFile 永久删除在线原件、逐文件文档与缩略图；缺失
   const removed = await project.deleteFile(fileA.toUpperCase(), { expectedRevision: 1 });
   assert.deepEqual(removed, docA);
   await assert.rejects(fs.stat(path.join(root, 'files', 'a.txt')), { code: 'ENOENT' });
-  await assert.rejects(fs.stat(path.join(root, 'data', `${fileA}.json`)), { code: 'ENOENT' });
+  await assert.rejects(fs.stat(path.join(root, 'data', `a.txt.json`)), { code: 'ENOENT' });
   await assert.rejects(
     fs.stat(path.join(root, 'config', 'thumbnails', `${fileA}.png`)),
     { code: 'ENOENT' },
@@ -1616,7 +1614,7 @@ test('deleteFile 永久删除在线原件、逐文件文档与缩略图；缺失
   await fs.rm(path.join(root, 'files', 'c.txt'));
   const missingError = await captureError(project.deleteFile(fileC, { expectedRevision: 1 }));
   assert.equal(missingError.code, 'NOT_FOUND');
-  assert.ok(await fs.stat(path.join(root, 'data', `${fileC}.json`)));
+  assert.ok(await fs.stat(path.join(root, 'data', `c.txt.json`)));
 
   // 原件路径为链接时拒绝。
   await fs.rm(path.join(root, 'files', 'd.txt'));
@@ -1630,7 +1628,7 @@ test('deleteFile 永久删除在线原件、逐文件文档与缩略图；缺失
     const error = await captureError(project.deleteFile(fileD, { expectedRevision: 1 }));
     assert.equal(error.code, 'CONFLICT');
     assert.equal(await fs.readFile(path.join(outside, 'secret.txt'), 'utf8'), 'secret');
-    assert.ok(await fs.stat(path.join(root, 'data', `${fileD}.json`)));
+    assert.ok(await fs.stat(path.join(root, 'data', `d.txt.json`)));
     await fs.rm(path.join(root, 'files', 'd.txt'), { recursive: true, force: true });
   }
 
@@ -1647,7 +1645,7 @@ test('deleteFile 永久删除在线原件、逐文件文档与缩略图；缺失
     const error = await captureError(project.deleteFile(fileE, { expectedRevision: 1 }));
     assert.equal(error.code, 'CONFLICT');
     assert.equal(await fs.readFile(path.join(root, 'files', 'e.txt'), 'utf8'), 'epsilon');
-    assert.ok(await fs.stat(path.join(root, 'data', `${fileE}.json`)));
+    assert.ok(await fs.stat(path.join(root, 'data', `e.txt.json`)));
     assert.equal(await fs.readFile(path.join(outside, 'secret.txt'), 'utf8'), 'secret');
     await fs.rm(thumbPath, { recursive: true, force: true });
   }
@@ -1761,7 +1759,8 @@ test('恢复重放：原件改名记录在完成前中断时补完原件改名�
       await fs.rename(path.join(root, 'files', 'a.txt'), path.join(root, 'files', 'b.txt'));
     }
     if (scenario === 'after-doc') {
-      await fs.writeFile(path.join(root, 'data', `${fileId}.json`), newContent);
+      await fs.writeFile(path.join(root, 'data', 'b.txt.json'), newContent);
+      await fs.rm(path.join(root, 'data', 'a.txt.json'));
     }
     const operationId = randomUUID();
     await writeRecoveryRecord(root, {
@@ -1769,7 +1768,7 @@ test('恢复重放：原件改名记录在完成前中断时补完原件改名�
       operationId,
       projectId: PROJECT_ID,
       createdAt: '2025-03-04T05:06:07.100Z',
-      targets: [updateDocTarget(fileId, oldContent, newContent)],
+      targets: renameDocTargets(oldContent, newContent),
       diskOperations: [renameOriginalOperation(oldFile, 'b.txt')],
     });
     const opened = await ProjectFiles.open(root);
@@ -1782,7 +1781,7 @@ test('恢复重放：原件改名记录在完成前中断时补完原件改名�
       assert.deepEqual(snapshot.missingIds, []);
       assert.equal(await fs.readFile(path.join(root, 'files', 'b.txt'), 'utf8'), 'hello');
       await assert.rejects(fs.stat(path.join(root, 'files', 'a.txt')), { code: 'ENOENT' });
-      assert.equal(await fs.readFile(path.join(root, 'data', `${fileId}.json`), 'utf8'), newContent);
+      assert.equal(await fs.readFile(path.join(root, 'data', 'b.txt.json'), 'utf8'), newContent);
       assert.deepEqual(await fs.readdir(path.join(root, 'config', 'recovery')), []);
     } finally {
       await opened.close();
@@ -1804,7 +1803,7 @@ test('恢复重放：永久删除记录在完成前中断时补完原件、缩�
     }
     if (scenario === 'after-all') {
       await fs.rm(path.join(root, 'config', 'thumbnails', `${fileId}.png`));
-      await fs.rm(path.join(root, 'data', `${fileId}.json`));
+      await fs.rm(path.join(root, 'data', 'a.txt.json'));
     }
     const operationId = randomUUID();
     await writeRecoveryRecord(root, {
@@ -1812,7 +1811,7 @@ test('恢复重放：永久删除记录在完成前中断时补完原件、缩�
       operationId,
       projectId: PROJECT_ID,
       createdAt: '2025-03-04T05:06:07.100Z',
-      targets: [deleteDocTarget(fileId, serializeFileMetadata(oldFile))],
+      targets: [deleteDocTarget(serializeFileMetadata(oldFile))],
       diskOperations: [
         {
           kind: 'delete-original',
@@ -1838,7 +1837,7 @@ test('恢复重放：永久删除记录在完成前中断时补完原件、缩�
         fs.stat(path.join(root, 'config', 'thumbnails', `${fileId}.png`)),
         { code: 'ENOENT' },
       );
-      await assert.rejects(fs.stat(path.join(root, 'data', `${fileId}.json`)), { code: 'ENOENT' });
+      await assert.rejects(fs.stat(path.join(root, 'data', 'a.txt.json')), { code: 'ENOENT' });
       assert.deepEqual(await fs.readdir(path.join(root, 'config', 'recovery')), []);
     } finally {
       await opened.close();
@@ -1864,7 +1863,7 @@ test('恢复重放：伪造、覆盖、跨文件或指纹不符的磁盘操作�
       operationId: randomUUID(),
       projectId: PROJECT_ID,
       createdAt: '2025-03-04T05:06:07.100Z',
-      targets: [updateDocTarget(fileA, serializeFileMetadata(docA), serializeFileMetadata(newA))],
+      targets: renameDocTargets(serializeFileMetadata(docA), serializeFileMetadata(newA)),
       diskOperations: [renameOriginalOperation(docA, 'b.txt')],
     });
     const error = await captureError(ProjectFiles.open(root));
@@ -1872,11 +1871,11 @@ test('恢复重放：伪造、覆盖、跨文件或指纹不符的磁盘操作�
     assert.equal(await fs.readFile(path.join(root, 'files', 'a.txt'), 'utf8'), 'alpha');
     assert.equal(await fs.readFile(path.join(root, 'files', 'b.txt'), 'utf8'), 'beta');
     assert.equal(
-      await fs.readFile(path.join(root, 'data', `${fileA}.json`), 'utf8'),
+      await fs.readFile(path.join(root, 'data', 'a.txt.json'), 'utf8'),
       serializeFileMetadata(docA),
     );
     assert.equal(
-      await fs.readFile(path.join(root, 'data', `${fileB}.json`), 'utf8'),
+      await fs.readFile(path.join(root, 'data', 'b.txt.json'), 'utf8'),
       serializeFileMetadata(docB),
     );
     assert.ok(await fs.stat(recordPath));
@@ -1895,7 +1894,7 @@ test('恢复重放：伪造、覆盖、跨文件或指纹不符的磁盘操作�
       operationId: randomUUID(),
       projectId: PROJECT_ID,
       createdAt: '2025-03-04T05:06:07.100Z',
-      targets: [updateDocTarget(fileA, serializeFileMetadata(docA), serializeFileMetadata(newA))],
+      targets: renameDocTargets(serializeFileMetadata(docA), serializeFileMetadata(newA)),
       diskOperations: [
         {
           ...renameOriginalOperation(docA, 'b.txt'),
@@ -1905,7 +1904,7 @@ test('恢复重放：伪造、覆盖、跨文件或指纹不符的磁盘操作�
       ],
     });
     const error = await captureError(ProjectFiles.open(root));
-    assert.equal(error.code, 'RECOVERY_CONFLICT');
+    assert.equal(error.code, 'RECOVERY_INVALID');
     assert.equal(await fs.readFile(path.join(root, 'files', 'a.txt'), 'utf8'), 'alpha');
     assert.equal(await fs.readFile(path.join(root, 'files', 'victim.txt'), 'utf8'), 'victim');
     await assert.rejects(fs.stat(path.join(root, 'files', 'b.txt')), { code: 'ENOENT' });
@@ -1925,7 +1924,7 @@ test('恢复重放：伪造、覆盖、跨文件或指纹不符的磁盘操作�
       operationId: randomUUID(),
       projectId: PROJECT_ID,
       createdAt: '2025-03-04T05:06:07.100Z',
-      targets: [updateDocTarget(fileA, serializeFileMetadata(docA), serializeFileMetadata(newA))],
+      targets: renameDocTargets(serializeFileMetadata(docA), serializeFileMetadata(newA)),
       diskOperations: [renameOriginalOperation(docA, 'b.txt')],
     });
     const error = await captureError(ProjectFiles.open(root));
@@ -1943,7 +1942,7 @@ test('恢复重放：伪造、覆盖、跨文件或指纹不符的磁盘操作�
     const docA = files[0] as FileMetadata;
     const newA: FileMetadata = { ...docA, revision: 2, relativePath: 'b.txt' };
     await fs.writeFile(
-      path.join(root, 'data', `${fileA}.json`),
+      path.join(root, 'data', 'a.txt.json'),
       serializeFileMetadata({ ...docA, note: '离线编辑' }),
     );
     const recordPath = await writeRecoveryRecord(root, {
@@ -1951,7 +1950,7 @@ test('恢复重放：伪造、覆盖、跨文件或指纹不符的磁盘操作�
       operationId: randomUUID(),
       projectId: PROJECT_ID,
       createdAt: '2025-03-04T05:06:07.100Z',
-      targets: [updateDocTarget(fileA, serializeFileMetadata(docA), serializeFileMetadata(newA))],
+      targets: renameDocTargets(serializeFileMetadata(docA), serializeFileMetadata(newA)),
       diskOperations: [renameOriginalOperation(docA, 'b.txt')],
     });
     const error = await captureError(ProjectFiles.open(root));
@@ -1984,7 +1983,7 @@ test('恢复重放：伪造、覆盖、跨文件或指纹不符的磁盘操作�
       operationId: randomUUID(),
       projectId: PROJECT_ID,
       createdAt: '2025-03-04T05:06:07.100Z',
-      targets: [deleteDocTarget(fileA, serializeFileMetadata(docA))],
+      targets: [deleteDocTarget(serializeFileMetadata(docA))],
       diskOperations: [
         {
           kind: 'delete-original',
@@ -2001,7 +2000,7 @@ test('恢复重放：伪造、覆盖、跨文件或指纹不符的磁盘操作�
       assert.equal(error.code, 'RECOVERY_CONFLICT');
       // 缩略图链接冲突时，原件与文档都未被删除。
       assert.equal(await fs.readFile(path.join(root, 'files', 'a.txt'), 'utf8'), 'alpha');
-      assert.ok(await fs.stat(path.join(root, 'data', `${fileA}.json`)));
+      assert.ok(await fs.stat(path.join(root, 'data', 'a.txt.json')));
       assert.equal(await fs.readFile(path.join(outside, 'secret.txt'), 'utf8'), 'secret');
       assert.ok(await fs.stat(recordPath));
       await fs.rm(thumbPath, { recursive: true, force: true });
@@ -2012,7 +2011,7 @@ test('恢复重放：伪造、覆盖、跨文件或指纹不符的磁盘操作�
     const error = await captureError(ProjectFiles.open(root));
     assert.equal(error.code, 'RECOVERY_CONFLICT');
     assert.equal(await fs.readFile(path.join(root, 'files', 'a.txt'), 'utf8'), 'changed-externally');
-    assert.ok(await fs.stat(path.join(root, 'data', `${fileA}.json`)));
+    assert.ok(await fs.stat(path.join(root, 'data', 'a.txt.json')));
     assert.ok(await fs.stat(path.join(root, 'config', 'thumbnails', `${fileA}.png`)));
     assert.ok(await fs.stat(recordPath));
   }
@@ -2029,10 +2028,13 @@ test('恢复记录里的磁盘操作必须路径合法、同目录且与受管�
   const newA: FileMetadata = { ...docA, revision: 2, relativePath: 'b.txt' };
   const newContent = serializeFileMetadata(newA);
   const renameOp = renameOriginalOperation(docA, 'b.txt');
-  const validRenameTargets = [updateDocTarget(fileId, oldContent, newContent)];
-  const validDeleteTargets = [deleteDocTarget(fileId, oldContent)];
+  const validRenameTargets = renameDocTargets(oldContent, newContent);
+  const validDeleteTargets = [deleteDocTarget(oldContent)];
 
   const invalidRecords: Array<Record<string, unknown>> = [
+    { targets: [{ ...validDeleteTargets[0], relativePath: `data/${fileId}.json`, oldContent: undefined }] },
+    { targets: [{ ...validDeleteTargets[0], oldContent: undefined }] },
+    { targets: [{ ...validRenameTargets[0], relativePath: `data/${fileId}.json` }] },
     { targets: validRenameTargets, diskOperations: {} },
     { targets: validRenameTargets, diskOperations: ['bad'] },
     {
@@ -2195,4 +2197,88 @@ test('终止扫描不写入；终止纳管只保留完整文档，重开后可�
   assert.equal(remaining.length, paths.length - saved.length);
   await reopened.adoptFiles(remaining, { confirm: true }, new MaintenanceTask());
   assert.equal((await reopened.read()).files.length, paths.length);
+});
+
+test('完整原名区分扩展名，超长、临时文件名、UUID 和镜像目录冲突回退到文件标识', async (t) => {
+  const root = path.join(await createTempRoot(t), 'names');
+  const project = await ProjectFiles.initialize(root, { name: '命名' });
+  const names = ['日落.jpg', '日落.png', 'data.json', 'README', '景'.repeat(85),
+    '.tag-haven-tmp-' + randomUUID(), randomUUID(), 'folder', 'folder.json/note'];
+  await fs.mkdir(path.join(root, 'files', 'folder.json'));
+  for (const name of names) await fs.writeFile(path.join(root, 'files', name), 'test');
+  const files = await project.adoptFiles(names, { confirm: true });
+  await project.close();
+  const reopened = await ProjectFiles.open(root);
+  try {
+    assert.equal((await reopened.read()).files.length, names.length);
+    for (const [index, file] of files.entries()) {
+      const stem = index === 7 ? '.tag-haven-dir-' + file.fileId
+        : index >= 4 && index <= 6 ? file.fileId : file.relativePath;
+      const text = await fs.readFile(path.join(root, 'data', stem + '.json'), 'utf8');
+      assert.deepEqual(JSON.parse(text), file);
+    }
+  } finally {
+    await reopened.close();
+  }
+});
+
+test('普通原件不接受 UUID 命名的文档，拒绝打开且不搬移或重写', async (t) => {
+  const fileId = randomUUID();
+  const { root, files } = await prepareClosedProject(await createTempRoot(t), 'unsupported', [
+    { fileId, relativePath: 'old.txt', content: '1' },
+  ]);
+  const data = path.join(root, 'data');
+  const legacy = path.join(data, fileId + '.json');
+  await fs.rename(path.join(data, 'old.txt.json'), legacy);
+  assert.equal((await captureError(ProjectFiles.open(root))).code, 'CONFLICT');
+  assert.deepEqual(await fs.readdir(data), [fileId + '.json']);
+  assert.equal(await fs.readFile(legacy, 'utf8'), serializeFileMetadata(files[0]!));
+});
+
+test('具名文档改名中断后按原文校验旧身份，补完删除并保留新文档', async (t) => {
+  const root = path.join(await createTempRoot(t), 'recover');
+  const project = await ProjectFiles.initialize(root, { name: '恢复', projectId: PROJECT_ID });
+  await fs.writeFile(path.join(root, 'files', 'a.txt'), 'hello');
+  const file = await project.adoptFile('a.txt', { confirm: true });
+  await project.close();
+  const oldContent = serializeFileMetadata(file);
+  const content = serializeFileMetadata({ ...file, revision: 2, relativePath: 'b.txt' });
+  await fs.rename(path.join(root, 'files', 'a.txt'), path.join(root, 'files', 'b.txt'));
+  await fs.writeFile(path.join(root, 'data', 'b.txt.json'), content);
+  await writeRecoveryRecord(root, {
+    formatVersion: 1, operationId: randomUUID(), projectId: PROJECT_ID,
+    createdAt: '2025-03-04T05:06:07.100Z',
+    targets: [
+      { relativePath: 'data/b.txt.json', oldSha256: null, newSha256: sha256(content), content },
+      { relativePath: 'data/a.txt.json', oldSha256: sha256(oldContent), newSha256: null, content: null, oldContent },
+    ],
+    diskOperations: [renameOriginalOperation(file, 'b.txt')],
+  });
+  const reopened = await ProjectFiles.open(root);
+  try {
+    assert.deepEqual(await fs.readdir(path.join(root, 'data')), ['b.txt.json']);
+    assert.equal((await reopened.read()).files[0]?.fileId, file.fileId);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test('改名目标已有未知 JSON 时拒绝覆盖并保留原件与旧文档', async (t) => {
+  const root = path.join(await createTempRoot(t), 'conflict');
+  const project = await ProjectFiles.initialize(root, { name: '冲突' });
+  try {
+    const original = path.join(root, 'files', 'a.txt');
+    const occupied = path.join(root, 'data', 'b.txt.json');
+    await fs.writeFile(original, 'hello');
+    const file = await project.adoptFile('a.txt', { confirm: true });
+    await fs.writeFile(occupied, '未知内容');
+    const error = await captureError(project.renameFile(file.fileId, 'b.txt', { expectedRevision: 1 }));
+    assert.equal(error.code, 'CONFLICT');
+    assert.equal(await fs.readFile(original, 'utf8'), 'hello');
+    assert.equal(await fs.readFile(occupied, 'utf8'), '未知内容');
+    assert.equal(await fs.readFile(path.join(root, 'data', 'a.txt.json'), 'utf8'), serializeFileMetadata(file));
+    assert.deepEqual(await fs.readdir(path.join(root, 'config', 'recovery')), []);
+  } finally {
+    await project.close();
+  }
 });

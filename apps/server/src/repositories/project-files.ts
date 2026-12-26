@@ -216,6 +216,8 @@ interface DocRecord {
 
 /** 恢复记录中的单个目标；`content === null` 表示删除。 */
 interface RecoveryTarget {
+  /** 具名文档删除后仍需从原文核验文件身份和旧摘要。 */
+  oldContent?: string;
   relativePath: string;
   oldSha256: string | null;
   newSha256: string | null;
@@ -360,16 +362,59 @@ function parseFileInput(value: unknown, label: string): FileMetadata {
   }
 }
 
-/** 计算逐文件文档在数据目录中的镜像位置：`data/<原件父目录>/<fileId>.json`。 */
-function dataDocRelativePathFor(fileId: string, relativePath: string): string {
-  const parentDirectory = getRelativeParentDirectory(relativePath);
-  const prefix = parentDirectory === '' ? '' : `${parentDirectory}/`;
-  return `${DATA_PREFIX}${prefix}${fileId}.json`;
+/** 文件系统常见单段上限，兼顾 UTF-8 字节数与 Windows 文件名长度。 */
+const MAX_DOC_NAME_BYTES = 255;
+
+/** 独立标记目录冲突，原目录移走后仍可识别该文档。 */
+const DIRECTORY_CONFLICT_PREFIX = '.tag-haven-dir-';
+
+/** 超长名称和保留名使用文件标识，目录冲突另加专用前缀。 */
+function uuidDocPath(fileId: string, relativePath: string, prefix = ''): string {
+  const parent = getRelativeParentDirectory(relativePath);
+  return DATA_PREFIX + (parent ? parent + '/' : '') + prefix + fileId + '.json';
 }
 
-/** 计算逐文件文档在数据目录中的镜像位置：`data/<原件父目录>/<fileId>.json`。 */
-function dataDocRelativePath(file: FileMetadata): string {
-  return dataDocRelativePathFor(file.fileId, file.relativePath);
+/** 保留完整扩展名，避开回退名称和启动时清理的临时文件。 */
+function dataDocRelativePathFor(fileId: string, relativePath: string): string {
+  const name = path.posix.basename(relativePath) + '.json';
+  const lower = name.toLowerCase();
+  if (Buffer.byteLength(name) > MAX_DOC_NAME_BYTES || isTempFileName(lower) ||
+      UUID_JSON_FILE_PATTERN.test(lower) || lower.startsWith(DIRECTORY_CONFLICT_PREFIX)) {
+    return uuidDocPath(fileId, relativePath);
+  }
+  return DATA_PREFIX + relativePath + '.json';
+}
+
+/** 读取与恢复只接受按原件名计算的路径或专用的目录冲突路径。 */
+function matchesDocPath(target: string, fileId: string, relativePath: string): boolean {
+  return target === dataDocRelativePathFor(fileId, relativePath) ||
+    target === uuidDocPath(fileId, relativePath, DIRECTORY_CONFLICT_PREFIX);
+}
+
+/** 文档换位先写后删。仅大小写不同且指向同一路径时原子替换即可。 */
+function planDocument(file: FileMetadata, destination: string, previous?: DocRecord): {
+  record: DocRecord;
+  targets: RecoveryTarget[];
+} {
+  const content = serializeFileMetadata(file);
+  const moved = previous !== undefined &&
+    normalizeComparablePath(previous.docRelativePath) !== normalizeComparablePath(destination);
+  const digest = sha256Hex(content);
+  const targets: RecoveryTarget[] = [{
+    relativePath: destination,
+    oldSha256: moved ? null : previous?.digest ?? null,
+    newSha256: digest,
+    content,
+  }];
+  if (moved) {
+    targets.push({
+      relativePath: previous.docRelativePath,
+      oldSha256: previous.digest,
+      newSha256: null,
+      content: null,
+    });
+  }
+  return { record: { file, docRelativePath: destination, digest }, targets };
 }
 
 /** 校验用户给出的新文件名：必须是单个合法路径段，并拒绝跨平台不可用的写法。 */
@@ -441,7 +486,7 @@ function isRecoverySizeBytes(value: unknown): value is string {
 }
 
 /**
- * 判断目标路径是否允许写入：只允许项目清单与数据目录下的 UUID 命名 JSON 文档。
+ * 判断目标路径是否允许写入：只允许项目清单与数据目录下的非临时 JSON 文档。
  * 用于校验提交目标与恢复记录目标，防止借恢复记录越界写文件。
  */
 function isAllowedTargetPath(relativePath: string): boolean {
@@ -457,18 +502,7 @@ function isAllowedTargetPath(relativePath: string): boolean {
     return false;
   }
   const baseName = relativePath.slice(relativePath.lastIndexOf('/') + 1);
-  return UUID_JSON_FILE_PATTERN.test(baseName);
-}
-
-/** 取数据文档目标的文件标识主体；调用前应已确认路径合法。 */
-function readDataTargetFileId(relativePath: string): string {
-  const baseName = relativePath.slice(relativePath.lastIndexOf('/') + 1);
-  return baseName.slice(0, -'.json'.length);
-}
-
-/** 取数据文档目标的父目录（相对于项目根，使用 `/` 分隔）；根层返回 `data`。 */
-function readDataTargetDirectory(relativePath: string): string {
-  return relativePath.slice(0, relativePath.lastIndexOf('/'));
+  return baseName !== '.json' && !isTempFileName(baseName.toLowerCase());
 }
 
 /**
@@ -681,8 +715,12 @@ function parseRecoveryDiskOperations(
       const removed = deletedDocPathsByFileId.get(fileId) ?? [];
       if (kind === 'move-original' && (
         sameParentDirectory(from, to) || path.posix.basename(from) !== path.posix.basename(to) ||
-        removed.length !== 1 || removed[0] !== dataDocRelativePathFor(fileId, originalRelativePathOf(from))
+        removed.length !== 1 || !matchesDocPath(removed[0]!, fileId, originalRelativePathOf(from))
       )) return fail('移动必须保留原名并清理同一标识的旧镜像');
+      if (kind === 'rename-original' && removed.length > 0 &&
+          (removed.length !== 1 || !matchesDocPath(removed[0]!, fileId, originalRelativePathOf(from)))) {
+        return fail('改名必须清理同一标识的旧镜像');
+      }
       if (kind === 'upload-original' && removed.length) return fail('上传不能删除旧镜像');
       const sizeBytes = rawOperation.sizeBytes;
       const modifiedAt = rawOperation.modifiedAt;
@@ -720,9 +758,9 @@ function parseRecoveryDiskOperations(
       ) {
         return fail('原件删除的观察值不合法');
       }
-      const expectedDocPath = dataDocRelativePathFor(fileId, originalRelativePathOf(targetPath));
       const deletedPaths = deletedDocPathsByFileId.get(fileId) ?? [];
-      if (!deletedPaths.includes(expectedDocPath)) {
+      if (writtenDocsByFileId.has(fileId) || deletedPaths.length !== 1 ||
+          !matchesDocPath(deletedPaths[0]!, fileId, originalRelativePathOf(targetPath))) {
         return fail('原件删除未与同一记录中的文件元数据删除目标关联');
       }
       claimPath(targetPath);
@@ -837,7 +875,7 @@ function parseRecoveryRecordText(
     return fail('targets 必须为非空数组');
   }
 
-  const targetKeys = new Set(['relativePath', 'oldSha256', 'newSha256', 'content']);
+  const targetKeys = new Set(['relativePath', 'oldSha256', 'newSha256', 'content', 'oldContent']);
   const seenPaths = new Set<string>();
   const targets: RecoveryTarget[] = [];
   let effectiveManifest: ProjectManifest | null = null;
@@ -893,7 +931,15 @@ function parseRecoveryRecordText(
       }
       effectiveManifest = manifest;
     }
-    targets.push({ relativePath: targetPath, oldSha256, newSha256, content });
+    const oldContent = rawTarget.oldContent;
+    if (oldContent !== undefined) {
+      if (content !== null || typeof oldContent !== 'string' || sha256Hex(oldContent) !== oldSha256) {
+        return fail('删除目标的原文与旧摘要不一致');
+      }
+      targets.push({ relativePath: targetPath, oldSha256, newSha256, content, oldContent });
+    } else {
+      targets.push({ relativePath: targetPath, oldSha256, newSha256, content });
+    }
   }
 
   const manifestForDocs = effectiveManifest ?? currentManifest;
@@ -903,30 +949,24 @@ function parseRecoveryRecordText(
     if (!target.relativePath.startsWith(DATA_PREFIX)) {
       continue;
     }
-    const targetFileId = readDataTargetFileId(target.relativePath);
-    if (target.content === null) {
-      const deletedPaths = deletedDocPathsByFileId.get(targetFileId) ?? [];
-      deletedPaths.push(target.relativePath);
-      deletedDocPathsByFileId.set(targetFileId, deletedPaths);
-      continue;
-    }
+    const text = target.content ?? target.oldContent;
+    if (text === undefined) return fail('删除目标缺少原文');
     let file: FileMetadata;
     try {
-      file = deserializeFileMetadata(target.content);
+      file = deserializeFileMetadata(text);
     } catch {
       return fail(`文档目标内容不合法：${target.relativePath}`);
     }
-    const expectedFileId = readDataTargetFileId(target.relativePath);
-    if (file.fileId !== expectedFileId) {
-      return fail(`文档目标的 fileId 与文件名不一致：${target.relativePath}`);
+    if (!matchesDocPath(target.relativePath, file.fileId, file.relativePath)) {
+      return fail(`文档目标与文件路径或标识不一致：${target.relativePath}`);
     }
-    const targetDirectory = readDataTargetDirectory(target.relativePath);
-    const expectedDirectory = `${DATA_PREFIX}${getRelativeParentDirectory(file.relativePath)}`.replace(
-      /\/$/,
-      '',
-    );
-    if (targetDirectory !== expectedDirectory) {
-      return fail(`文档目标所在目录与 relativePath 不一致：${target.relativePath}`);
+    const targetFileId = file.fileId;
+    if (target.content === null) {
+      if (file.projectId !== projectId) return fail('删除目标的项目标识不一致');
+      const paths = deletedDocPathsByFileId.get(targetFileId) ?? [];
+      paths.push(target.relativePath);
+      deletedDocPathsByFileId.set(targetFileId, paths);
+      continue;
     }
     const referenceIssues = validateFileReferences(file, manifestForDocs);
     if (referenceIssues.length > 0) {
@@ -989,6 +1029,13 @@ export class ProjectFiles {
 
   /** 原件目录下真实存在的子目录（相对路径、已排序），用于空间视图。 */
   private directories: string[] = [];
+  /** 按卷的路径比较规则批量核对镜像目录，避免每次赋标都遍历目录树。 */
+  private directoryKeys = new Set<string>();
+
+  private setDirectories(directories: string[]): void {
+    this.directories = directories;
+    this.directoryKeys = new Set(directories.map(normalizeComparablePath));
+  }
   /** 首次拖放前确认项目卷支持独占发布，避免不支持硬链接的卷留下无法重放的记录。 */
   private linksChecked = false;
 
@@ -1131,7 +1178,7 @@ export class ProjectFiles {
     return this.exclusive(async () => {
       this.assertUsable();
       const tree = await this.scanOriginalTree();
-      this.directories = tree.directories;
+      this.setDirectories(tree.directories);
       return this.buildSnapshot();
     });
   }
@@ -1148,7 +1195,7 @@ export class ProjectFiles {
       const directoryPath = validateInputRelativePath(relativePath, '目录路径');
       await this.ensureDirectoryChain(`${PROJECT_FILES_DIRECTORY}/${directoryPath}`);
       const tree = await this.scanOriginalTree();
-      this.directories = tree.directories;
+      this.setDirectories(tree.directories);
       return this.buildSnapshot();
     });
   }
@@ -1168,7 +1215,7 @@ export class ProjectFiles {
       }
       const newPaths = [...tree.files].filter((relativePath) => !claimedPaths.has(relativePath)).sort();
       this.missingIds = new Set(computeMissingIds(this.docs, tree.files));
-      this.directories = tree.directories;
+      this.setDirectories(tree.directories);
       return { newPaths, missingIds: [...this.missingIds] };
     });
   }
@@ -1262,6 +1309,7 @@ export class ProjectFiles {
         ),
       );
       task?.checkpoint('checking', prepared.length, relativePaths.length);
+      this.setDirectories(tree.directories);
       if (task) {
         await this.commitAdoptions(files, task);
         return files.filter((file) => this.docs.has(file.fileId)).map((file) => structuredClone(file));
@@ -1607,16 +1655,7 @@ export class ProjectFiles {
         nextFileInput.note = existing.note;
       }
       const nextFile = parseFileInput(nextFileInput, '重命名后的逐文件元数据');
-      const newContent = serializeFileMetadata(nextFile);
-      const newDigest = sha256Hex(newContent);
-      const targets: RecoveryTarget[] = [
-        {
-          relativePath: record.docRelativePath,
-          oldSha256: record.digest,
-          newSha256: newDigest,
-          content: newContent,
-        },
-      ];
+      const { targets, record: updated } = planDocument(nextFile, this.documentPath(nextFile), record);
       const diskOperations: RecoveryDiskOperation[] = [
         {
           kind: 'rename-original',
@@ -1630,11 +1669,7 @@ export class ProjectFiles {
       this.validateTargets(targets);
       await this.preflightTargets(targets);
       await this.publishTargets(targets, diskOperations);
-      this.docs.set(fileId, {
-        file: nextFile,
-        docRelativePath: record.docRelativePath,
-        digest: newDigest,
-      });
+      this.docs.set(fileId, updated);
       await this.refreshOriginalState();
       return { file: structuredClone(nextFile), changed: true };
     });
@@ -2055,7 +2090,7 @@ export class ProjectFiles {
         prefix: PROJECT_DATA_DIRECTORY,
       });
       for (const relativePath of dataTree.files) {
-        if (!UUID_JSON_FILE_PATTERN.test(path.posix.basename(relativePath))) {
+        if (!isAllowedTargetPath(DATA_PREFIX + relativePath)) {
           continue;
         }
         const fileInfo = await this.readFileSafe(`${DATA_PREFIX}${relativePath}`, true);
@@ -2063,6 +2098,9 @@ export class ProjectFiles {
           continue;
         }
         const file = deserializeFileMetadata(fileInfo.text);
+        if (!matchesDocPath(DATA_PREFIX + relativePath, file.fileId, file.relativePath)) {
+          throw new ProjectFilesError('RECOVERY_CONFLICT', '文档路径与原件或标识不一致');
+        }
         managed.set(file.relativePath, file.fileId);
       }
     } catch (error) {
@@ -2401,8 +2439,7 @@ export class ProjectFiles {
     const files: FileMetadata[] = [];
     const records = readBatches(dataFiles, async (relativePath) => {
       const docRelativePath = DATA_PREFIX + relativePath;
-      const baseName = path.posix.basename(relativePath);
-      if (!UUID_JSON_FILE_PATTERN.test(baseName)) {
+      if (!isAllowedTargetPath(docRelativePath)) {
         throw new ProjectFilesError('UNKNOWN_CONTENT', `数据目录包含未知内容：${docRelativePath}`);
       }
       const fileInfo = await this.readFileSafe(docRelativePath, false);
@@ -2420,20 +2457,8 @@ export class ProjectFiles {
           { cause: error },
         );
       }
-      const stem = baseName.slice(0, -'.json'.length);
-      if (file.fileId !== stem) {
-        throw new ProjectFilesError('CONFLICT', `文档文件名与 fileId 不一致：${docRelativePath}`);
-      }
-      const directoryRelative = readDataTargetDirectory(docRelativePath);
-      const expectedDirectory = `${DATA_PREFIX}${getRelativeParentDirectory(file.relativePath)}`.replace(
-        /\/$/,
-        '',
-      );
-      if (directoryRelative !== expectedDirectory) {
-        throw new ProjectFilesError(
-          'CONFLICT',
-          `文档所在镜像目录与 relativePath 不一致：${docRelativePath}`,
-        );
+      if (!matchesDocPath(docRelativePath, file.fileId, file.relativePath)) {
+        throw new ProjectFilesError('CONFLICT', `文档路径与原件或标识不一致：${docRelativePath}`);
       }
       return { file, docRelativePath, digest: fileInfo.digest };
     });
@@ -2458,7 +2483,7 @@ export class ProjectFiles {
     this.manifestDigest = manifestInfo.digest;
     this.docs = docs;
     this.missingIds = new Set(computeMissingIds(docs, tree.files));
-    this.directories = tree.directories;
+    this.setDirectories(tree.directories);
   }
 
   /** 读取并规范化项目清单文件，返回清单与磁盘原始摘要。 */
@@ -2498,7 +2523,7 @@ export class ProjectFiles {
   private async refreshOriginalState(task?: MaintenanceTask): Promise<void> {
     const tree = await this.scanOriginalTree(task);
     this.missingIds = new Set(computeMissingIds(this.docs, tree.files));
-    this.directories = tree.directories;
+    this.setDirectories(tree.directories);
   }
 
   /** 确认原件存在、为非链接普通文件并返回其状态（跟随逐段核对后的路径）。 */
@@ -2590,6 +2615,14 @@ export class ProjectFiles {
     }
   }
 
+  /** 同名镜像目录需要容纳子文档，优先为目录保留位置。 */
+  private documentPath(file: FileMetadata): string {
+    const target = dataDocRelativePathFor(file.fileId, file.relativePath);
+    return this.directoryKeys.has(normalizeComparablePath(target.slice(DATA_PREFIX.length)))
+      ? uuidDocPath(file.fileId, file.relativePath, DIRECTORY_CONFLICT_PREFIX)
+      : target;
+  }
+
   /** 可终止的纳管只新增独立文档。先校验整组身份，再逐个原子发布，避免每项重建快照。 */
   private async commitAdoptions(files: FileMetadata[], task: MaintenanceTask): Promise<void> {
     const manifest = this.requireManifest();
@@ -2601,7 +2634,7 @@ export class ProjectFiles {
     const progress = task.progress;
     Object.assign(progress, { phase: 'writing', done: 0, total: files.length });
     const publish = async (file: FileMetadata) => {
-      const relativePath = dataDocRelativePath(file);
+      const relativePath = this.documentPath(file);
       const content = serializeFileMetadata(file);
       const digest = sha256Hex(content);
       const target = { relativePath, content, oldSha256: null, newSha256: digest };
@@ -2767,6 +2800,7 @@ export class ProjectFiles {
     }
 
     const targets: RecoveryTarget[] = [];
+    const updates: DocRecord[] = [];
     const nextManifestContent = serializeProjectManifest(nextManifest);
     const manifestChanged =
       request.manifest !== undefined && nextManifestContent !== serializeProjectManifest(manifest);
@@ -2780,37 +2814,11 @@ export class ProjectFiles {
     }
     if (providedFiles !== undefined) {
       for (const file of providedFiles) {
-        const newDocRelativePath = dataDocRelativePath(file);
-        const newContent = serializeFileMetadata(file);
         const existing = this.docs.get(file.fileId);
-        if (existing !== undefined && existing.docRelativePath !== newDocRelativePath) {
-          // 跨目录移动：先发布新镜像文档，再清理旧文档，两步在同一条恢复决定中；
-          // 中断重放时即使只完成了新文档发布，也不会丢失该文件的最新内容。
-          targets.push({
-            relativePath: newDocRelativePath,
-            oldSha256: null,
-            newSha256: sha256Hex(newContent),
-            content: newContent,
-          });
-          targets.push({
-            relativePath: existing.docRelativePath,
-            oldSha256: existing.digest,
-            newSha256: null,
-            content: null,
-          });
-        } else {
-          const currentContent =
-            existing === undefined ? null : serializeFileMetadata(existing.file);
-          if (currentContent === newContent) {
-            continue;
-          }
-          targets.push({
-            relativePath: newDocRelativePath,
-            oldSha256: existing?.digest ?? null,
-            newSha256: sha256Hex(newContent),
-            content: newContent,
-          });
-        }
+        if (existing && serializeFileMetadata(existing.file) === serializeFileMetadata(file)) continue;
+        const plan = planDocument(file, this.documentPath(file), existing);
+        updates.push(plan.record);
+        targets.push(...plan.targets);
       }
     }
     if (targets.length === 0) {
@@ -2829,15 +2837,7 @@ export class ProjectFiles {
       this.manifest = nextManifest;
       this.manifestDigest = sha256Hex(nextManifestContent);
     }
-    if (providedFiles !== undefined) {
-      for (const file of providedFiles) {
-        this.docs.set(file.fileId, {
-          file,
-          docRelativePath: dataDocRelativePath(file),
-          digest: sha256Hex(serializeFileMetadata(file)),
-        });
-      }
-    }
+    for (const record of updates) this.docs.set(record.file.fileId, record);
     if (pathsChanged) await this.refreshOriginalState();
     return this.buildSnapshot();
   }
@@ -2874,6 +2874,7 @@ export class ProjectFiles {
     for (const target of targets) {
       const current = await this.readFileSafe(target.relativePath, true);
       const currentSha = current === null ? null : current.digest;
+      if (target.content === null && current !== null) target.oldContent = current.text;
       if (currentSha !== target.oldSha256) {
         throw new ProjectFilesError(
           'CONFLICT',
