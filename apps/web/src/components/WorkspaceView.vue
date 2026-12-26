@@ -21,7 +21,7 @@ import ProjectPicker from './ProjectPicker.vue';
 import { closeProjectDirectory } from '../api/recent';
 import { t } from '../i18n';
 import { demoNoticeSuffix, demoNoticeText } from '../workspace/constants';
-import { getDragPayload, takeDragPayload, type DragPayload } from '../workspace/dragState';
+import { type FileDrop, getDragPayload, takeDragPayload, type DragPayload } from '../workspace/dragState';
 import {
   clampPreviewWidth,
   clampSidebarWidth,
@@ -504,6 +504,17 @@ function toggleQueryPanel(): void {
 const spaceTree = ref<InstanceType<typeof SpaceTree>>();
 const fileList = ref<InstanceType<typeof FileList>>();
 const pendingReveal = ref<string | null>(null);
+/** 文件列表使用当前目录，树节点使用松手时的路径。 */
+async function transferFiles(payload: FileDrop, path = active.value.selectedSpace.value ?? ''): Promise<void> {
+  const current = real.value;
+  if (!current || current.busy.value) return;
+  const id = await current.transferFiles(payload, path);
+  if (!id || current !== real.value) return;
+  spaceTree.value?.reveal(path);
+  selectionAnchor.value = id;
+  pendingReveal.value = id;
+}
+
 function revealDirectory(): void {
   const current = active.value;
   const file = current.activeFile.value;
@@ -942,6 +953,8 @@ onBeforeUnmount(() => {
       <div ref="bodyEl" class="ws-body" :class="{ 'is-resizing': resizing !== null }">
         <aside class="ws-sidebar" :aria-label="t('workspace.navAria')" :style="{ width: `${widths.sidebar}px` }">
           <SpaceTree ref="spaceTree"
+            :allow-transfer="!!real && switcher.indexReady.value"
+            @transfer="transferFiles"
             :node="active.spaceTree.value"
             :selected-space="active.selectedSpace.value"
             :busy="active.busy.value"
@@ -1094,6 +1107,8 @@ onBeforeUnmount(() => {
             </header>
 
             <FileList ref="fileList"
+              :allow-transfer="!!real && switcher.indexReady.value"
+              @transfer="transferFiles"
               :thumbnail-epoch="thumbnailEpoch"
               :real-project="mode === 'real'"
               :rename-file="real?.renameFile"

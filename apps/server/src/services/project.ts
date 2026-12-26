@@ -1204,13 +1204,34 @@ export class ProjectService {
     );
   }
 
+  /** 上传只接受文件流与项目内目标，页面无法指定要读取的本机路径。 */
+  uploadFile(raw: unknown, stream: AsyncIterable<Uint8Array>, size: number): Promise<FileTagMutationResponse> {
+    const body = expectBody(raw);
+    assertAllowedKeys(body, ['directory', 'name']);
+    const { directory, name } = body;
+    if (typeof directory !== 'string' || typeof name !== 'string' || !Number.isSafeInteger(size) || size < 0) {
+      throw invalidInput('上传目录、文件名或长度不合法');
+    }
+    return this.writeOriginal((files) => files.uploadFile(directory, name, stream, size));
+  }
+
+  /** 移动时沿用文件修订检查。 */
+  moveFile(id: unknown, raw: unknown): Promise<FileTagMutationResponse> {
+    const fileId = readPathIdentifier(id, '文件标识');
+    const body = expectBody(raw);
+    assertAllowedKeys(body, ['directory', 'expectedRevision']);
+    const directory = body.directory;
+    if (typeof directory !== 'string') throw invalidInput('目标目录必须为字符串');
+    const revision = readExpectedFileRevision(body.expectedRevision);
+    return this.writeOriginal((files) => files.moveFile(fileId, directory, revision));
+  }
+
   /**
    * 重命名原件：只改文件名与文件元数据，保留文件标识、标签、备注与来源，成功后同步索引。
    * 请求体只接受 name 与 expectedRevision；name 是单个完整文件名，不改变所在目录。
    */
   renameFile(fileIdRaw: unknown, rawBody: unknown): Promise<FileTagMutationResponse> {
-    return this.enqueue(async () => {
-      const files = await this.requireOpened();
+    return this.writeOriginal((files) => {
       const fileId = readPathIdentifier(fileIdRaw, '文件标识');
       const body = expectBody(rawBody);
       assertAllowedKeys(body, ['name', 'expectedRevision']);
@@ -1218,30 +1239,35 @@ export class ProjectService {
         throw invalidInput('文件名称必须为字符串');
       }
       const expectedRevision = readExpectedFileRevision(body.expectedRevision);
+      return files.renameFile(fileId, body.name, { expectedRevision, now: this.now() });
+    });
+  }
+
+  /** 原件写入统一串行，只有落盘后才更新投影。 */
+  private writeOriginal(
+    write: (files: ProjectFiles) => ReturnType<ProjectFiles['renameFile']>,
+  ): Promise<FileTagMutationResponse> {
+    return this.enqueue(async () => {
+      const files = await this.requireOpened();
       const snapshot = this.snapshotOf(files);
       const indexStatus = await this.requireIndexReady(snapshot, 'write');
-      const renamed = await this.withFiles(() =>
-        files.renameFile(fileId, body.name as string, {
-          expectedRevision,
-          now: this.now(),
-        }),
-      );
-      if (!renamed.changed) {
+      const result = await this.withFiles(() => write(files));
+      if (!result.changed) {
         return {
           manifest: snapshot.manifest,
           manifestChanged: false,
-          file: toPublicFile(renamed.file, new Set(snapshot.missingIds)),
+          file: toPublicFile(result.file, new Set(snapshot.missingIds)),
           changed: false,
           indexReady: indexStatus.indexReady,
           indexGeneration: indexStatus.indexGeneration,
         };
       }
-      const afterRename = this.snapshotOf(files);
-      const indexAfter = await this.tryReplaceIndex(afterRename, true);
+      const afterWrite = this.snapshotOf(files);
+      const indexAfter = await this.tryReplaceIndex(afterWrite, true);
       return {
-        manifest: afterRename.manifest,
+        manifest: afterWrite.manifest,
         manifestChanged: false,
-        file: toPublicFile(renamed.file, new Set(afterRename.missingIds)),
+        file: toPublicFile(result.file, new Set(afterWrite.missingIds)),
         changed: true,
         indexReady: indexAfter.indexReady,
         indexGeneration: indexAfter.indexGeneration,

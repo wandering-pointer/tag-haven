@@ -153,7 +153,8 @@ async function createContext(
       query: config.params,
       headers: { host: '127.0.0.1:3000', ...(config.headers as Record<string, string>) },
       remoteAddress: '127.0.0.1',
-      payload: config.data === undefined ? undefined : JSON.parse(String(config.data)),
+      payload: config.data instanceof Blob ? Buffer.from(await config.data.arrayBuffer())
+        : config.data === undefined ? undefined : JSON.parse(String(config.data)),
     });
     // 按请求声明的响应类型还原响应体：二进制请求给 Blob，其余给 JSON。
     const contentType = String(response.headers['content-type'] ?? '');
@@ -216,6 +217,42 @@ async function createContext(
 
   return { projectRoot, real: useWorkspaceReal(), restart, dispose };
 }
+
+test('拖入多文件自动纳管，重名不覆盖，移动后保留标识和选择', async (t) => {
+  const context = await createContext();
+  t.after(context.dispose);
+  const { real, projectRoot } = context;
+  await real.connect();
+  real.initName.value = '拖放';
+  await real.initialize();
+  await real.addSpace('收藏/资料');
+  await settle();
+  real.browse({ mode: 'pages', pageSize: 1 });
+  await settle();
+  const files = [new File(['内容'], '甲.txt'), new File(['二'], '乙.txt'), new File(['重复'], '甲.txt')];
+  const first = await real.transferFiles({ files }, '');
+  assert.ok(first, real.feedback.value?.message);
+  assert.equal(real.feedback.value?.ok, false);
+  const ids = [...real.selectedIds.value];
+  assert.equal(ids.length, 2);
+  assert.equal(await fs.readFile(path.join(projectRoot, 'files/甲.txt'), 'utf8'), '内容');
+  await real.applyNames(['保留标签'], 'append', ids);
+  await settle();
+  assert.equal(await real.transferFiles({ ids }, '收藏/资料'), first, real.feedback.value?.message);
+  assert.equal(real.selectedSpace.value, '收藏/资料');
+  assert.deepEqual(real.selectedIds.value, ids);
+  assert.equal(real.activeFileId.value, first);
+  assert.equal(real.rows.value[0]?.tags[0]?.name, '保留标签');
+  await assert.rejects(fs.stat(path.join(projectRoot, 'files/甲.txt')), { code: 'ENOENT' });
+  assert.equal(await fs.readFile(path.join(projectRoot, 'files/收藏/资料/甲.txt'), 'utf8'), '内容');
+  assert.equal(await real.transferFiles({ files: [files[0]!] }, '../'), undefined);
+  await context.restart();
+  await real.connect();
+  real.browse({ pageSize: 20 });
+  await settle();
+  assert.equal(real.rows.value.length, 2);
+  assert.ok(real.rows.value.every((row) => ids.includes(row.id) && row.relativePath.startsWith('收藏/资料/')));
+});
 
 test('目录、勾选纳管、列表翻页、文件备注与标签配色跨重启联调', async (t) => {
   const context = await createContext();

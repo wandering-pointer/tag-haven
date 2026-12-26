@@ -25,6 +25,10 @@ import type {
   PublicFile,
 } from '../src/api/project';
 import {
+  beginMove,
+  endMove,
+  fileEffect,
+  readFileDrop,
   clearDragPayload,
   getDragPayload,
   startNameDrag,
@@ -39,6 +43,34 @@ import { setLocalePreference } from './test-languages';
 
 // 既有断言针对中文文案；显式固定为中文，避免依赖 Node 环境的语言回退。
 setLocalePreference('zh-CN');
+
+describe('文件拖放与标签载荷隔离', () => {
+  it('起拖勾选项时携带整组，其他项单独移动，取消后不能复用', () => {
+    const types: string[] = [];
+    const data = { types, setData: (type: string) => types.push(type) } as unknown as DataTransfer;
+    assert.equal(beginMove(data, 'b', ['a', 'b']), 2);
+    assert.equal(fileEffect(data), 'move');
+    assert.equal(getDragPayload(), null);
+    assert.deepEqual(readFileDrop(data), { ids: ['b', 'a'] });
+    assert.equal(readFileDrop(data), null);
+    assert.equal(beginMove(data, 'c', ['a', 'b']), 1);
+    assert.deepEqual(readFileDrop(data), { ids: ['c'] });
+    beginMove(data, 'a', []);
+    endMove();
+    assert.equal(fileEffect(data), null);
+  });
+
+  it('保留外部多文件与空文件，跳过目录占位，忽略纯文本', () => {
+    const files = [new File([], 'empty'), new File([], 'dir'), new File(['a'], 'a')];
+    const data = {
+      files, types: ['Files'],
+      items: files.map((file) => ({ kind: 'file', webkitGetAsEntry: () => ({ isDirectory: file.name === 'dir' }) })),
+    } as unknown as DataTransfer;
+    assert.equal(fileEffect(data), 'copy');
+    assert.deepEqual(readFileDrop(data), { files: [files[0], files[2]] });
+    assert.equal(readFileDrop({ types: ['text/plain'] } as DataTransfer), null);
+  });
+});
 
 /** 测试用项目根（占位绝对路径，不是真实目录）。 */
 const ROOT = 'C:\\Projects\\file-interaction-project';

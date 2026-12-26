@@ -43,3 +43,40 @@ export function takeDragPayload(): DragPayload | null {
 export function clearDragPayload(): void {
   currentPayload = null;
 }
+
+/** 系统文件通过浏览器读取，内部拖动只在当前窗口保存标识。 */
+export type FileDrop = { files: File[] } | { ids: string[] };
+const MOVE_TYPE = 'application/x-tag-haven-move';
+let moving: string[] = [];
+
+/** 从勾选项起拖时携带整组，优先定位起拖文件。 */
+export function beginMove(data: DataTransfer, id: string, selected: readonly string[]): number {
+  moving = selected.includes(id) ? [id, ...selected.filter((item) => item !== id)] : [id];
+  data.effectAllowed = 'move';
+  data.setData(MOVE_TYPE, 'move');
+  return moving.length;
+}
+
+export function endMove(): void {
+  moving = [];
+}
+
+/** 拖动经过时只检查类型，避免读取受保护的文件列表。 */
+export function fileEffect(data: DataTransfer | null): 'move' | 'copy' | null {
+  if (data?.types.includes('Files')) return 'copy';
+  return moving.length && data?.types.includes(MOVE_TYPE) ? 'move' : null;
+}
+
+/** 松手后同步取出文件，跳过浏览器提供的目录占位项。 */
+export function readFileDrop(data: DataTransfer): FileDrop | null {
+  const effect = fileEffect(data);
+  if (effect === 'move') {
+    const ids = moving;
+    endMove();
+    return { ids };
+  }
+  if (effect !== 'copy') return null;
+  const entries = Array.from(data.items).filter((item) => item.kind === 'file');
+  const files = Array.from(data.files).filter((_, i) => !entries[i]?.webkitGetAsEntry?.()?.isDirectory);
+  return { files };
+}

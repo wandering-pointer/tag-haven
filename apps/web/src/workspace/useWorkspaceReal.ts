@@ -8,10 +8,13 @@
  * 失败时不回退到内存示例：真实模式的任何失败都如实显示，示例模式只由用户显式开启。
  */
 
-import { computed, ref, watch, type ComputedRef, type Ref } from 'vue';
+import { computed, nextTick, ref, watch, type ComputedRef, type Ref } from 'vue';
 import { parseQuery, type MaintenanceProgress, type QueryNode } from '@tag-haven/shared';
+import type { FileDrop } from './dragState';
 import { DEFAULT_BROWSING_STATE, type BrowsingState } from './useBrowsing';
 import {
+  moveFile,
+  uploadFile,
   maintenanceProgress,
   adoptFile,
   adoptFiles,
@@ -172,6 +175,8 @@ export interface LexiconController {
 
 /** 真实项目模式对外暴露的状态与操作。 */
 export interface RealWorkspace extends WorkspaceController {
+  /** 文件拖放能力，返回成功定位的首个文件标识。 */
+  transferFiles: (payload: FileDrop, directory: string) => Promise<string | undefined>;
   /** 仅键入时延迟检索，回车立即提交。 */
   inputQuery: (text: string, immediate?: boolean) => void;
   /** 连接阶段。 */
@@ -413,6 +418,8 @@ export function useWorkspaceReal(): RealWorkspace {
    * 该响应一律丢弃，不再覆盖当前界面。
    */
   let sessionEpoch = 0;
+  /** 查询完成不能提前解除尚在传输的文件写入状态。 */
+  const transferring = ref(false);
   /** 查询请求序号：同一会话里后发的查询会让先发的响应失效。 */
   let querySerial = 0;
   /** 键盘连续输入只发送末次有效查询。 */
@@ -443,6 +450,7 @@ export function useWorkspaceReal(): RealWorkspace {
   function invalidate(clear: boolean): void {
     sessionEpoch += 1;
     progress.value = null;
+    transferring.value = false;
     cancelQuery();
     previewSerial += 1;
     busy.value = false;
@@ -521,6 +529,12 @@ export function useWorkspaceReal(): RealWorkspace {
     }
     const item = activeItem.value;
     return item === null ? [] : fileTagsOf(item.tags);
+  });
+
+  /** 拖放后选择可能跨页，不能只比较数量。 */
+  const allVisibleSelected = computed(() => {
+    const selected = new Set(selectedIds.value);
+    return items.value.length > 0 && items.value.every((item) => selected.has(item.fileId));
   });
 
   /** 项目内全部文件携带的实际标签使用量，不依赖预设。 */
@@ -674,7 +688,7 @@ export function useWorkspaceReal(): RealWorkspace {
    * 执行查询；文本解析失败时不发请求，列表保留上一次的结果。
    * 发出时记下会话代次与请求序号，响应回来先核对再回写。
    */
-  async function runQuery(append = false, revealId?: string): Promise<void> {
+  async function runQuery(append = false, revealIds?: readonly string[]): Promise<void> {
     if (append && queryTimer !== undefined) return;
     cancelQuery();
     if (manifest.value === null || queryTree.value === undefined) {
@@ -702,11 +716,15 @@ export function useWorkspaceReal(): RealWorkspace {
       }, controller.signal);
       if (serial !== querySerial || epoch !== sessionEpoch) return;
       // 定位期间暂存中间页，避免每次翻页都切换详情和选择。
-      if (revealId) {
+      if (revealIds?.length) {
         const paged = options.value.mode === 'pages';
         const preceding: typeof page.items = [];
         let number = 1;
-        while (page.nextAnchor && page.items.length && !page.items.some((item) => item.fileId === revealId)) {
+        // 分页定位首项，无限滚动则读到全部目标出现。
+        const pending = new Set(paged ? revealIds.slice(0, 1) : revealIds);
+        while (page.nextAnchor && page.items.length) {
+          for (const item of page.items) pending.delete(item.fileId);
+          if (!pending.size) break;
           if (page.projectId !== manifest.value?.projectId) return;
           if (!paged) preceding.push(...page.items);
           page = await queryProject(selectedRoot.value, {
@@ -727,6 +745,11 @@ export function useWorkspaceReal(): RealWorkspace {
         return;
       }
       applyQueryPage(page, append, epoch, serial);
+      if (revealIds?.length && page.projectId === manifest.value?.projectId) {
+        const visible = new Set(items.value.map((item) => item.fileId));
+        selectedIds.value = revealIds.filter((id) => visible.has(id));
+        activeFileId.value = selectedIds.value[0] ?? items.value[0]?.fileId ?? null;
+      }
     } catch (error) {
       if (epoch !== sessionEpoch || serial !== querySerial) {
         return;
@@ -757,7 +780,10 @@ export function useWorkspaceReal(): RealWorkspace {
     }
   }
 
+  // 拖放成功后统一更新三个筛选项，只发一次定位查询。
+  let resettingFilters = false;
   watch(queryText, (text) => {
+    if (resettingFilters) return;
     options.value.page = 1;
     const delay = pendingText === text && text.length > 0;
     cancelQuery();
@@ -773,12 +799,14 @@ export function useWorkspaceReal(): RealWorkspace {
   /** 仅从详情进入目录时续读至目标，普通切换仍从第一页开始。 */
   let revealId: string | undefined;
   watch(selectedSpace, () => {
+    if (resettingFilters) return;
     options.value.page = 1;
-    void runQuery(false, revealId);
+    void runQuery(false, revealId ? [revealId] : undefined);
     revealId = undefined;
   });
 
   watch(untagged, () => {
+    if (resettingFilters) return;
     options.value.page = 1;
     void runQuery();
   });
@@ -1273,6 +1301,80 @@ export function useWorkspaceReal(): RealWorkspace {
       }
     }
   }
+
+  /** 逐个处理文件，保留成功项并汇总失败；离开项目立即停止发送后续请求。 */
+  const transferFiles: RealWorkspace['transferFiles'] = async (payload, directory) => {
+    if (transferring.value || busy.value || !manifest.value || progress.value) return;
+    const epoch = sessionEpoch;
+    const root = selectedRoot.value;
+    const projectId = manifest.value.projectId;
+    const byId = new Map(files.value.map((file) => [file.fileId, file]));
+    const sources = 'files' in payload ? payload.files : payload.ids.map((id) => byId.get(id));
+    const completed: PublicFile[] = [];
+    let reason = '';
+    cancelQuery();
+    transferring.value = true;
+    try {
+      for (const [index, source] of sources.entries()) {
+        if (!source || !indexReady.value) {
+          reason ||= t(!source ? 'common.fileMissing' : 'real.indexUnavailableRetry');
+          continue;
+        }
+        feedback.value = { ok: true, message: t('real.transferring', {
+          current: index + 1, total: sources.length,
+        }) };
+        try {
+          const response = 'fileId' in source
+            ? await moveFile(root, directory, source)
+            : await uploadFile(root, directory, source);
+          if (epoch !== sessionEpoch || response.manifest.projectId !== projectId) return;
+          applyWriteMeta(response);
+          completed.push(response.file);
+        } catch (error) {
+          if (epoch !== sessionEpoch) return;
+          if (isNotReady(error)) {
+            markDisconnected(toMessage(error));
+            return;
+          }
+          reason ||= toMessage(error);
+        }
+      }
+      if (!sources.length) reason = t('real.dropFilesOnly');
+      if (!indexReady.value) reason = t('real.indexUnavailableRetry');
+      feedback.value = {
+        ok: !reason,
+        message: reason ? t('real.transferFailed', {
+          count: completed.length, skipped: sources.length - completed.length, reason,
+        }) : t('real.transferred', { count: completed.length }),
+      };
+      if (!completed.length) return;
+      const merged = new Map(files.value.map((file) => [file.fileId, file]));
+      for (const file of completed) merged.set(file.fileId, file);
+      files.value = [...merged.values()];
+      candidates.value = null;
+      if (!indexReady.value) return;
+      resettingFilters = true;
+      queryText.value = '';
+      parseQueryText('');
+      untagged.value = false;
+      selectedSpace.value = directory;
+      options.value.page = 1;
+      await nextTick();
+      resettingFilters = false;
+      if (epoch !== sessionEpoch) return;
+      const ids = completed.map((file) => file.fileId);
+      const locating = runQuery(false, ids);
+      const serial = querySerial;
+      await locating;
+      if (epoch === sessionEpoch && serial === querySerial && !failure.value && activeFileId.value === ids[0]) {
+        // 分页时首项所在页可能只包含部分成功项，仍允许对整批继续赋标。
+        selectedIds.value = ids;
+        return ids[0];
+      }
+    } finally {
+      if (epoch === sessionEpoch) transferring.value = false;
+    }
+  };
 
   /** 重命名文件原件；只改名称不换目录，成功返回 true。 */
   async function renameFile(fileId: string, name: string): Promise<boolean> {
@@ -1807,6 +1909,7 @@ export function useWorkspaceReal(): RealWorkspace {
       }
     },
     saveNote,
+    transferFiles,
     addSpace,
     renameFile,
     deleteFile,
@@ -1854,9 +1957,7 @@ export function useWorkspaceReal(): RealWorkspace {
     visibleCount: computed(() => items.value.length),
     totalCount: computed(() => total.value),
     selectedCount: computed(() => selectedIds.value.length),
-    allVisibleSelected: computed(
-      () => items.value.length > 0 && selectedIds.value.length === items.value.length,
-    ),
+    allVisibleSelected,
     activeFile,
     activeFileTags,
     preview: computed(() => previewState.value),
@@ -1865,7 +1966,7 @@ export function useWorkspaceReal(): RealWorkspace {
       manifest.value === null ? [] : tagCountsOf(manifest.value, usedTags.value),
     ),
     groupsWithTags: computed(() => (manifest.value === null ? [] : groupsOf(manifest.value))),
-    busy: computed(() => busy.value || progress.value !== null),
+    busy: computed(() => busy.value || transferring.value || progress.value !== null),
     hasMore: computed(() => options.value.mode === 'infinite' && nextAnchor.value !== null && !parseError.value),
     lexicon,
     connect,
@@ -1903,7 +2004,7 @@ export function useWorkspaceReal(): RealWorkspace {
     },
     toggleSelectAllVisible() {
       selectedIds.value =
-        selectedIds.value.length === items.value.length
+        allVisibleSelected.value
           ? []
           : items.value.map((item) => item.fileId);
     },

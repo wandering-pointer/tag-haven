@@ -223,11 +223,11 @@ interface RecoveryTarget {
 
 /**
  * 恢复记录中与 JSON 目标同一提交决定的磁盘操作：
- * 原件改名、原件永久删除或缩略图缓存清理；fileId 用于与受管文件文档交叉核对。
+ * 上传、原件移动、改名、永久删除或缩略图缓存清理；fileId 用于与受管文件文档交叉核对。
  */
 type RecoveryDiskOperation =
   | {
-      kind: 'rename-original';
+      kind: 'rename-original' | 'move-original' | 'upload-original';
       fileId: string;
       from: string;
       to: string;
@@ -390,6 +390,11 @@ function validateOriginalName(value: unknown): string {
     }
     throw error;
   }
+}
+
+/** 上传暂存名由服务生成，重放时只允许同一文件的暂存路径。 */
+function uploadPath(id: string): string {
+  return `${RECOVERY_RELATIVE_DIRECTORY}/${PROJECT_TEMP_FILE_PREFIX}${id}.json`;
 }
 
 /** 计算指定文件在配置目录下的缩略图缓存路径（相对项目根）。 */
@@ -630,7 +635,7 @@ function parseRecoveryDiskOperations(
       return fail('磁盘操作的 fileId 必须为小写 UUID');
     }
     const kind = rawOperation.kind;
-    if (kind === 'rename-original') {
+    if (kind === 'rename-original' || kind === 'move-original' || kind === 'upload-original') {
       for (const key of Object.keys(rawOperation)) {
         if (!['kind', 'fileId', 'from', 'to', 'sizeBytes', 'modifiedAt'].includes(key)) {
           return fail(`磁盘操作包含未知字段 ${key}`);
@@ -638,7 +643,8 @@ function parseRecoveryDiskOperations(
       }
       const from = rawOperation.from;
       const to = rawOperation.to;
-      if (typeof from !== 'string' || !isOriginalRootPath(from)) {
+      if (typeof from !== 'string' || (kind === 'upload-original'
+        ? from !== uploadPath(fileId) : !isOriginalRootPath(from))) {
         return fail('原件改名来源路径不在允许范围');
       }
       if (typeof to !== 'string' || !isOriginalRootPath(to)) {
@@ -647,9 +653,15 @@ function parseRecoveryDiskOperations(
       if (from === to) {
         return fail('原件改名的来源与目标不能相同');
       }
-      if (!sameParentDirectory(from, to)) {
+      if (kind === 'rename-original' && !sameParentDirectory(from, to)) {
         return fail('原件改名只允许在同一目录内进行');
       }
+      const removed = deletedDocPathsByFileId.get(fileId) ?? [];
+      if (kind === 'move-original' && (
+        sameParentDirectory(from, to) || path.posix.basename(from) !== path.posix.basename(to) ||
+        removed.length !== 1 || removed[0] !== dataDocRelativePathFor(fileId, originalRelativePathOf(from))
+      )) return fail('移动必须保留原名并清理同一标识的旧镜像');
+      if (kind === 'upload-original' && removed.length) return fail('上传不能删除旧镜像');
       const sizeBytes = rawOperation.sizeBytes;
       const modifiedAt = rawOperation.modifiedAt;
       if (
@@ -661,7 +673,7 @@ function parseRecoveryDiskOperations(
       }
       const writtenDocs = writtenDocsByFileId.get(fileId) ?? [];
       const toRelativePath = originalRelativePathOf(to);
-      if (!writtenDocs.some((doc) => doc.relativePath === toRelativePath)) {
+      if (writtenDocs.length !== 1 || writtenDocs[0]?.relativePath !== toRelativePath) {
         return fail('原件改名未与同一记录中的文件元数据目标关联');
       }
       claimPath(from);
@@ -728,8 +740,8 @@ function parseRecoveryDiskOperations(
     kindsByFileId.set(operation.fileId, kinds);
   }
   for (const kinds of kindsByFileId.values()) {
-    if (kinds.has('rename-original') && kinds.size > 1) {
-      return fail('同一文件不能同时执行改名与其他磁盘操作');
+    if (kinds.size > 1 && !(kinds.size === 2 && kinds.has('delete-original') && kinds.has('delete-thumbnail'))) {
+      return fail('同一文件不能同时执行多种原件操作');
     }
     if (kinds.has('delete-thumbnail') && !kinds.has('delete-original')) {
       return fail('缩略图清理必须与原件删除配对');
@@ -955,6 +967,8 @@ export class ProjectFiles {
 
   /** 原件目录下真实存在的子目录（相对路径、已排序），用于空间视图。 */
   private directories: string[] = [];
+  /** 首次拖放前确认项目卷支持独占发布，避免不支持硬链接的卷留下无法重放的记录。 */
+  private linksChecked = false;
 
   /** 本实例持有的写锁令牌。 */
   private lockToken: string | null = null;
@@ -1236,6 +1250,105 @@ export class ProjectFiles {
       }
       await this.commitInternal({ files });
       return files.map((file) => structuredClone(file));
+    });
+  }
+
+  /** 只接受项目内已有目录和单段文件名，拒绝覆盖缺失原件的保留路径。 */
+  private async transferTarget(directory: string, name: string, sourceDevice?: number): Promise<string> {
+    if (directory !== '') {
+      validateInputRelativePath(directory, '目标目录');
+      if (!this.directories.includes(directory)) throw new ProjectFilesError('NOT_FOUND', '目标目录不存在');
+    }
+    const relative = directory ? `${directory}/${name}` : name;
+    const target = `${PROJECT_FILES_DIRECTORY}/${relative}`;
+    const parent = path.posix.dirname(target);
+    const parentStats = await this.inspectChain(parent) === 'exists'
+      ? await fs.lstat(this.absolutePath(parent)) : null;
+    if (!parentStats?.isDirectory()) {
+      throw new ProjectFilesError('NOT_FOUND', '目标目录不存在');
+    }
+    const key = normalizeComparablePath(this.absolutePath(target));
+    if (await this.inspectChain(target) === 'exists' || [...this.docs.values()].some(({ file }) =>
+      normalizeComparablePath(this.absolutePath(`${PROJECT_FILES_DIRECTORY}/${file.relativePath}`)) === key)) {
+      throw new ProjectFilesError('CONFLICT', `目标名称已存在，拒绝覆盖：${relative}`);
+    }
+    const recovery = this.absolutePath(RECOVERY_RELATIVE_DIRECTORY);
+    await this.inspectChain(RECOVERY_RELATIVE_DIRECTORY);
+    if (parentStats.dev !== (sourceDevice ?? (await fs.lstat(recovery)).dev)) {
+      throw new ProjectFilesError('CONFLICT', '拖放要求来源和目标位于同一文件系统');
+    }
+    if (!this.linksChecked) {
+      const probe = this.absolutePath(uploadPath(randomUUID()));
+      await this.assertManifestUnchanged();
+      try {
+        await fs.link(this.absolutePath(MANIFEST_RELATIVE_PATH), probe);
+      } catch (cause) {
+        throw new ProjectFilesError('CONFLICT', '项目目录无法创建硬链接，不能安全拖入或移动文件', { cause });
+      }
+      await fs.unlink(probe);
+      this.linksChecked = true;
+    }
+    return relative;
+  }
+
+  /** 在同一提交中移动原件、创建新镜像并清理旧镜像。 */
+  moveFile(id: string, directory: string, revision: number): Promise<RenameFileResult> {
+    this.assertAccepting();
+    return this.exclusive(async () => {
+      this.assertUsable();
+      const current = this.docs.get(id)?.file;
+      if (!current) throw new ProjectFilesError('NOT_FOUND', '文件不存在');
+      if (revision !== current.revision) throw new ProjectFilesError('CONFLICT', '文件修订已变化，请刷新后再试');
+      const stats = await this.statOriginal(current.relativePath);
+      if (getRelativeParentDirectory(current.relativePath) === directory) {
+        return { file: structuredClone(current), changed: false };
+      }
+      const relativePath = await this.transferTarget(directory, path.posix.basename(current.relativePath), stats.dev);
+      const observation = { sizeBytes: String(stats.size), modifiedAt: stats.mtime.toISOString() };
+      const file = { ...current, relativePath, observation, revision: revision + 1, updatedAt: new Date().toISOString() };
+      await this.commitInternal({ files: [file] }, [{
+        kind: 'move-original', fileId: id, from: `${PROJECT_FILES_DIRECTORY}/${current.relativePath}`,
+        to: `${PROJECT_FILES_DIRECTORY}/${relativePath}`, ...observation,
+      }]);
+      return { file: structuredClone(file), changed: true };
+    });
+  }
+
+  /** 流式写入暂存文件，完整落盘后才提交原件与逐文件文档。 */
+  uploadFile(directory: string, name: string, stream: AsyncIterable<Uint8Array>, size: number): Promise<RenameFileResult> {
+    this.assertAccepting();
+    return this.exclusive(async () => {
+      this.assertUsable();
+      const relativePath = await this.transferTarget(directory, validateOriginalName(name));
+      const fileId = randomUUID();
+      const from = uploadPath(fileId);
+      await this.inspectChain(from);
+      const temp = this.absolutePath(from);
+      const handle = await fs.open(temp, 'wx');
+      try {
+        let stats;
+        try {
+          await handle.writeFile(stream);
+          await handle.sync();
+          stats = await handle.stat();
+        } finally {
+          await handle.close();
+        }
+        if (stats.size !== size) throw new ProjectFilesError('INVALID_INPUT', '上传文件大小不一致');
+        await syncDirectoryBestEffort(path.dirname(temp));
+        const now = new Date().toISOString();
+        const observation = { sizeBytes: String(size), modifiedAt: stats.mtime.toISOString() };
+        const file = parseFileInput({
+          formatVersion: METADATA_FORMAT_VERSION, projectId: this.requireManifest().projectId,
+          fileId, revision: 1, relativePath, tags: [], createdAt: now, updatedAt: now, observation,
+        }, '拖入文件元数据');
+        await this.commitInternal({ files: [file] }, [{
+          kind: 'upload-original', fileId, from, to: `${PROJECT_FILES_DIRECTORY}/${relativePath}`, ...observation,
+        }]);
+        return { file, changed: true };
+      } finally {
+        if (!this.unusable) await fs.rm(temp, { force: true });
+      }
     });
   }
 
@@ -2047,7 +2160,38 @@ export class ProjectFiles {
         `恢复记录 ${record.operationId} 与当前原件状态冲突，保留现场等待人工处理：${detail}`,
       );
     };
-    if (operation.kind === 'rename-original') {
+    if (operation.kind === 'move-original' || operation.kind === 'upload-original') {
+      const source = operation.kind === 'move-original' ? originalRelativePathOf(operation.from) : null;
+      const owner = managedPaths.get(originalRelativePathOf(operation.to));
+      const oldOwner = source === null ? undefined : managedPaths.get(source);
+      if (owner && owner !== operation.fileId) conflict(operation.to);
+      if (source !== null && (oldOwner ? oldOwner !== operation.fileId : owner !== operation.fileId)) {
+        conflict(operation.from);
+      }
+      const before = await this.inspectRecoveryChain(record, operation.from);
+      const after = await this.inspectRecoveryChain(record, operation.to);
+      const from = this.absolutePath(operation.from);
+      const to = this.absolutePath(operation.to);
+      if (after === 'exists') {
+        await this.verifyRecoveryOriginal(record, operation.to, operation.sizeBytes, operation.modifiedAt);
+        if (before === 'missing') return;
+        // 创建硬链接后中断，只有两个名称确实指向同一原件才继续清理。
+        const left = await fs.lstat(from, { bigint: true });
+        const right = await fs.lstat(to, { bigint: true });
+        if (left.dev !== right.dev || left.ino !== right.ino || !left.ino) conflict(operation.to);
+      } else if (before === 'missing' || owner) {
+        conflict(operation.to);
+      }
+      await this.verifyRecoveryOriginal(record, operation.from, operation.sizeBytes, operation.modifiedAt);
+      if (dryRun) return;
+      // 独占创建，避免检查后出现的同名文件被覆盖。
+      if (after === 'missing') await fs.link(from, to);
+      await syncDirectoryBestEffort(path.dirname(to));
+      await fs.unlink(from);
+      await syncDirectoryBestEffort(path.dirname(from));
+      return;
+    }
+    if ('from' in operation) {
       const fromRelativePath = originalRelativePathOf(operation.from);
       const toRelativePath = originalRelativePathOf(operation.to);
       const fromOwner = managedPaths.get(fromRelativePath);
@@ -2566,7 +2710,10 @@ export class ProjectFiles {
   }
 
   /** 提交的内部实现；调用方负责串行与可用性检查。 */
-  private async commitInternal(request: ProjectCommitRequest): Promise<ProjectSnapshot> {
+  private async commitInternal(
+    request: ProjectCommitRequest,
+    operations: readonly RecoveryDiskOperation[] = [],
+  ): Promise<ProjectSnapshot> {
     const manifest = this.requireManifest();
     await this.assertManifestUnchanged();
     if (!isPlainObject(request)) {
@@ -2678,7 +2825,7 @@ export class ProjectFiles {
 
     this.validateTargets(targets);
     await this.preflightTargets(targets);
-    await this.publishTargets(targets);
+    await this.publishTargets(targets, operations);
 
     // 清单、标签与备注不改变原件位置。新增或重绑定仍重新对账。
     const pathsChanged = providedFiles?.some(

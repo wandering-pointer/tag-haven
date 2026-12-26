@@ -358,6 +358,33 @@ export async function registerProjectRoutes(
     return withService(request, pool, (service) => service.setFileNote(fileId, request.body));
   });
 
+  /** 单独限定二进制解析范围，避免其他路由接收文件流。 */
+  await app.register(async (uploads) => {
+    uploads.addContentTypeParser('application/octet-stream', (_request, stream, done) => done(null, stream));
+    uploads.post('/upload', async (request) => {
+      const stream = request.body;
+      const encoded = request.headers['content-type']?.split('; target=')[1];
+      if (stream !== request.raw || !encoded) {
+        return requestError();
+      }
+      let target: unknown;
+      try {
+        target = JSON.parse(decodeURIComponent(encoded));
+      } catch {
+        return requestError();
+      }
+      return withService(request, pool, (service) =>
+        service.uploadFile(target, request.raw, Number(request.headers['content-length'])));
+    });
+    function requestError(): never {
+      throw Object.assign(new Error('文件上传参数不合法'), { statusCode: 400 });
+    }
+  });
+
+  /** 按文件标识移动，目录始终相对原件根目录。 */
+  app.post('/files/:fileId/move', async (request) =>
+    withService(request, pool, (service) => service.moveFile(paramsOf(request).fileId, request.body)));
+
   /** 重命名原件：保留文件身份，仅修改文件名并同步元数据与索引。 */
   app.patch('/files/:fileId/name', async (request) => {
     const fileId = paramsOf(request).fileId;

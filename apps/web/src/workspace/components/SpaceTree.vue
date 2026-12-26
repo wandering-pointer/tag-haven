@@ -2,10 +2,11 @@
 /**
  * 目录树：每个节点的文件数包含所有子目录，根目录覆盖整个项目。
  */
-import { computed, nextTick, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
 import AppIcon from '../../components/AppIcon.vue';
 import { t } from '../../i18n';
 import { ROOT_SPACE_PATH } from '../constants';
+import { fileEffect, readFileDrop, type FileDrop } from '../dragState';
 import type { SpaceNode } from '../types';
 
 /** 每一层目录的缩进像素。 */
@@ -18,11 +19,13 @@ const props = defineProps<{
   selectedSpace: string | null;
   addSpace: (path: string) => Promise<boolean>;
   busy: boolean;
+  allowTransfer: boolean;
 }>();
 
 const emit = defineEmits<{
   /** 选中某个目录；null 表示回到全部目录。 */
   select: [path: string | null];
+  transfer: [payload: FileDrop, path: string];
 }>();
 
 /** 每次进入项目只显示根目录。 */
@@ -98,6 +101,41 @@ function reveal(path: string): void {
 }
 defineExpose({ reveal });
 
+/** 悬停展开折叠节点，拖动途中不改变当前查询。 */
+const EXPAND_DELAY_MS = 600;
+const hovered = ref<string | null>(null);
+let expandTimer: ReturnType<typeof setTimeout> | undefined;
+function leaveDirectory(): void {
+  clearTimeout(expandTimer);
+  hovered.value = null;
+}
+function overDirectory(event: DragEvent, row: SpaceRow): void {
+  const effect = fileEffect(event.dataTransfer);
+  if (!effect || !event.dataTransfer) return;
+  event.preventDefault();
+  if (!props.allowTransfer || props.busy) {
+    event.dataTransfer.dropEffect = 'none';
+    leaveDirectory();
+    return;
+  }
+  event.dataTransfer.dropEffect = effect;
+  if (hovered.value === row.path) return;
+  leaveDirectory();
+  hovered.value = row.path;
+  if (row.hasChildren && row.collapsed) {
+    expandTimer = setTimeout(() => expandedPaths.value.add(row.path), EXPAND_DELAY_MS);
+  }
+}
+function dropDirectory(event: DragEvent, path: string): void {
+  leaveDirectory();
+  if (!event.dataTransfer || !fileEffect(event.dataTransfer)) return;
+  event.preventDefault();
+  if (!props.allowTransfer || props.busy) return;
+  const payload = readFileDrop(event.dataTransfer);
+  if (payload) emit('transfer', payload, path);
+}
+onBeforeUnmount(leaveDirectory);
+
 /** 打开表单时固定父目录，避免选中项切换导致误建。 */
 const parent = ref<string | null>(null);
 const name = ref('');
@@ -131,8 +169,11 @@ async function create(): Promise<void> {
       <li v-for="row in rows" :key="row.path" class="space-tree__item">
         <div
           class="space-tree__row"
+          @dragover="overDirectory($event, row)"
+          @dragleave="hovered === row.path && !($event.currentTarget as HTMLElement).contains($event.relatedTarget as Node | null) && leaveDirectory()"
+          @drop="dropDirectory($event, row.path)"
           :style="{ paddingInlineStart: `${row.depth * INDENT_PER_LEVEL}px` }"
-          :class="{ 'is-current': isCurrent(row.path), 'is-root': row.depth === 0 }"
+          :class="{ 'is-current': isCurrent(row.path), 'is-root': row.depth === 0, 'is-hovered': hovered === row.path }"
         >
           <button
             v-if="row.hasChildren"
@@ -169,6 +210,9 @@ async function create(): Promise<void> {
 </template>
 
 <style scoped>
+.space-tree__row.is-hovered {
+  outline: 2px solid var(--th-accent); outline-offset: -2px; background: var(--th-accent-soft);
+}
 .create-space { display: grid; gap: 6px; padding: 8px; font-size: 12px; overflow-wrap: anywhere; }
 .create-space input { min-width: 0; }
 .space-tree__list {

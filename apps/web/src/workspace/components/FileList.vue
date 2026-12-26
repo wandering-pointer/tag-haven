@@ -14,7 +14,7 @@ import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { canOpenDocument } from '@tag-haven/shared';
 import AppIcon from '../../components/AppIcon.vue';
 import { t } from '../../i18n';
-import { takeDragPayload, type DragPayload } from '../dragState';
+import { beginMove, endMove, fileEffect, getDragPayload, readFileDrop, type FileDrop, takeDragPayload, type DragPayload } from '../dragState';
 import { isRowControlTarget } from '../rowActivation';
 import type { FileRowItem } from '../types';
 import {
@@ -37,6 +37,7 @@ const props = defineProps<{
   /** 当前结果里的文件行。 */
   rows: FileRowItem[];
   realProject: boolean;
+  allowTransfer: boolean;
   thumbnailEpoch: number;
   renameFile?: (id: string, name: string) => Promise<boolean>;
   deleteFile?: (id: string) => Promise<boolean>;
@@ -67,6 +68,7 @@ const emit = defineEmits<{
   dropPayload: [fileId: string, payload: DragPayload | null];
   /** 载入下一页。 */
   loadMore: [];
+  transfer: [payload: FileDrop];
   /** 请求修改浏览状态的补丁（排序、分页或浏览方式）。 */
   browse: [patch: Partial<BrowsingState>];
 }>();
@@ -216,8 +218,35 @@ const sortOrderTitle = computed(() => {
 /** 是否显示分页条：分页模式下始终显示，结果不足一页或因筛选为空也固定在底部。 */
 const showPager = computed(() => !isInfinite.value);
 
+/** 拖动图标使用常驻屏外节点，浏览器在拖动开始时截图。 */
+const badge = ref<HTMLElement>();
+const importing = ref(false);
+function startMove(event: DragEvent, id: string): void {
+  if (!event.dataTransfer || event.target !== event.currentTarget || !badge.value) return;
+  const count = beginMove(event.dataTransfer, id, props.selectedIds);
+  badge.value.querySelector('strong')!.textContent = String(count);
+  event.dataTransfer.setDragImage(badge.value, 8, 8);
+}
+
+/** 文件列表空白处、空状态和文件行均接收外部文件。 */
+function overList(event: DragEvent): void {
+  if (!event.dataTransfer || fileEffect(event.dataTransfer) !== 'copy') return;
+  event.preventDefault();
+  importing.value = props.allowTransfer && !props.busy;
+  event.dataTransfer.dropEffect = importing.value ? 'copy' : 'none';
+}
+function dropList(event: DragEvent): void {
+  importing.value = false;
+  if (!event.dataTransfer || fileEffect(event.dataTransfer) !== 'copy') return;
+  event.preventDefault();
+  if (!props.allowTransfer || props.busy) return;
+  const payload = readFileDrop(event.dataTransfer);
+  if (payload) emit('transfer', payload);
+}
+
 /** 拖拽物进入一个文件。 */
 function onDragOver(event: DragEvent, fileId: string): void {
+  if (!getDragPayload()) return;
   event.preventDefault();
   if (event.dataTransfer) {
     event.dataTransfer.dropEffect = 'copy';
@@ -234,6 +263,7 @@ function onDragLeave(fileId: string): void {
 
 /** 在一个文件上松手：把载荷交给上层。 */
 function onDrop(event: DragEvent, fileId: string): void {
+  if (!getDragPayload()) return;
   event.preventDefault();
   dropTargetId.value = null;
   emit('dropPayload', fileId, takeDragPayload());
@@ -412,10 +442,14 @@ defineExpose({ revealActive });
   <section
     ref="scrollEl"
     class="file-list"
-    :class="`file-list--${props.viewMode}`"
+    :class="[`file-list--${props.viewMode}`, { 'is-importing': importing }]"
+    @dragover="overList"
+    @dragleave="!scrollEl?.contains($event.relatedTarget as Node | null) && (importing = false)"
+    @drop="dropList"
     :aria-label="t('fileList.aria')"
     @scroll.passive="onScroll"
   >
+    <div ref="badge" class="move-badge" aria-hidden="true"><AppIcon name="file" :size="20" /><strong /></div>
     <div v-if="props.rows.length > 0" class="file-list__toolbar">
       <div class="file-list__sort" role="group" :aria-label="t('fileList.sortAria')">
         <label class="file-list__field">
@@ -484,6 +518,9 @@ defineExpose({ revealActive });
         v-for="row in windowed.rows"
         :key="row.id"
         class="file-item"
+        :draggable="allowTransfer && row.present && !busy"
+        @dragstart="startMove($event, row.id)"
+        @dragend="endMove"
         :class="{
           'is-selected': isSelected(row.id),
           'is-active': row.id === props.activeFileId,
@@ -633,6 +670,12 @@ defineExpose({ revealActive });
 </template>
 
 <style scoped>
+.move-badge {
+  position: fixed; left: -1000px; top: 0; pointer-events: none;
+  display: flex; gap: 6px; align-items: center; padding: 6px 10px;
+  background: var(--th-accent); color: white; border-radius: 8px;
+}
+.file-list.is-importing { outline: 2px dashed var(--th-accent); outline-offset: -3px; }
 .file-list__items, .file-menu { user-select: none; }
 .original-dialog {
   width: min(390px, 90vw); padding: 22px; background: var(--th-surface); color: var(--th-text);

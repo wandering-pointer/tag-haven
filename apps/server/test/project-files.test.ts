@@ -1683,6 +1683,50 @@ test('config/thumbnails 纳入配置目录白名单并拒绝链接或非目录',
   await reopened.close();
 });
 
+test('上传与移动：独占发布后中断可重放，失败不覆盖已有原件', async (t) => {
+  const root = await createTempRoot(t);
+  const project = await ProjectFiles.initialize(root, { name: '拖放' });
+  await project.close();
+  async function* bytes() { yield Buffer.from('hello'); }
+  for (const mode of ['upload', 'move'] as const) {
+    const store = await ProjectFiles.open(root);
+    const source = mode === 'upload' ? '' : path.join(root, 'files', 'a.txt');
+    const unlink = fs.unlink;
+    const interruption = t.mock.method(fs, 'unlink', async (target: string) => {
+      if (source ? target === source : isTempFileName(path.basename(target)) && (await fs.stat(target)).size === 5) throw new Error('中断');
+      return unlink(target);
+    });
+    try {
+      if (mode === 'upload') {
+        const failure = await captureError(store.uploadFile('', 'a.txt', bytes(), 5));
+        assert.equal(failure.code, 'RECOVERY_REQUIRED');
+      } else {
+        const file = (await store.read()).files[0]!;
+        await store.createSpace('sub');
+        await assert.rejects(store.moveFile(file.fileId, 'sub', file.revision + 1), { code: 'CONFLICT' });
+        const failure = await captureError(store.moveFile(file.fileId, 'sub', file.revision));
+        assert.equal(failure.code, 'RECOVERY_REQUIRED');
+      }
+    } finally {
+      interruption.mock.restore();
+      await store.close();
+    }
+    const recovered = await ProjectFiles.open(root);
+    try {
+      const directory = source ? 'sub' : '';
+      const snapshot = await recovered.read();
+      assert.equal(snapshot.files.length, 1);
+      assert.deepEqual(snapshot.missingIds, []);
+      assert.equal(snapshot.files[0]?.relativePath, source ? 'sub/a.txt' : 'a.txt');
+      await assert.rejects(recovered.uploadFile(directory, 'a.txt', bytes(), 5), { code: 'CONFLICT' });
+      assert.equal(await fs.readFile(path.join(root, 'files', directory, 'a.txt'), 'utf8'), 'hello');
+      assert.deepEqual(await fs.readdir(path.join(root, 'config', 'recovery')), []);
+    } finally {
+      await recovered.close();
+    }
+  }
+});
+
 test('恢复重放：原件改名记录在完成前中断时补完原件改名与文档更新', async (t) => {
   const base = await createTempRoot(t);
   for (const scenario of ['before', 'after-rename', 'after-doc'] as const) {

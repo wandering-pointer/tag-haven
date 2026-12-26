@@ -647,6 +647,23 @@ export interface DeleteFileResponse {
   indexGeneration: number | null;
 }
 
+/** 直接发送文件字节，目标信息编码在媒体类型参数里，避免进入请求地址。 */
+export function uploadFile(root: string | null, directory: string, file: File): Promise<FileTagMutationResponse> {
+  const target = encodeURIComponent(JSON.stringify({ directory, name: file.name }));
+  return send({
+    method: 'POST', url: `${PROJECT_PREFIX}/upload`, timeout: NO_TIMEOUT,
+    headers: { 'Content-Type': `application/octet-stream; target=${target}` }, data: file,
+  }, root);
+}
+
+/** 按项目内文件身份移动，不传递原件绝对路径。 */
+export function moveFile(root: string | null, directory: string, file: PublicFile): Promise<FileTagMutationResponse> {
+  return send({
+    method: 'POST', url: `${PROJECT_PREFIX}/files/${encodeURIComponent(file.fileId)}/move`,
+    timeout: NO_TIMEOUT, data: { directory, expectedRevision: file.revision },
+  }, root);
+}
+
 /** 重命名文件原件，保留文件标识、标签与采集来源。 */
 export function renameFile(
   projectRoot: string | null,
