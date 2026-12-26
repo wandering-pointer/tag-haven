@@ -577,7 +577,7 @@ describe('工作台：无标签筛选', () => {
     assert.equal(demo.visibleCount.value, TOTAL_FILE_COUNT);
   });
 
-  it('给无标签文件赋标后它离开结果，解除标签后重新出现', async () => {
+  it('无标签文件赋标后保留在原位，重新筛选时才移出', async () => {
     const demo = createDemo();
     demo.setUntagged(true);
     await settle();
@@ -585,11 +585,13 @@ describe('工作台：无标签筛选', () => {
 
     demo.dropOnFile(FILE_UNTAGGED, { kind: 'tag', tagId: TAG_IMPORTANT });
     await settle();
-    assert.equal(demo.visibleCount.value, 0, '赋标后不再是无标签文件');
-
-    demo.removeTagFromFile(FILE_UNTAGGED, '重要');
+    assert.deepEqual(resultIds(demo), [FILE_UNTAGGED]);
+    assert.equal(demo.rows.value[0].tags.length, 1);
+    demo.setUntagged(false);
     await settle();
-    assert.deepEqual(resultIds(demo), [FILE_UNTAGGED], '解除标签后重新出现在无标签结果中');
+    demo.setUntagged(true);
+    await settle();
+    assert.equal(demo.visibleCount.value, 0);
   });
 });
 

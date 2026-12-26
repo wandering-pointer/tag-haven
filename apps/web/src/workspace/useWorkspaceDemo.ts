@@ -177,7 +177,12 @@ export function useWorkspaceDemo(): WorkspaceController {
   const presetTags = computed(() => presetTagsOf(manifest.value));
   const usedTags = computed(() => usedTagsOf(files.value));
 
-  const filterResult = computed(() => filterFileIds(queryText.value, { files: files.value }));
+  // 标签操作替换文件对象。筛选与排序沿用上次查询的对象，展示时按标识取最新内容。
+  const queryFiles = ref(files.value);
+  watch([queryText, selectedSpace, untagged], () => {
+    queryFiles.value = files.value;
+  }, { flush: 'sync' });
+  const filterResult = computed(() => filterFileIds(queryText.value, { files: queryFiles.value }));
 
   const options = ref<BrowsingState>({ ...DEFAULT_BROWSING_STATE });
   const directories = ref<string[]>([]);
@@ -197,7 +202,7 @@ export function useWorkspaceDemo(): WorkspaceController {
   }
   const matches = computed(() => {
     const scope = selectedSpace.value;
-    return files.value
+    return queryFiles.value
       .filter((file) => filterResult.value.ids.has(file.fileId))
       .filter((file) => !untagged.value || file.tags.length === 0)
       .filter(
@@ -221,7 +226,9 @@ export function useWorkspaceDemo(): WorkspaceController {
   });
   const visibleFiles = computed(() => {
     const { mode, page, pageSize } = options.value;
-    return matches.value.slice(mode === 'pages' ? (page - 1) * pageSize : 0, page * pageSize);
+    const latest = new Map(files.value.map((file) => [file.fileId, file]));
+    return matches.value.slice(mode === 'pages' ? (page - 1) * pageSize : 0, page * pageSize)
+      .map((file) => latest.get(file.fileId) ?? file);
   });
 
   watch(
@@ -363,6 +370,7 @@ export function useWorkspaceDemo(): WorkspaceController {
     mode: 'demo',
     browsing: computed(() => ({ ...options.value, total: matches.value.length })),
     browse(patch) {
+      queryFiles.value = files.value;
       options.value = { ...options.value, ...patch, page: patch.page ?? 1 };
     },
     async addSpace(path) {
@@ -375,6 +383,7 @@ export function useWorkspaceDemo(): WorkspaceController {
       if (!file) return false;
       file.note = note.trim();
       file.updatedAt = new Date().toISOString();
+      queryFiles.value = files.value;
       feedback.value = { ok: true, message: t('common.noteUpdated') };
       return true;
     },
@@ -418,6 +427,7 @@ export function useWorkspaceDemo(): WorkspaceController {
             }
           : item,
       );
+      queryFiles.value = files.value;
       feedback.value = { ok: true, message: t('common.renamed', { oldName, newName: cleaned.name }) };
       return true;
     },
@@ -433,6 +443,7 @@ export function useWorkspaceDemo(): WorkspaceController {
       }
       const name = fileNameOf(file.relativePath);
       files.value = files.value.filter((item) => item.fileId !== fileId);
+      queryFiles.value = files.value;
       selectedIds.value = selectedIds.value.filter((id) => id !== fileId);
       feedback.value = { ok: true, message: t('common.deleted', { name }) };
       return true;

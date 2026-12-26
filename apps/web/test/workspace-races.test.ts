@@ -360,6 +360,48 @@ describe('真实模式：迟到的查询响应', () => {
     });
   }
 
+  it('筛选中移除标签保留当前文件，续读跳过旧锚点，回车重新筛选', async () => {
+    const backend = installFakeBackend();
+    const real = useWorkspaceReal();
+    const first = { ...itemOf(PROJECT_A, FILE_A1, '甲.txt'), tags: ['重要'] };
+    const second = { ...itemOf(PROJECT_A, FILE_A2, '乙.txt'), tags: ['重要'] };
+    backend.replyNext(STATE_PATH, stateOf(PROJECT_A, '项目 A', [
+      { ...fileOf(PROJECT_A, FILE_A1, '甲.txt'), tags: ['重要'] },
+      { ...fileOf(PROJECT_A, FILE_A2, '乙.txt'), tags: ['重要'] },
+    ]));
+    backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [first]));
+    backend.replyNext(previewPath(FILE_A1), previewOf(FILE_A1, '甲.txt', '内容'));
+    await real.connect(ROOT_A);
+    backend.replyNext(QUERY_PATH, {
+      ...pageOf(PROJECT_A, [first]), total: 2, nextAnchor: { fileId: FILE_A1 },
+    });
+    real.queryText.value = 'tag:重要';
+    await settle(6);
+    real.toggleSelect(FILE_A1);
+    backend.replyNext('/project/files/' + FILE_A1 + '/tags', {
+      manifest: manifestOf(PROJECT_A, '项目 A'), changed: true, indexReady: true,
+      file: { ...fileOf(PROJECT_A, FILE_A1, '甲.txt'), revision: 2 },
+    });
+    real.removeActiveTag('重要');
+    await settle(6);
+    assert.equal(backend.count(QUERY_PATH), 0);
+    assert.deepEqual(real.rows.value[0].tags, []);
+    assert.deepEqual(real.selectedIds.value, [FILE_A1]);
+    assert.equal(real.activeFileId.value, FILE_A1);
+    real.loadMore();
+    await settle(4);
+    const next = backend.take(QUERY_PATH);
+    assert.equal((next.body as Record<string, unknown>).offset, 0);
+    release(backend, next, pageOf(PROJECT_A, [second]));
+    await settle(6);
+    assert.deepEqual(real.rows.value.map((row) => row.id), [FILE_A1, FILE_A2]);
+    backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [second]));
+    backend.replyNext(previewPath(FILE_A2), previewOf(FILE_A2, '乙.txt', '内容'));
+    real.inputQuery('tag:重要', true);
+    await settle(6);
+    assert.deepEqual(real.rows.value.map((row) => row.id), [FILE_A2]);
+  });
+
   it('先发的旧查询晚到时，不会覆盖后发的新查询结果', async () => {
     const backend = installFakeBackend();
     const real = useWorkspaceReal();

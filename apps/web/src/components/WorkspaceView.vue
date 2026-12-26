@@ -485,6 +485,7 @@ function onQueryInput(event: Event, immediate = false): void {
   const target = event.target;
   if (target instanceof HTMLInputElement) {
     if (real.value) real.value.inputQuery(target.value, immediate);
+    else if (immediate) active.value.browse({ page: 1 });
     else active.value.queryText.value = target.value;
   }
 }

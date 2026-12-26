@@ -393,6 +393,16 @@ export function useWorkspaceReal(): RealWorkspace {
   const options = ref<BrowsingState>({ ...DEFAULT_BROWSING_STATE });
   /** 下一页锚点。 */
   const nextAnchor = ref<SearchAnchor | null>(null);
+  // 标签写入会使旧锚点失效。已编辑行可能不再命中，也可能因更新时间改变位置。
+  const editedIds = new Set<string>();
+  let anchorStale = false;
+
+  function applyTagEdit(file: PublicFile): void {
+    applyUpdatedFile(file);
+    editedIds.add(file.fileId);
+    anchorStale = true;
+  }
+
   /** 当前查询条件树；`undefined` 表示文本解析失败，不发请求。 */
   const queryTree = ref<QueryNode | null | undefined>(null);
   /** 文本解析失败的原因。 */
@@ -656,8 +666,10 @@ export function useWorkspaceReal(): RealWorkspace {
       failure.value = t('real.queryMissingResults');
       return;
     }
+    if (!append) editedIds.clear();
+    anchorStale = false;
     items.value = append ? [...items.value, ...page.items] : page.items;
-    total.value = typeof page.total === 'number' ? page.total : items.value.length;
+    if (!editedIds.size) total.value = typeof page.total === 'number' ? page.total : items.value.length;
     nextAnchor.value = page.nextAnchor ?? null;
     failure.value = '';
   }
@@ -709,12 +721,26 @@ export function useWorkspaceReal(): RealWorkspace {
         sortBy: options.value.sortBy,
         sortOrder: options.value.sortOrder,
       };
+      // 续读时从未编辑行数开始，避免跳过因前面文件退出筛选而前移的结果。
+      const resumeOffset = append && anchorStale
+        ? items.value.filter((item) => !editedIds.has(item.fileId)).length
+        : undefined;
       let page = await queryProject(selectedRoot.value, {
         ...request,
-        offset: options.value.mode === 'pages' ? (options.value.page - 1) * options.value.pageSize : undefined,
-        anchor: append && nextAnchor.value !== null ? nextAnchor.value : undefined,
+        offset: options.value.mode === 'pages' ? (options.value.page - 1) * options.value.pageSize : resumeOffset,
+        anchor: append && !anchorStale && nextAnchor.value !== null ? nextAnchor.value : undefined,
       }, controller.signal);
       if (serial !== querySerial || epoch !== sessionEpoch) return;
+      if (append && editedIds.size) {
+        const loaded = new Set(items.value.map((item) => item.fileId));
+        // 重叠页与按更新时间移到后面的已编辑行都不能重复追加。
+        while (true) {
+          page = { ...page, items: page.items.filter((item) => !loaded.has(item.fileId)) };
+          if (page.items.length || !page.nextAnchor || page.projectId !== manifest.value?.projectId) break;
+          page = await queryProject(selectedRoot.value, { ...request, anchor: page.nextAnchor }, controller.signal);
+          if (serial !== querySerial || epoch !== sessionEpoch) return;
+        }
+      }
       // 定位期间暂存中间页，避免每次翻页都切换详情和选择。
       if (revealIds?.length) {
         const paged = options.value.mode === 'pages';
@@ -1245,6 +1271,7 @@ export function useWorkspaceReal(): RealWorkspace {
   async function runFileMutation<T extends { manifest: ProjectManifest; indexReady: boolean }>(
     request: () => Promise<T>,
     apply: (response: T) => string | null,
+    refreshList = true,
   ): Promise<boolean> {
     const projectId = manifest.value?.projectId;
     const epoch = sessionEpoch;
@@ -1272,7 +1299,7 @@ export function useWorkspaceReal(): RealWorkspace {
       if (message !== null) {
         feedback.value = { ok: true, message };
       }
-      await runQuery();
+      if (refreshList) await runQuery();
       return epoch === sessionEpoch;
     } catch (error) {
       if (epoch !== sessionEpoch || serial !== fileMutationSerial) {
@@ -1449,10 +1476,11 @@ export function useWorkspaceReal(): RealWorkspace {
         }),
       (response) => {
         if (response.file !== undefined) {
-          applyUpdatedFile(response.file);
+          applyTagEdit(response.file);
         }
         return response.changed ? t('common.tagOrderSaved') : t('common.tagOrderUnchanged');
       },
+      false,
     );
   }
 
@@ -1597,7 +1625,7 @@ export function useWorkspaceReal(): RealWorkspace {
           .map((item) => [item.fileId, item.file as PublicFile]),
       );
       for (const file of updated.values()) {
-        applyUpdatedFile(file);
+        applyTagEdit(file);
       }
       feedback.value = summarizeBatch(mode, targetLabel, response.results);
       if (response.results.some((item) => item.status === 'conflict')) {
@@ -1610,7 +1638,6 @@ export function useWorkspaceReal(): RealWorkspace {
         feedback.value = { ok: false, message: t('real.reloadedAfterBatch', { reason }) };
         return false;
       }
-      await runQuery();
       return feedback.value?.ok ?? true;
     } catch (error) {
       reportFailure(error, epoch);
@@ -1699,14 +1726,13 @@ export function useWorkspaceReal(): RealWorkspace {
       }
       manifest.value = response.manifest;
       indexReady.value = response.indexReady;
-      files.value = files.value.map((item) => (item.fileId === fileId ? response.file : item));
+      applyTagEdit(response.file);
       feedback.value = {
         ok: true,
         message: response.changed
           ? t('real.removedTag', { name: trimmed })
           : t('real.tagNotOnFile', { name: trimmed }),
       };
-      await runQuery();
     } catch (error) {
       reportFailure(error, epoch);
     } finally {
@@ -1905,7 +1931,8 @@ export function useWorkspaceReal(): RealWorkspace {
         queryText.value = text;
       } else if (immediate) {
         pendingText = undefined;
-        if (queryTimer !== undefined) void runQuery();
+        options.value.page = 1;
+        void runQuery();
       }
     },
     saveNote,
