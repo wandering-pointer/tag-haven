@@ -2,7 +2,7 @@
 /**
  * 目录树：每个节点的文件数包含所有子目录，根目录覆盖整个项目。
  */
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import AppIcon from '../../components/AppIcon.vue';
 import { t } from '../../i18n';
 import { ROOT_SPACE_PATH } from '../constants';
@@ -25,8 +25,8 @@ const emit = defineEmits<{
   select: [path: string | null];
 }>();
 
-/** 已折叠的目录路径。 */
-const collapsedPaths = ref<Set<string>>(new Set());
+/** 每次进入项目只显示根目录。 */
+const expandedPaths = ref<Set<string>>(new Set());
 
 /** 树里的一行。 */
 interface SpaceRow {
@@ -46,7 +46,7 @@ interface SpaceRow {
 
 /** 深度优先展开成行；折叠的目录不再展开子节点。 */
 function flatten(node: SpaceNode, depth: number, rows: SpaceRow[]): void {
-  const collapsed = collapsedPaths.value.has(node.path);
+  const collapsed = !expandedPaths.value.has(node.path);
   rows.push({
     path: node.path,
     name: node.path === ROOT_SPACE_PATH ? t('space.root') : node.name,
@@ -71,19 +71,32 @@ const rows = computed(() => {
 
 /** 折叠或展开一个目录。 */
 function toggleCollapsed(path: string): void {
-  const next = new Set(collapsedPaths.value);
+  const next = new Set(expandedPaths.value);
   if (next.has(path)) {
     next.delete(path);
   } else {
     next.add(path);
   }
-  collapsedPaths.value = next;
+  expandedPaths.value = next;
 }
 
 /** 这一行是否是当前范围。 */
 function isCurrent(path: string): boolean {
   return (props.selectedSpace ?? ROOT_SPACE_PATH) === path;
 }
+
+/** 展开目标路径，不改变其他分支的状态。 */
+const tree = ref<HTMLElement>();
+function reveal(path: string): void {
+  let current: string = ROOT_SPACE_PATH;
+  expandedPaths.value.add(current);
+  for (const segment of path.split('/')) {
+    current = current ? `${current}/${segment}` : segment;
+    expandedPaths.value.add(current);
+  }
+  void nextTick(() => tree.value?.querySelector('.is-current')?.scrollIntoView({ block: 'nearest' }));
+}
+defineExpose({ reveal });
 
 /** 打开表单时固定父目录，避免选中项切换导致误建。 */
 const parent = ref<string | null>(null);
@@ -93,9 +106,7 @@ async function create(): Promise<void> {
   if (!leaf || parent.value === null || props.busy) return;
   const path = parent.value ? `${parent.value}/${leaf}` : leaf;
   if (await props.addSpace(path)) {
-    for (const key of collapsedPaths.value) {
-      if (!key || path.startsWith(`${key}/`)) collapsedPaths.value.delete(key);
-    }
+    reveal(path);
     parent.value = null;
     name.value = '';
   }
@@ -116,7 +127,7 @@ async function create(): Promise<void> {
       <div><button class="th-btn th-btn--primary th-btn--sm" :disabled="busy || !name.trim()">{{ t('spaceTree.create') }}</button>
         <button class="th-btn th-btn--ghost th-btn--sm" type="button" @click="parent = null">{{ t('spaceTree.cancel') }}</button></div>
     </form>
-    <ul class="space-tree__list">
+    <ul ref="tree" class="space-tree__list">
       <li v-for="row in rows" :key="row.path" class="space-tree__item">
         <div
           class="space-tree__row"

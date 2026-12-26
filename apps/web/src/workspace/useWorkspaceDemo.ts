@@ -212,7 +212,13 @@ export function useWorkspaceDemo(): WorkspaceController {
         return (a < b ? -1 : 1) * (options.value.sortOrder === 'asc' ? 1 : -1);
       });
   });
-  watch([queryText, selectedSpace, untagged], () => { options.value.page = 1; });
+  /** 从详情定位时直接展示目标所在页，避免中途选中第一页首项。 */
+  let revealId: string | undefined;
+  watch([queryText, selectedSpace, untagged], () => {
+    const index = revealId ? matches.value.findIndex((file) => file.fileId === revealId) : 0;
+    revealId = undefined;
+    options.value.page = 1 + Math.floor(Math.max(0, index) / options.value.pageSize);
+  });
   const visibleFiles = computed(() => {
     const { mode, page, pageSize } = options.value;
     return matches.value.slice(mode === 'pages' ? (page - 1) * pageSize : 0, page * pageSize);
@@ -460,6 +466,14 @@ export function useWorkspaceDemo(): WorkspaceController {
     },
     queryText,
     selectedSpace,
+    revealDirectory() {
+      const file = activeFile.value;
+      if (!file) return;
+      selectedIds.value = [file.id];
+      if (file.space === selectedSpace.value) return;
+      revealId = file.id;
+      selectedSpace.value = file.space;
+    },
     untagged,
     setUntagged(value) {
       untagged.value = value;

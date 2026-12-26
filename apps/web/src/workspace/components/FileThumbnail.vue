@@ -40,7 +40,8 @@ watch([visible, () => props.enabled, () => props.row.id, () => props.row.name, (
 
 <style scoped>
 .thumb { flex: none; display: grid; place-items: center; width: 36px; height: 36px; }
-.thumb--grid { width: 100%; height: 104px; }
+/* 文件名、标签换行时让出空间，短标题的剩余高度全部用于预览。 */
+.thumb--grid { position: relative; flex: 1; width: 100%; min-height: 0; }
 .thumb img { width: 36px; height: 36px; object-fit: contain; border-radius: 4px; pointer-events: none; }
-.thumb--grid img { width: 96px; height: 96px; border-radius: 6px; }
+.thumb--grid img { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 6px; }
 </style>

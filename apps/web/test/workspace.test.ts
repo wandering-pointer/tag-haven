@@ -366,6 +366,16 @@ describe('工作台：目录范围与列表展示', () => {
     assert.deepEqual(ids, MODIFIED_DESC_IDS, '按原件修改时间倒序排列');
   });
 
+  it('从详情跳转到嵌套目录时选中原文件', async () => {
+    const demo = createDemo();
+    demo.setActiveFile(FILE_ANNUAL_REPORT);
+    demo.revealDirectory();
+    await settle();
+    assert.equal(demo.selectedSpace.value, '报告/2025');
+    assert.equal(demo.activeFileId.value, FILE_ANNUAL_REPORT);
+    assert.deepEqual(demo.selectedIds.value, [FILE_ANNUAL_REPORT]);
+  });
+
   it('目录范围含后代目录，根目录默认包含全部文件', async () => {
     const demo = createDemo();
     demo.selectedSpace.value = '报告';

@@ -32,9 +32,6 @@ import {
 import FileTagList from './FileTagList.vue';
 import FileThumbnail from './FileThumbnail.vue';
 
-/** 无限滚动提前触发下一页的底部距离（像素）。 */
-const INFINITE_SCROLL_THRESHOLD = 120;
-
 const props = defineProps<{
   /** 当前结果里的文件行。 */
   rows: FileRowItem[];
@@ -264,11 +261,11 @@ function measureList(): void {
   columns.value = style.display === 'grid' ? style.gridTemplateColumns.split(' ').length : 1;
   stride.value = parseFloat(style.getPropertyValue('--row-height')) + parseFloat(style.rowGap);
   viewportHeight.value = container.clientHeight;
-  scrollTop.value = container.scrollTop;
 }
 
 watch([listEl, () => props.viewMode, isInfinite], (_, __, cleanup) => {
   if (!listEl.value || !scrollEl.value || !isInfinite.value) return;
+  scrollTop.value = scrollEl.value.scrollTop;
   measureList();
   const observer = new ResizeObserver(measureList);
   observer.observe(scrollEl.value);
@@ -351,32 +348,23 @@ function goToPage(nextPage: number): void {
   emit('browse', { page: target });
 }
 
-/** 滚动位置是否进入底部提前加载范围。 */
-function isNearBottom(): boolean {
+/** 只有向下滚动才提前一屏加载，追加后仅在无法滚动时继续补齐。 */
+function maybeRequestMore(scrolling = false): void {
   const el = scrollEl.value;
-  if (el === null) {
-    return false;
+  if (!el || !isInfinite.value || !props.hasMore || !el.clientHeight) return;
+  const remaining = el.scrollHeight - el.clientHeight - el.scrollTop;
+  if (scrolling ? remaining <= el.clientHeight : el.scrollHeight <= el.clientHeight) {
+    requestMore();
   }
-  return el.scrollHeight - el.scrollTop - el.clientHeight <= INFINITE_SCROLL_THRESHOLD;
 }
 
-/** 无限滚动模式下，接近底部或列表尚未填满时请求下一页。 */
-function maybeRequestMore(): void {
-  if (props.browsing.mode !== 'infinite' || !props.hasMore || props.busy || loadMoreRequested) {
-    return;
-  }
-  if (!isNearBottom()) {
-    return;
-  }
-  loadMoreRequested = true;
-  emit('loadMore');
-}
-
-/** 滚动时检查是否该载入下一页。 */
+/** 记录滚动方向，避免回滚或布局变化反复触发续读。 */
 function onScroll(): void {
-  scrollTop.value = scrollEl.value?.scrollTop ?? 0;
+  const top = scrollEl.value?.scrollTop ?? 0;
+  const down = top > scrollTop.value;
+  scrollTop.value = top;
   closeMenu();
-  maybeRequestMore();
+  if (down) maybeRequestMore(true);
 }
 
 /** 手动点击「载入更多」：沿用同一个 loadMore 事件。 */
@@ -388,56 +376,30 @@ function requestMore(): void {
   emit('loadMore');
 }
 
-onMounted(() => {
-  void nextTick().then(maybeRequestMore);
-});
-
-watch(
-  () => props.rows,
-  async (rows, previous) => {
+watch([listEl, () => props.rows, () => props.busy, () => props.hasMore, isInfinite],
+  async () => {
     loadMoreRequested = false;
-    const previousCount = previous?.length ?? 0;
-    const previousLastId = previous?.[previous.length - 1]?.id;
-    const changed =
-      rows.length !== previousCount || rows[rows.length - 1]?.id !== previousLastId;
-    if (!changed) {
-      return;
-    }
     await nextTick();
     maybeRequestMore();
-  },
+  }, { flush: 'post' },
 );
 
-watch(
-  () => props.busy,
-  (busy) => {
-    if (!busy) {
-      loadMoreRequested = false;
-    }
-  },
-);
-
-watch(
-  () => props.hasMore,
-  (hasMore) => {
-    loadMoreRequested = false;
-    if (hasMore) {
-      void nextTick().then(maybeRequestMore);
-    }
-  },
-);
-
-watch(
-  () => props.browsing.mode,
-  async (mode) => {
-    loadMoreRequested = false;
-    if (mode !== 'infinite') {
-      return;
-    }
-    await nextTick();
-    maybeRequestMore();
-  },
-);
+/** 虚拟列表先移到目标行，分页则直接定位已渲染的文件。 */
+function revealActive(): void {
+  const el = scrollEl.value;
+  if (!el) return;
+  if (isInfinite.value) {
+    measureList();
+    const index = props.rows.findIndex((row) => row.id === props.activeFileId);
+    if (index < 0) return;
+    el.scrollTop = Math.floor(index / columns.value) * stride.value
+      - Math.max(0, (el.clientHeight - stride.value) / 2);
+    scrollTop.value = el.scrollTop;
+  } else {
+    listEl.value?.querySelector('.is-active')?.scrollIntoView({ block: 'center' });
+  }
+}
+defineExpose({ revealActive });
 </script>
 
 <template>
@@ -680,6 +642,7 @@ watch(
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 6px 10px 0;
   display: flex;
   flex-direction: column;
@@ -813,11 +776,7 @@ watch(
 }
 
 .file-list--grid .file-list__items {
-  --row-height: 222px;
-}
-
-.file-list__items.is-windowed {
-  overflow-anchor: none;
+  --row-height: 196px;
 }
 
 .file-list__items.is-windowed .file-item {
@@ -963,6 +922,7 @@ watch(
 }
 
 .file-list--grid .file-item__tags {
+  flex: none;
   justify-content: center;
 }
 
@@ -987,12 +947,13 @@ watch(
 }
 
 .file-list--grid .file-item {
+  height: var(--row-height);
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   min-width: 0;
-  padding: 6px 8px;
+  padding: 4px 8px 3px;
   border: 1px solid var(--th-border);
   border-radius: 10px;
   background: var(--th-surface);
@@ -1029,23 +990,27 @@ watch(
   position: absolute;
   top: 5px;
   left: 5px;
+  z-index: 1;
   width: 24px;
   height: 24px;
   border-radius: 6px;
 }
 
 .file-list--grid .file-item__main {
+  flex: 1;
+  min-height: 0;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   width: 100%;
   text-align: center;
 }
 
 .file-list--grid .file-item__info {
+  flex: none;
   align-items: center;
   width: 100%;
-  gap: 3px;
+  gap: 1px;
 }
 
 .file-list--grid .file-item__name {

@@ -325,6 +325,41 @@ describe('真实模式：迟到的查询响应', () => {
     for (const request of [...backend.pending]) release(backend, request, pageOf(PROJECT_A, []));
   });
 
+  for (const mode of ['pages', 'infinite'] as const) {
+    it(`详情定位跨页文件时保留选择和当前预览（${mode}）`, async () => {
+      const backend = installFakeBackend();
+      const real = useWorkspaceReal();
+      const target = { ...itemOf(PROJECT_A, FILE_A2, '乙.txt'), directory: '资料' };
+      const first = { ...itemOf(PROJECT_A, FILE_A1, '甲.txt'), directory: '资料' };
+      backend.replyNext(STATE_PATH, stateOf(PROJECT_A, '项目 A', [
+        fileOf(PROJECT_A, FILE_A2, '资料/乙.txt'),
+      ]));
+      backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [target]));
+      backend.replyNext(previewPath(FILE_A2), previewOf(FILE_A2, '乙.txt', '内容'));
+      await real.connect(ROOT_A);
+      backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, [target]));
+      backend.replyNext(previewPath(FILE_A2), previewOf(FILE_A2, '乙.txt', '内容'));
+      real.browse({ mode, pageSize: 1 });
+      await settle(6);
+      backend.replyNext(QUERY_PATH, {
+        ...pageOf(PROJECT_A, [first]), total: 2, nextAnchor: { fileId: FILE_A1 },
+      });
+      real.revealDirectory();
+      await settle(6);
+      assert.equal(real.selectedSpace.value, '资料');
+      assert.equal(real.activeFileId.value, FILE_A2);
+      assert.equal(readPreview(real).kind, 'ready');
+      backend.replyNext(previewPath(FILE_A2), previewOf(FILE_A2, '乙.txt', '内容'));
+      release(backend, backend.take(QUERY_PATH), { ...pageOf(PROJECT_A, [target]), total: 2 });
+      await settle(6);
+      assert.equal(real.activeFileId.value, FILE_A2);
+      assert.deepEqual(real.selectedIds.value, [FILE_A2]);
+      assert.equal(real.visibleCount.value, mode === 'pages' ? 1 : 2);
+      if (mode === 'pages') assert.equal(real.browsing.value.page, 2);
+      assert.equal(backend.count(previewPath(FILE_A1)), 0);
+    });
+  }
+
   it('先发的旧查询晚到时，不会覆盖后发的新查询结果', async () => {
     const backend = installFakeBackend();
     const real = useWorkspaceReal();

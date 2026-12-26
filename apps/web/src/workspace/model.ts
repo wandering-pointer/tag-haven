@@ -63,6 +63,8 @@ export interface WorkspaceController {
   queryText: Ref<string>;
   /** 当前目录范围；默认根目录（空串），null 表示不限制目录。 */
   selectedSpace: Ref<string | null>;
+  /** 定位到当前文件所在目录并保留选择。 */
+  revealDirectory: () => void;
   /** 是否只显示没有任何标签的文件；与查询条件、目录范围取交集。 */
   untagged: Ref<boolean>;
   /** 设置是否只看无标签文件；变化后回到第一页并重新筛选。 */

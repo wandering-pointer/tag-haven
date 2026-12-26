@@ -3,7 +3,7 @@
  * 右侧预览面板：预览内容、快速赋标与详细信息。
  *
  * - 预览只按原样展示文本或受限图片，不解析、不执行；图片可放大、缩小与恢复适应面板。
- *   图片按展示区域外框换算尺寸，滚动条出现或消失不会反过来改变图片大小。
+ *   滚轮以光标为中心缩放，拖动图片可查看放大后的局部。
  * - 快速赋标：输入框在标签列表上方，输入标签名回车添加到此文件；
  *   标签胶囊不再点击筛选，可在列表内拖动调整顺序，也可拖到搜索栏、常用组等位置，也可点 × 移除；
  *   也接受从左侧拖来的标签或常用组。
@@ -57,6 +57,7 @@ const emit = defineEmits<{
   reorderTags: [tags: string[]];
   /** 请求用系统默认程序打开当前原件。 */
   open: [];
+  reveal: [];
 }>();
 
 /** 图片展示区域外框的最大高度（像素），与样式里的 max-height 保持一致。 */
@@ -100,7 +101,40 @@ const imageDisplaySize = computed(() => {
   return zoomedImageSize(naturalSize.value, imageFitBox.value, zoom.value);
 });
 
-/** 图片内联尺寸；适应面板时不超过区域，放大后按像素尺寸撑开滚动区域。 */
+/** 相对视口中心的平移量和当前捕获的指针。 */
+const pan = reactive({ x: 0, y: 0 });
+const drag = ref<{ id: number; x: number; y: number } | null>(null);
+/** 图片解码失败时结束加载提示。 */
+const decodeFailed = ref(false);
+
+/** 放大时最多拖到图片边缘，小图保持在框内。 */
+function moveImage(x: number, y: number): void {
+  const size = imageDisplaySize.value;
+  if (!size) return;
+  const limitX = Math.abs(size.width - imageFitBox.value.maxWidth) / 2;
+  const limitY = Math.abs(size.height - imageFitBox.value.maxHeight) / 2;
+  pan.x = Math.min(limitX, Math.max(-limitX, x));
+  pan.y = Math.min(limitY, Math.max(-limitY, y));
+}
+
+watch(stageWidth, () => moveImage(pan.x, pan.y));
+
+/** 捕获指针后即使移出预览框也能持续拖动。 */
+function startDrag(event: PointerEvent): void {
+  if (!naturalSize.value || event.button !== 0 || drag.value) return;
+  imageStageEl.value?.setPointerCapture(event.pointerId);
+  drag.value = { id: event.pointerId, x: event.clientX - pan.x, y: event.clientY - pan.y };
+}
+
+/** 根据按下位置计算偏移，避免拖动时图片跳到指针中心。 */
+function dragImage(event: PointerEvent): void {
+  const origin = drag.value;
+  if (origin?.id === event.pointerId) {
+    moveImage(event.clientX - origin.x, event.clientY - origin.y);
+  }
+}
+
+/** 以图片中心为原点定位，超出预览框的部分裁切。 */
 const imageStyle = computed<Record<string, string>>(() => {
   const size = imageDisplaySize.value;
   if (size === null) {
@@ -110,6 +144,7 @@ const imageStyle = computed<Record<string, string>>(() => {
   return {
     width: `${size.width}px`,
     height: `${size.height}px`,
+    transform: `translate(calc(-50% + ${pan.x}px), calc(-50% + ${pan.y}px))`,
     maxWidth: 'none',
     maxHeight: 'none',
   };
@@ -150,7 +185,8 @@ watch(imageStageEl, (el) => {
 watch(
   () => (props.preview.kind === 'image' ? props.preview.objectUrl : null),
   () => {
-    zoom.value = 1;
+    resetZoom();
+    decodeFailed.value = false;
     naturalSize.value = null;
     measureStage();
   },
@@ -173,22 +209,29 @@ function onImageLoad(event: Event): void {
   measureStage();
 }
 
-/** 按方向放大或缩小一档。 */
-function changeZoom(direction: 1 | -1): void {
-  zoom.value = stepImageZoom(zoom.value, direction);
+/** 调整缩放并让焦点附近的像素留在原位。 */
+function changeZoom(direction: 1 | -1, x = 0, y = 0): void {
+  const next = stepImageZoom(zoom.value, direction);
+  const ratio = next / zoom.value;
+  zoom.value = next;
+  moveImage(x + (pan.x - x) * ratio, y + (pan.y - y) * ratio);
 }
 
 /** 恢复适应面板。 */
 function resetZoom(): void {
+  pan.x = pan.y = 0;
+  drag.value = null;
   zoom.value = 1;
 }
 
-/** Ctrl/Command + 滚轮缩放图片，随放大方向增减一档。 */
+/** 普通滚轮和带修饰键的滚轮均可缩放。 */
 function onImageWheel(event: WheelEvent): void {
-  if (event.deltaY === 0) {
-    return;
-  }
-  zoom.value = stepImageZoom(zoom.value, event.deltaY < 0 ? 1 : -1);
+  const rect = imageStageEl.value?.getBoundingClientRect();
+  if (!rect || !event.deltaY || !naturalSize.value || drag.value) return;
+  changeZoom(event.deltaY < 0 ? 1 : -1,
+    event.clientX - rect.left - rect.width / 2,
+    event.clientY - rect.top - rect.height / 2,
+  );
 }
 
 /** 切换预览保留草稿，保存时固定文件标识，避免迟到响应覆盖其他文件。 */
@@ -230,7 +273,7 @@ const details = computed(() => {
     return [];
   }
   const rows = [
-    { label: t('detail.field.space'), value: spaceText.value },
+    { label: t('detail.field.space'), value: spaceText.value, directory: true },
     { label: t('detail.field.size'), value: file.sizeText },
     { label: t('detail.field.modified'), value: file.modifiedText },
     { label: t('detail.field.updated'), value: file.updatedText },
@@ -456,6 +499,7 @@ function reorderClass(name: string): Record<string, boolean> {
         <pre v-else-if="props.preview.kind === 'ready'" class="detail__preview-text">{{ props.preview.text }}</pre>
         <figure v-else-if="props.preview.kind === 'image'" class="detail__preview-image">
           <div class="detail__zoom" role="group" :aria-label="t('detail.zoom.aria')">
+            <span class="detail__mime">{{ props.preview.mimeType }}</span>
             <button
               type="button"
               class="th-icon-btn detail__zoom-btn"
@@ -480,7 +524,7 @@ function reorderClass(name: string): Record<string, boolean> {
             <button
               type="button"
               class="th-btn th-btn--sm"
-              :disabled="zoom === 1"
+              :disabled="zoom === 1 && !pan.x && !pan.y"
               :title="t('detail.zoom.resetTitle')"
               :aria-label="t('detail.zoom.resetAria')"
               @click="resetZoom"
@@ -488,15 +532,24 @@ function reorderClass(name: string): Record<string, boolean> {
               {{ t('detail.zoom.fit') }}
             </button>
           </div>
-          <div ref="imageStageEl" class="detail__image-stage" @wheel.ctrl.prevent="onImageWheel">
+          <div ref="imageStageEl" class="detail__image-stage" :class="{ 'is-dragging': drag }"
+            @wheel.prevent="onImageWheel" @pointerdown="startDrag" @pointermove="dragImage"
+            @lostpointercapture="drag = null">
+            <div v-if="!naturalSize" class="detail__preview-message">
+              <span v-if="!decodeFailed" class="detail__spinner" aria-hidden="true"></span>
+              {{ decodeFailed ? t('real.previewUnavailable') : t('detail.preview.loading') }}
+            </div>
             <img
+              v-show="naturalSize"
+              :key="props.preview.objectUrl"
               :src="props.preview.objectUrl"
+              draggable="false"
+              @error="decodeFailed = true"
               :alt="t('detail.zoom.alt', { name: props.file.name })"
               :style="imageStyle"
               @load="onImageLoad"
             />
           </div>
-          <figcaption>{{ props.preview.mimeType }}</figcaption>
         </figure>
         <p v-else class="detail__preview-message">{{ t('detail.preview.none') }}</p>
       </section>
@@ -581,7 +634,11 @@ function reorderClass(name: string): Record<string, boolean> {
         <dl v-if="detailsOpen" class="detail__list">
           <div v-for="item in details" :key="item.label" class="detail__pair">
             <dt>{{ item.label }}</dt>
-            <dd>{{ item.value }}</dd>
+            <dd>
+              <button v-if="item.directory" type="button" class="detail__directory"
+                :disabled="busy" @click="emit('reveal')">{{ item.value }}</button>
+              <template v-else>{{ item.value }}</template>
+            </dd>
           </div>
         </dl>
       </section>
@@ -698,6 +755,8 @@ function reorderClass(name: string): Record<string, boolean> {
 }
 
 .detail__preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   flex: none;
   padding: 12px 14px;
   border-bottom: 1px solid var(--th-border);
@@ -727,11 +786,37 @@ function reorderClass(name: string): Record<string, boolean> {
   line-height: 1.55;
 }
 
+.detail__directory {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--th-accent-strong);
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.detail__directory:hover { text-decoration: underline; }
+
+/* 预留相同的内容高度与工具栏空间，切换文件时保持下方信息位置。 */
+.detail__preview > .detail__preview-message,
+.detail__preview-text,
+.detail__image-stage {
+  height: 300px;
+  border: 1px solid var(--th-border-strong);
+  border-radius: var(--th-radius-md);
+  background: var(--th-surface-muted);
+}
+.detail__preview > .detail__preview-message,
+.detail__preview-text {
+  margin-top: 32px;
+}
 .detail__preview-message {
   display: flex;
   align-items: center;
   gap: 6px;
   margin: 0;
+  height: 100%;
   padding: 18px 10px;
   color: var(--th-text-muted);
   font-size: 12.5px;
@@ -741,14 +826,10 @@ function reorderClass(name: string): Record<string, boolean> {
 }
 
 .detail__preview-text {
-  max-height: 300px;
-  margin: 0;
+  margin-bottom: 0;
   padding: 10px 12px;
   overflow: auto;
-  border: 1px solid var(--th-border);
-  border-radius: var(--th-radius-md);
-  background: var(--th-surface-muted);
-  color: #2c3a44;
+  color: var(--th-text);
   font-family: var(--th-font-mono);
   font-size: 12px;
   line-height: 1.65;
@@ -765,6 +846,7 @@ function reorderClass(name: string): Record<string, boolean> {
 }
 
 .detail__zoom {
+  height: 26px;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -786,24 +868,26 @@ function reorderClass(name: string): Record<string, boolean> {
 }
 
 .detail__image-stage {
+  position: relative;
   width: 100%;
-  max-height: 300px;
-  overflow: auto;
-  border: 1px solid var(--th-border);
-  border-radius: var(--th-radius-md);
-  background: var(--th-surface-muted);
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
 }
-
+.detail__image-stage.is-dragging { cursor: grabbing; }
 .detail__image-stage img {
-  display: block;
-  margin: 0 auto;
-  max-width: 100%;
-  /* 外框最大高度 300px 减去上下边框 2px，适应面板时不触发内部滚动条。 */
-  max-height: 298px;
-  object-fit: contain;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  pointer-events: none;
 }
 
-.detail__preview-image figcaption {
+.detail__mime {
+  margin-right: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--th-text-faint);
   font-size: 11px;
 }

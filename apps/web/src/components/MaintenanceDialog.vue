@@ -200,9 +200,13 @@ onBeforeUnmount(() => {
         <div v-if="progress" class="maint-progress">
           <div role="status">
             {{ progressText }}
-            <progress v-if="progress.total && progress.phase !== 'indexing'"
-              :value="progress.done" :max="progress.total" />
-            <progress v-else />
+            <div class="maint-track" role="progressbar" :aria-label="progressText"
+              :aria-valuenow="progress.total && progress.phase !== 'indexing' ? progress.done : undefined"
+              :aria-valuemax="progress.total || undefined">
+              <span v-if="progress.total && progress.phase !== 'indexing'" key="known"
+                :style="{ transform: 'scaleX(' + progress.done / progress.total + ')' }" />
+              <span v-else key="pending" class="is-pending" />
+            </div>
           </div>
           <button type="button" class="th-btn th-btn--sm"
             :disabled="progress.stopping || progress.phase === 'indexing'" @click="emit('stop')">
@@ -402,7 +406,32 @@ onBeforeUnmount(() => {
 }
 
 .maint-progress div { flex: 1; }
-.maint-progress progress { display: block; width: 100%; accent-color: var(--th-accent); }
+.maint-track {
+  margin-top: 6px;
+  height: 5px;
+  border-radius: 4px;
+  background: var(--th-border);
+  overflow: hidden;
+}
+.maint-track span {
+  display: block;
+  height: 100%;
+  background: var(--th-accent);
+  border-radius: inherit;
+  transform-origin: left;
+  transition: transform 400ms linear;
+}
+.maint-track .is-pending {
+  width: 36%;
+  animation: sweep 1.4s ease-in-out infinite alternate;
+}
+@keyframes sweep {
+  to { transform: translateX(177.78%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .maint-track span { transition: none; }
+  .maint-track .is-pending { animation: none; margin: auto; }
+}
 
 .maint-feedback {
   margin-bottom: 12px;

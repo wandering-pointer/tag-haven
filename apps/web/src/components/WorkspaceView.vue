@@ -459,6 +459,25 @@ function toggleQueryPanel(): void {
   queryOpen.value = !queryOpen.value;
 }
 
+/** 等目录结果和虚拟行布局就绪后再滚到目标文件。 */
+const spaceTree = ref<InstanceType<typeof SpaceTree>>();
+const fileList = ref<InstanceType<typeof FileList>>();
+const pendingReveal = ref<string | null>(null);
+function revealDirectory(): void {
+  const current = active.value;
+  const file = current.activeFile.value;
+  if (!file || current.busy.value) return;
+  current.revealDirectory();
+  spaceTree.value?.reveal(file.space);
+  selectionAnchor.value = file.id;
+  pendingReveal.value = file.id;
+}
+watch([pendingReveal, () => active.value.busy.value], ([id, busy]) => {
+  if (!id || busy) return;
+  pendingReveal.value = null;
+  if (active.value.activeFileId.value === id) fileList.value?.revealActive();
+}, { flush: 'post' });
+
 /** 选中某个目录范围；null 回到全部目录。 */
 function onSelectSpace(path: string | null): void {
   active.value.selectedSpace.value = path;
@@ -880,7 +899,7 @@ onBeforeUnmount(() => {
 
       <div ref="bodyEl" class="ws-body" :class="{ 'is-resizing': resizing !== null }">
         <aside class="ws-sidebar" :aria-label="t('workspace.navAria')" :style="{ width: `${widths.sidebar}px` }">
-          <SpaceTree
+          <SpaceTree ref="spaceTree"
             :node="active.spaceTree.value"
             :selected-space="active.selectedSpace.value"
             :busy="active.busy.value"
@@ -1032,7 +1051,7 @@ onBeforeUnmount(() => {
               </div>
             </header>
 
-            <FileList
+            <FileList ref="fileList"
               :thumbnail-epoch="thumbnailEpoch"
               :real-project="mode === 'real'"
               :rename-file="real?.renameFile"
@@ -1089,7 +1108,7 @@ onBeforeUnmount(() => {
         ></div>
 
         <aside class="ws-preview" :aria-label="t('workspace.previewAria')" :style="{ width: `${widths.preview}px` }">
-          <FileDetail
+          <FileDetail @reveal="revealDirectory"
             :save-note="active.saveNote"
             :selected-count="active.selectedCount.value"
             :file="active.activeFile.value"
@@ -1422,7 +1441,7 @@ button.ws-project:disabled {
   gap: 8px;
   min-width: 360px;
   min-height: 0;
-  padding: 10px 10px 10px 12px;
+  background: var(--th-surface);
 }
 
 .ws-preview {
@@ -1572,10 +1591,6 @@ button.ws-project:disabled {
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  border: 1px solid var(--th-border);
-  border-radius: 12px;
-  background: var(--th-surface);
-  box-shadow: var(--th-shadow-sm);
   overflow: hidden;
 }
 

@@ -679,7 +679,7 @@ export function useWorkspaceReal(): RealWorkspace {
    * 执行查询；文本解析失败时不发请求，列表保留上一次的结果。
    * 发出时记下会话代次与请求序号，响应回来先核对再回写。
    */
-  async function runQuery(append = false): Promise<void> {
+  async function runQuery(append = false, revealId?: string): Promise<void> {
     if (append && queryTimer !== undefined) return;
     cancelQuery();
     if (manifest.value === null || queryTree.value === undefined) {
@@ -691,7 +691,7 @@ export function useWorkspaceReal(): RealWorkspace {
     const serial = querySerial;
     busy.value = true;
     try {
-      const page = await queryProject(selectedRoot.value, {
+      const request = {
         query: queryTree.value,
         // 空串是根目录（含全部后代文件）；null 时省略，不限制目录。
         space: selectedSpace.value ?? undefined,
@@ -699,10 +699,31 @@ export function useWorkspaceReal(): RealWorkspace {
         limit: options.value.pageSize,
         sortBy: options.value.sortBy,
         sortOrder: options.value.sortOrder,
+      };
+      let page = await queryProject(selectedRoot.value, {
+        ...request,
         offset: options.value.mode === 'pages' ? (options.value.page - 1) * options.value.pageSize : undefined,
         anchor: append && nextAnchor.value !== null ? nextAnchor.value : undefined,
       }, controller.signal);
       if (serial !== querySerial || epoch !== sessionEpoch) return;
+      // 定位期间暂存中间页，避免每次翻页都切换详情和选择。
+      if (revealId) {
+        const paged = options.value.mode === 'pages';
+        const preceding: typeof page.items = [];
+        let number = 1;
+        while (page.nextAnchor && page.items.length && !page.items.some((item) => item.fileId === revealId)) {
+          if (page.projectId !== manifest.value?.projectId) return;
+          if (!paged) preceding.push(...page.items);
+          page = await queryProject(selectedRoot.value, {
+            ...request,
+            anchor: page.nextAnchor,
+          }, controller.signal);
+          if (serial !== querySerial || epoch !== sessionEpoch) return;
+          number++;
+        }
+        if (paged) options.value.page = number;
+        else page = { ...page, items: preceding.concat(page.items) };
+      }
       // 写入后最后一页可能已空，自动回到仍有数据的最后一页。
       const last = Math.max(1, Math.ceil(page.total / options.value.pageSize));
       if (options.value.mode === 'pages' && options.value.page > last) {
@@ -754,9 +775,12 @@ export function useWorkspaceReal(): RealWorkspace {
     }
   });
 
+  /** 仅从详情进入目录时续读至目标，普通切换仍从第一页开始。 */
+  let revealId: string | undefined;
   watch(selectedSpace, () => {
     options.value.page = 1;
-    void runQuery();
+    void runQuery(false, revealId);
+    revealId = undefined;
   });
 
   watch(untagged, () => {
@@ -836,7 +860,7 @@ export function useWorkspaceReal(): RealWorkspace {
 
   /** 详情切到新文件、或当前页结果刷新后载入预览。 */
   watch(
-    [() => activeFileId.value, () => items.value],
+    [activeFileId, activeItem],
     ([fileId]) => {
       // 无论是否发起请求，都先作废上一轮预览：取消旧请求、释放旧对象 URL，
       // 否则它的迟到响应会盖住这一次的结果并泄漏资源。
@@ -1809,6 +1833,14 @@ export function useWorkspaceReal(): RealWorkspace {
     projectPath,
     queryText,
     selectedSpace,
+    revealDirectory() {
+      const file = activeFile.value;
+      if (!file || busy.value) return;
+      selectedIds.value = [file.id];
+      if (selectedSpace.value === file.space) return;
+      revealId = file.id;
+      selectedSpace.value = file.space;
+    },
     untagged,
     setUntagged(value) {
       untagged.value = value;
