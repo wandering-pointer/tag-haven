@@ -1,65 +1,69 @@
 # TagHaven
 
-**用标签整理本地音频、视频和图像，方便日后查找和复用。**
+English | [简体中文](README.zh-CN.md)
 
-TagHaven 是一款面向个人的本地媒体文件管理工具。你可以按主题、场景或用途为素材添加标签和备注，再通过标签、关键词或目录找回需要的素材。项目的开发重点是音频、视频和图像，其他类型的文件也可以纳入项目、添加标签和检索。
+**Tag local audio, video, and images so you can find and reuse them later.**
 
-> **原型开发中**。功能、界面和数据格式都可能调整。建议先用示例项目体验，管理重要资料前请备份原件。
+TagHaven helps you organize your personal media collection. Add tags and notes by topic, scene, or intended use, then find files by tag, keyword, or folder. TagHaven focuses on audio, video, and images, but you can also add, tag, and search other file types.
 
-## 能做什么
+> **TagHaven is a prototype.** Features, the interface, and data formats may change. Try a sample project first and back up your originals before working with important files.
 
-- **用标签组织文件**：添加、移除和批量管理标签；可维护预设标签与快捷组。
-- **按条件找文件**：按标签、文件名关键词、目录筛选，也能查看没有标签的文件。
-- **预览与备注**：预览受支持的文本和图片，为文件保存备注；图片、视频可生成缩略图。
-- **维护本地项目**：扫描并纳管文件、重新绑定移动过的原件，以及在索引需要时重建索引。
-- **本地保存、便于迁移**：原件与 JSON 元数据放在项目目录中，SQLite 用作可重建的检索索引。项目可以作为一个目录整体备份或迁移。
-- **中英文界面**：内置简体中文和英语，可在设置中切换，也可跟随系统。
+## Features
 
-## 数据与隐私
+- **Organize files with tags.** Add or remove tags in bulk, manage preset tags, and group tags for quick access.
+- **Find files.** Filter by tag, filename keyword, or folder, or browse files that have no tags yet.
+- **Preview files and add notes.** Preview supported text and image files, save notes for each file, and generate thumbnails for images and videos.
+- **Maintain your projects.** Scan for files to add, reconnect originals after moving them, and rebuild the search index when needed.
+- **Back up or move a project.** Each project folder holds the originals, JSON metadata, and a rebuildable SQLite search index. Copy the whole folder to back up or transfer the project.
+- **Choose your interface language.** Select Simplified Chinese or English in Settings, or follow your system language.
 
-TagHaven 面向本机使用，不需要账号或云服务。文件原件不会被移动到远程服务器。项目目录中的 JSON 是文件标签、备注等信息的主要保存形式；SQLite 负责加速检索，在索引损坏时可从 JSON 重建。永久删除功能会直接删除原件，不会进入回收站，操作前请仔细确认。
+## Data and privacy
 
-## 当前边界
+TagHaven runs locally and requires no account or cloud service. Your originals stay on your computer. JSON files in the project folder store tags, notes, and other metadata. SQLite speeds up searches. If the index becomes corrupted, you can rebuild it from the JSON files.
 
-- 关键词检索匹配文件名、目录和标题。
-- 内置预览支持纯文本和常见位图，预览内容有大小限制。图像和视频可生成缩略图。
-- 当前桌面便携版的组装流程面向 Windows。
+**Permanent deletion removes the original file and bypasses the trash.** Check your selection carefully before confirming.
 
-## 开发展望
+## Current limitations
 
-- **对接浏览器插件**，方便在浏览网页时将媒体素材收藏到本地项目中。
-- **图像匹配搜索**，用一张参考图在本地项目中查找相同或相似的图像。
+- Keyword searches match filenames, folders, and titles.
+- Built-in previews support plain text and common bitmap formats, with limits on preview size. Thumbnails are available for images and videos.
+- The current packaging process for the portable desktop app targets Windows.
 
-## 获取与运行
+## Roadmap
 
-当前仓库主要面向开发和原型验证，尚未提供面向普通用户的稳定发行流程。开发环境需要 Node.js 22 或更高版本，以及 pnpm 11.7.0。
+- **Browser extension integration** to save media from web pages directly to a local project.
+- **Image search** to find identical or similar images in a local project using a reference image.
 
-在仓库根目录运行：
+## Getting started
+
+This repository is intended for development and testing the prototype. There is no stable release process for end users yet. Development requires Node.js 22 or later and pnpm 11.7.0.
+
+Run these commands from the repository root.
 
 ```bash
 pnpm install
 pnpm dev
 ```
 
-开发服务器默认地址：
+By default, the development servers use these addresses.
 
-- Web 界面：<http://127.0.0.1:5173/>
-- 本地 API 健康检查：<http://127.0.0.1:3000/api/health>
+- [Web interface](http://127.0.0.1:5173/)
+- [Local API health check](http://127.0.0.1:3000/api/health)
 
-`pnpm dev` 启动共享包、后端与前端。Electron 桌面壳可另行使用 `pnpm dev:desktop` 启动；桌面开发态需要先运行 `pnpm dev:web`。更多构建和运行说明见[文档索引](docs/索引.md)。
+`pnpm dev` starts the shared package, backend, and frontend in development mode. To run the Electron desktop app separately, start `pnpm dev:web` first, then run `pnpm dev:desktop` in another terminal. See the [documentation index](docs/索引.md) (in Chinese) for more on building and running TagHaven.
 
-## 技术概览
+## Technology stack
 
-- **工作区**：pnpm monorepo、TypeScript
-- **界面**：Vue 3、Vite、Element Plus
-- **本地服务**：Node.js、Fastify、Prisma、SQLite
-- **桌面容器**：Electron
+- **Workspace** — pnpm monorepo and TypeScript
+- **Frontend** — Vue 3, Vite, and Element Plus
+- **Local server** — Node.js, Fastify, Prisma, and SQLite
+- **Desktop** — Electron
 
-前端、后端与共享类型拆分在 `apps/` 和 `packages/` 下，便于分别开发和验证。SQLite 是检索投影而非唯一数据来源，项目 JSON 文件保存可恢复的元数据。
+The frontend and backend live in `apps/`, with shared types in `packages/`. You can develop and test them independently. The project's JSON files are the source of truth for metadata. SQLite stores a searchable index derived from that metadata.
 
-## 开发检查
+## Development checks
 
-在仓库根目录执行：
+Run these commands from the repository root.
 
 ```bash
 pnpm build
@@ -68,16 +72,14 @@ pnpm test
 pnpm docs:check
 ```
 
-命令通过表示对应自动化检查通过，不代表所有桌面平台和打包产物都已完成真实环境验收。
+Passing these automated checks still leaves hands-on testing of packaged builds on each desktop platform.
 
-## 参与与反馈
+## Contributing and feedback
 
-欢迎通过 GitHub 查看代码、提交问题或讨论改进：
+Browse the code, report issues, or discuss improvements on GitHub at [wandering-pointer/tag-haven](https://github.com/wandering-pointer/tag-haven).
 
-[wandering-pointer/tag-haven](https://github.com/wandering-pointer/tag-haven)
+Features and data formats may change during prototyping. When reporting an issue, include how you launched TagHaven, the steps to reproduce the problem, and any error messages. Remove personal file paths and other private information before sharing logs.
 
-在原型阶段，功能与数据格式仍可能变化。提交问题时请说明运行方式、操作步骤和错误信息；分享日志前先检查并移除个人文件路径等隐私信息。
+## License
 
-## 许可证
-
-本项目按仓库中的 [LICENSE](LICENSE) 许可。
+TagHaven is available under the [MIT License](LICENSE).
