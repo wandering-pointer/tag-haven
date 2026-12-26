@@ -1,7 +1,8 @@
 # 在仓库根目录构建完成后运行。输入为已物化的生产依赖和迁移后的空白库，拒绝覆盖成品。
 param(
   [Parameter(Mandatory)][string]$ServerBase,
-  [string]$Destination
+  [string]$Destination,
+  [switch]$Full
 )
 $ErrorActionPreference = 'Stop'
 $version = node scripts/version.mjs portable
@@ -23,7 +24,7 @@ foreach ($entry in Get-ChildItem -LiteralPath $modules -Force -Recurse) {
 $dest = (New-Item -ItemType Directory -Path $Destination -Force).FullName
 $app = New-Item -ItemType Directory -Path (Join-Path $dest 'resources/app') -Force
 $server = New-Item -ItemType Directory -Path (Join-Path $dest 'resources/server') -Force
-Get-ChildItem -LiteralPath $runtime -Force | Where-Object Name -notin 'electron.exe','resources' | Copy-Item -Destination $dest -Recurse -Force
+Get-ChildItem -LiteralPath $runtime -Force | Where-Object Name -notin 'electron.exe','resources','locales' | Copy-Item -Destination $dest -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $runtime 'electron.exe') -Destination (Join-Path $dest 'TagHaven.exe')
 $iconDir = New-Item -ItemType Directory -Path (Join-Path $app.FullName 'build') -Force
 Copy-Item -LiteralPath 'apps/desktop/build/icon.ico','apps/desktop/build/icon.svg','apps/desktop/build/icon.png' -Destination $iconDir.FullName -Force
@@ -39,9 +40,11 @@ foreach ($file in 'main.js','preload.js','server-host.js','window-security.js','
 $web = New-Item -ItemType Directory -Path (Join-Path $app.FullName 'web')
 Get-ChildItem apps/web/dist -Exclude languages,language-files.json | Copy-Item -Destination $web.FullName -Recurse
 @{name='TagHaven'; version=$version; main='portable-main.cjs'} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $app.FullName 'package.json') -Encoding utf8NoBOM
-Copy-Item -LiteralPath $modules,'apps/server/dist','apps/server/package.json' -Destination $server.FullName -Recurse
-Copy-Item packages/shared/package.json (Join-Path $server.FullName 'node_modules/@tag-haven/shared/package.json') -Force
-Copy-Item packages/shared/dist/* (Join-Path $server.FullName 'node_modules/@tag-haven/shared/dist') -Recurse -Force
+Copy-Item apps/server/package.json $server.FullName
 $prisma = New-Item -ItemType Directory -Path (Join-Path $server.FullName 'prisma')
 Copy-Item apps/server/prisma/schema.prisma,apps/server/prisma/migrations $prisma.FullName -Recurse
+# 使用同一套复制规则处理运行库语言包、生产依赖和本次编译的共享包。
+$mode = if ($Full) { 'full' } else { 'slim' }
+& node scripts/portable-files.mjs $runtime $modules $dest $mode
+if ($LASTEXITCODE -ne 0) { throw '复制或检查免安装版资源失败' }
 Write-Output "已组装 TagHaven ${version}：$dest"
