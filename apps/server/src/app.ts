@@ -2,6 +2,9 @@
  * 应用入口组装：本机限定的请求边界、可信来源与 Host 校验、中文错误处理、
  * 项目路由挂载点与应用工厂。环境变量的读取只放在入口文件，便于测试直接注入。
  */
+import { registerCaptureRoutes } from './routes/capture.js';
+import type { ProjectRouteDeps, ProjectServicePool } from './routes/project.js';
+import type { ProjectService } from './services/project.js';
 import { readFileSync } from 'node:fs';
 import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
@@ -60,7 +63,7 @@ function containsChinese(text: string): boolean {
  */
 export type RegisterProjectRoutes = (
   app: FastifyInstance,
-  deps: { prisma?: PrismaClient; root: string | null; recent?: RecentProjects },
+  deps: Pick<ProjectRouteDeps, 'prisma' | 'root' | 'recent' | 'bindCapturePool'>,
 ) => Promise<void>;
 
 /** 创建应用所需选项 */
@@ -69,6 +72,8 @@ export interface CreateAppOptions {
   prisma?: PrismaClient;
   /** 本机最近项目记录目录，测试未指定时不读写用户配置。 */
   globalDirectory?: string;
+  /** 桌面托管模式会记住常驻项目的连接端口。 */
+  desktop?: boolean;
   /** 显式配置的默认项目根目录，必须是绝对路径；未配置时为 null */
   projectRoot: string | null;
   /** 可信页面来源列表；未提供时只信任默认的 Vite 开发页面来源 */
@@ -221,16 +226,20 @@ export async function createApp(options: CreateAppOptions): Promise<CreatedApp> 
   // 项目路由统一前缀：业务插件注册相对路径。
   if (projectReady && options.registerProjectRoutes) {
     const registerRoutes = options.registerProjectRoutes;
+    const directory = options.globalDirectory;
+    let pool: ProjectServicePool<ProjectService> | undefined;
     await app.register(
       async (instance) => {
         await registerRoutes(instance, {
           prisma: options.prisma,
           recent,
+          bindCapturePool: (value) => { pool = value; },
           root: projectRoot,
         });
       },
       { prefix: PROJECT_ROUTE_PREFIX },
     );
+    if (directory && pool) registerCaptureRoutes(app, directory, pool, options.desktop);
   }
 
   return {

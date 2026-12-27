@@ -7,6 +7,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { APP_VERSION } from '../version';
+import CaptureSettings from './CaptureSettings.vue';
 import AppIcon from './AppIcon.vue';
 import {
   languagePacks,
@@ -220,6 +221,8 @@ onBeforeUnmount(() => {
             </p>
             <p class="settings__hint">{{ t('settings.language.hint') }}</p>
           </section>
+
+          <CaptureSettings />
 
           <footer class="settings__footer">
             <span>{{ t('settings.version', { version: APP_VERSION }) }}</span>

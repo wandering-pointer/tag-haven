@@ -703,6 +703,28 @@ export class ProjectService {
     };
   }
 
+  /** 常驻项目仅在图片写入期间打开，复用正常锁、恢复与索引检查。 */
+  async openForCapture(projectId: string): Promise<void> {
+    const files = await this.withFiles(() => ProjectFiles.open(this.root, projectId));
+    await this.attach(files);
+    if (files.captureContext().projectId !== projectId) {
+      throw new ProjectError('CONFLICT', '项目标识不一致，请重新授权', 409);
+    }
+  }
+
+  /** 读取已打开项目的目录，不触发项目打开。 */
+  captureContext() {
+    return this.files?.captureContext() ?? null;
+  }
+
+  /** 将已识别的图片和附加信息纳入同一次原件上传。 */
+  captureImage(directory: string, name: string, bytes: Buffer,
+    metadata: Pick<FileMetadata, 'tags' | 'note'>) {
+    async function* content() { yield bytes; }
+    return this.writeOriginal((files) =>
+      files.uploadFile(directory, name, content(), bytes.length, metadata));
+  }
+
   /** 读取当前状态：未初始化与已初始化分别返回不同状态。 */
   getState(): Promise<ProjectState> {
     return this.enqueue(async () => {

@@ -15,6 +15,7 @@
     "dev:web": "pnpm --filter @tag-haven/web dev",
     "dev:desktop": "pnpm --filter @tag-haven/shared build && pnpm --filter @tag-haven/server build && pnpm --filter @tag-haven/desktop dev",
     "build": "pnpm version:check && pnpm -r build",
+    "build:extension": "node scripts/build-extension.mjs",
     "version:check": "node scripts/version.mjs check",
     "version:bump": "node scripts/version.mjs bump",
     "typecheck": "pnpm -r typecheck",

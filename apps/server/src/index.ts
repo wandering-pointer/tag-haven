@@ -2,6 +2,7 @@
  * TagHaven 后端启动入口：读取环境变量、创建 Prisma Client 与应用、监听端口并优雅退出。
  * 环境变量只在入口读取；应用组装与边界规则位于 app.ts 与 middleware/。
  */
+import { CaptureStore } from './repositories/capture-settings.js';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -66,8 +67,12 @@ const localeConfig = resolveServerLocale({
 
 /** 只绑定托管子进程与主进程之间的私有消息，不接受页面路径。 */
 let resolveDesktopFile: DesktopFileResolver | undefined;
+/** 仅桌面自动分配端口时尝试复用，显式端口配置始终优先。 */
+const port = readPort();
+const desktop = process.env.APP_MODE === 'electron' && port === 0;
 const { app, projectReady } = await createApp({
   globalDirectory,
+  desktop,
   projectRoot: readEnv('TAGHAVEN_PROJECT_ROOT'),
   trustedOrigins: readTrustedOrigins(),
   locale: localeConfig.locale,
@@ -77,7 +82,23 @@ const { app, projectReady } = await createApp({
   }),
 });
 
-const port = readPort();
+/** 读取失败、未启用常驻或端口不可用时，保留原有随机端口行为。 */
+async function listen(): Promise<void> {
+  if (desktop) {
+    const config = await new CaptureStore(globalDirectory).read().catch(() => null);
+    const preferred = config?.desktopPort;
+    if (config?.enabled && config.residents.length && preferred &&
+        Number.isInteger(preferred) && preferred > 0 && preferred <= 65535) {
+      try {
+        await app.listen({ port: preferred, host: LISTEN_HOST });
+        return;
+      } catch {
+        app.log.warn('常驻插件端口不可用，改用随机端口');
+      }
+    }
+  }
+  await app.listen({ port, host: LISTEN_HOST });
+}
 
 /** 是否已有一次退出流程在执行，避免多个信号或消息重复关闭 */
 let shutdownStarted = false;
@@ -127,7 +148,7 @@ if (ipcChannelAvailable) {
 }
 
 try {
-  await app.listen({ port, host: LISTEN_HOST });
+  await listen();
   const address = app.server.address();
   const actualPort = typeof address === 'object' && address ? address.port : port;
   app.log.info({ host: LISTEN_HOST, port: actualPort, projectReady }, 'TagHaven 后端已启动');

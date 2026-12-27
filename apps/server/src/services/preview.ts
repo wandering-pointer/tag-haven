@@ -210,7 +210,7 @@ function matchesBytesAt(data: Buffer, offset: number, signature: readonly number
  * 按文件头识别受支持的位图格式，返回明确 MIME；不认识的内容（含 SVG、HTML 与文本）返回 null。
  * 接受 PNG、JPEG（含 JFIF/JPE）、GIF、WebP、BMP、AVIF 与 ICO，扩展名不参与判断。
  */
-function detectImageContentType(data: Buffer): ImagePreviewContentType | null {
+export function detectImageContentType(data: Buffer): ImagePreviewContentType | null {
   if (matchesBytesAt(data, 0, PNG_SIGNATURE)) {
     return 'image/png';
   }

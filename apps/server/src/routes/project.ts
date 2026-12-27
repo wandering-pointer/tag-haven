@@ -20,6 +20,8 @@ import { ProjectService, type ProjectServiceLogger } from '../services/project.j
 
 /** 路由插件注册所需的依赖。 */
 export interface ProjectRouteDeps {
+  /** 将当前会话队列交给插件路由。 */
+  bindCapturePool?: (pool: ProjectServicePool<ProjectService>) => void;
   /** 仅启动入口注入，禁止通过 HTTP 将原件路径暴露给页面。 */
   bindDesktopResolver?: (resolve: DesktopFileResolver) => void;
   /** 注入的 Prisma Client。 */
@@ -90,6 +92,11 @@ export class ProjectServicePool<S extends ManagedProjectService> {
       }
       return task(this.active.service);
     });
+  }
+
+  /** 插件与设置按队列执行，始终复核当前活动会话。 */
+  inspectActive<T>(task: (session: { key: string; service: S } | null) => Promise<T>): Promise<T> {
+    return this.enqueue(() => task(this.active));
   }
 
   /** 桌面读取只借用当前会话，不得隐式创建、重开或切换项目。 */
@@ -179,6 +186,7 @@ export async function registerProjectRoutes(
       }),
   );
 
+  deps.bindCapturePool?.(pool);
   deps.bindDesktopResolver?.((fileId) => pool.current(async (service, root) => {
     const { absolutePath, relativePath } = await service.resolveDesktopFile(fileId);
     return { root, absolutePath, relativePath };

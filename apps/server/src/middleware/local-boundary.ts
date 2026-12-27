@@ -138,6 +138,11 @@ export function isTrustedOrigin(
   return trustedOrigins.some((trusted) => trusted === normalized);
 }
 
+/** 固定扩展公钥对应的来源，仅匹配插件的两个写请求。 */
+export const CAPTURE_ORIGIN = 'chrome-extension://mjbalamonbjmpdmecdcdjghpapoaidnj';
+export const TARGETS_URL = '/api/capture/targets';
+export const SAVE_URL = '/api/capture/save';
+
 /** 判断请求是否满足本机边界；通过时返回 null，否则返回中文拒绝原因 */
 export function checkLocalBoundary(
   request: FastifyRequest,
@@ -150,6 +155,8 @@ export function checkLocalBoundary(
   if (!isLoopbackHostHeader(request.headers.host)) {
     return '请求的 Host 不被允许';
   }
+  if (request.method === 'POST' && request.headers.origin === CAPTURE_ORIGIN &&
+    (request.url === TARGETS_URL || request.url === SAVE_URL)) return null;
   const fetchSite = request.headers['sec-fetch-site'];
   if (typeof fetchSite === 'string' && !ALLOWED_FETCH_SITE.has(fetchSite.toLowerCase())) {
     return '不允许跨站请求';

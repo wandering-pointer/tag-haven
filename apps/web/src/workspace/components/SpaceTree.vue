@@ -16,8 +16,10 @@ const props = defineProps<{
   /** 目录树的根节点。 */
   node: SpaceNode;
   /** 当前目录范围；null 表示全部目录。 */
-  selectedSpace: string | null;
-  addSpace: (path: string) => Promise<boolean>;
+  selectedSpace?: string | null;
+  /** 设置页逐目录勾选，父子节点的授权互不影响。 */
+  checkedPaths?: ReadonlySet<string>;
+  addSpace?: (path: string) => Promise<boolean>;
   busy: boolean;
   allowTransfer: boolean;
   internalOnly?: boolean;
@@ -26,11 +28,22 @@ const props = defineProps<{
 const emit = defineEmits<{
   /** 选中某个目录；null 表示回到全部目录。 */
   select: [path: string | null];
+  check: [path: string];
   transfer: [payload: FileDrop, path: string];
 }>();
 
-/** 每次进入项目只显示根目录。 */
+/** 浏览页初始折叠。设置页展开根目录和已勾选目录的祖先。 */
 const expandedPaths = ref<Set<string>>(new Set());
+if (props.checkedPaths) {
+  expandedPaths.value.add(ROOT_SPACE_PATH);
+  for (const path of props.checkedPaths) {
+    let parentPath = path;
+    while (parentPath.includes('/')) {
+      parentPath = parentPath.slice(0, parentPath.lastIndexOf('/'));
+      expandedPaths.value.add(parentPath);
+    }
+  }
+}
 
 /** 树里的一行。 */
 interface SpaceRow {
@@ -86,6 +99,7 @@ function toggleCollapsed(path: string): void {
 
 /** 这一行是否是当前范围。 */
 function isCurrent(path: string): boolean {
+  if (props.checkedPaths) return props.checkedPaths.has(path);
   return (props.selectedSpace ?? ROOT_SPACE_PATH) === path;
 }
 
@@ -144,7 +158,7 @@ async function create(): Promise<void> {
   const leaf = name.value.trim();
   if (!leaf || parent.value === null || props.busy) return;
   const path = parent.value ? `${parent.value}/${leaf}` : leaf;
-  if (await props.addSpace(path)) {
+  if (await props.addSpace?.(path)) {
     reveal(path);
     parent.value = null;
     name.value = '';
@@ -153,8 +167,8 @@ async function create(): Promise<void> {
 </script>
 
 <template>
-  <section class="space-tree side-section" :aria-label="t('spaceTree.aria')">
-    <header class="side-section__head">
+  <section class="space-tree" :class="{ 'side-section': !checkedPaths }" :aria-label="t('spaceTree.aria')">
+    <header v-if="!checkedPaths" class="side-section__head">
       <AppIcon name="folder" :size="14" />
       <h2 class="side-section__title">{{ t('spaceTree.title') }}</h2>
       <button class="th-btn th-btn--ghost th-btn--sm" :disabled="busy"
@@ -187,7 +201,18 @@ async function create(): Promise<void> {
             <AppIcon :name="row.collapsed ? 'chevron-right' : 'chevron-down'" :size="12" />
           </button>
           <span v-else class="space-tree__toggle space-tree__toggle--empty" aria-hidden="true"></span>
+          <label v-if="checkedPaths" class="space-tree__name" :class="{ 'is-current': isCurrent(row.path) }"
+            :title="row.path || row.name">
+            <span class="space-tree__icon" aria-hidden="true">
+              <AppIcon :name="row.depth === 0 ? 'library' : row.collapsed ? 'folder' : 'folder-open'"
+                :size="15" />
+            </span>
+            <span class="space-tree__label">{{ row.name }}</span>
+            <input type="checkbox" :checked="checkedPaths.has(row.path)" :disabled="busy"
+              :aria-label="row.path || row.name" @change="emit('check', row.path)" />
+          </label>
           <button
+            v-else
             type="button"
             class="space-tree__name"
             :class="{ 'is-current': isCurrent(row.path) }"
@@ -296,6 +321,12 @@ async function create(): Promise<void> {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.space-tree__name input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--th-accent);
 }
 
 .space-tree__count {

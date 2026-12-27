@@ -1112,7 +1112,7 @@ export class ProjectFiles {
    * 打开已有项目：核对布局、获取排他写锁、恢复未完成提交，再读取并校验清单与逐文件文档。
    * 缺少清单时拒绝打开，不自动创建或覆盖。
    */
-  static async open(root: string): Promise<ProjectFiles> {
+  static async open(root: string, expectedProjectId?: string): Promise<ProjectFiles> {
     const canonicalRoot = await resolveExistingRoot(root).catch((error: unknown) => {
       throw normalizeError(error);
     });
@@ -1125,6 +1125,10 @@ export class ProjectFiles {
     try {
       await instance.validateRootLayout();
       await instance.acquireLock();
+      // 后台保存先核对身份，不能恢复或修改同一路径下的另一个项目。
+      if (expectedProjectId && (await instance.readManifestRaw()).manifest.projectId !== expectedProjectId) {
+        throw new ProjectFilesError('CONFLICT', '常驻项目已被替换，请重新授权');
+      }
       await instance.recoverAndLoad();
       return instance;
     } catch (error) {
@@ -1148,6 +1152,13 @@ export class ProjectFiles {
       files: record ? [structuredClone(record.file)] : [],
       missingIds: this.missingIds.has(fileId) ? [fileId] : [],
     };
+  }
+
+  /** 插件仅需要当前项目和已扫描的目录，不复制文件与标签。 */
+  captureContext() {
+    this.assertAccepting();
+    const { projectId, name } = this.requireManifest();
+    return { projectId, name, directories: ['', ...this.directories] };
   }
 
   /** 同步返回只读快照的深拷贝。 */
@@ -1381,7 +1392,13 @@ export class ProjectFiles {
   }
 
   /** 流式写入暂存文件，完整落盘后才提交原件与逐文件文档。 */
-  uploadFile(directory: string, name: string, stream: AsyncIterable<Uint8Array>, size: number): Promise<RenameFileResult> {
+  uploadFile(
+    directory: string,
+    name: string,
+    stream: AsyncIterable<Uint8Array>,
+    size: number,
+    metadata?: Pick<FileMetadata, 'tags' | 'note'>,
+  ): Promise<RenameFileResult> {
     this.assertAccepting();
     return this.exclusive(async () => {
       this.assertUsable();
@@ -1406,7 +1423,7 @@ export class ProjectFiles {
         const observation = { sizeBytes: String(size), modifiedAt: stats.mtime.toISOString() };
         const file = parseFileInput({
           formatVersion: METADATA_FORMAT_VERSION, projectId: this.requireManifest().projectId,
-          fileId, revision: 1, relativePath, tags: [], createdAt: now, updatedAt: now, observation,
+          fileId, revision: 1, relativePath, tags: [], ...metadata, createdAt: now, updatedAt: now, observation,
         }, '拖入文件元数据');
         await this.commitInternal({ files: [file] }, [{
           kind: 'upload-original', fileId, from, to: `${PROJECT_FILES_DIRECTORY}/${relativePath}`, ...observation,

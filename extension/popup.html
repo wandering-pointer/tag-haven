@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>TagHaven</title>
+<link rel="stylesheet" href="theme.css">
+<style>
+  body {
+    width: 288px;
+    margin: 0;
+    background: var(--th-surface);
+    color: var(--th-text);
+    font: 13px/1.5 'Microsoft YaHei UI', 'PingFang SC', 'Segoe UI', system-ui, sans-serif;
+  }
+
+  #receipt, main { padding: 14px 16px; }
+  #receipt { position: relative; }
+  .row { display: flex; align-items: center; gap: 12px; }
+  .details { min-width: 0; }
+  strong { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; }
+  svg { color: var(--th-accent); }
+  #destination, output {
+    display: block;
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--th-text-muted);
+    overflow-wrap: anywhere;
+  }
+
+  /* 底部细线表示提示剩余时间。 */
+  @media (prefers-reduced-motion: no-preference) {
+    #receipt::after {
+      content: '';
+      position: absolute;
+      inset: auto 0 0;
+      height: 2px;
+      background: var(--th-accent-gradient);
+      transform-origin: left;
+      animation: countdown var(--duration) linear forwards;
+    }
+  }
+  @keyframes countdown { to { transform: scaleX(0); } }
+
+  form { display: grid; gap: 8px; margin: 12px 0 8px; }
+  label { font-size: 12px; color: var(--th-text-muted); }
+</style>
+<section id="receipt" role="status" hidden>
+  <div class="row">
+    <img src="app-icon.png" width="36" height="36" alt="">
+    <div class="details">
+      <strong>
+        <span id="saved"></span>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5 12.5l4.5 4.5L19 6.5"/>
+        </svg>
+      </strong>
+      <div id="destination"></div>
+    </div>
+  </div>
+</section>
+<main hidden>
+  <strong><img src="app-icon.png" width="24" height="24" alt="">TagHaven</strong>
+  <form>
+    <label for="port"></label>
+    <input class="th-input" id="port" type="number" min="1" max="65535" required>
+    <button class="th-btn th-btn--primary"></button>
+  </form>
+  <output role="status"></output>
+</main>
+<script src="popup.js" type="module"></script>
