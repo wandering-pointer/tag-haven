@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 设置面板：集中放置外观、界面语言与项目仓库入口等应用级信息。
+ * 设置面板：按系统、项目和关于组织左侧导航与右侧内容。
  *
  * 面板以全局浮层渲染到 body，任何页面都可通过 `openSettings()` 打开；
  * 打开时把焦点移到关闭按钮，关闭后还给触发它的元素，Esc 与点击遮罩均可关闭。
@@ -22,6 +22,17 @@ import {
   setThemePreference,
   type ThemePreference,
 } from '../styles/appearance';
+
+/** 系统偏好与当前项目的保存授权分开呈现。 */
+const pages = [
+  { id: 'general', icon: 'monitor', group: 'settings.system', label: 'settings.general' },
+  { id: 'extension', icon: 'image', label: 'settings.experimental' },
+  { id: 'project', icon: 'folder', group: 'settings.project', label: 'settings.experimental' },
+  { id: 'about', icon: 'info', label: 'settings.about' },
+] as const;
+const page = ref<typeof pages[number]['id']>('general');
+const content = ref<HTMLElement>();
+watch(page, () => content.value?.scrollTo(0, 0));
 
 /** 主题选项：按展示顺序列出取值、名称与说明，随界面语言变化。 */
 const themeOptions = computed<readonly {
@@ -88,6 +99,7 @@ watch(
       return;
     }
     if (open) {
+      page.value = 'general';
       previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       document.addEventListener('keydown', onKeydown);
       void nextTick(() => closeButton.value?.focus());
@@ -138,103 +150,120 @@ onBeforeUnmount(() => {
           </button>
         </header>
 
-        <div class="th-modal__body settings__body">
-          <section class="settings__section" aria-labelledby="settings-appearance-title">
-            <div class="settings__section-head">
-              <h3 id="settings-appearance-title" class="settings__section-title">{{ t('settings.appearance.title') }}</h3>
-              <p class="settings__section-desc">
-                {{ t('settings.appearance.desc', { theme: resolvedLabels[appearance.resolvedTheme] }) }}
-              </p>
-            </div>
-
-            <div class="settings__themes" role="radiogroup" :aria-label="t('settings.appearance.themeGroup')">
+        <div class="settings__body">
+          <nav class="settings__nav" :aria-label="t('settings.title')">
+            <template v-for="item in pages" :key="item.id">
+              <h3 v-if="'group' in item">{{ t(item.group) }}</h3>
               <button
-                v-for="option in themeOptions"
-                :key="option.value"
                 type="button"
-                role="radio"
-                class="settings-theme"
-                :class="[`settings-theme--${option.value}`, { 'is-active': appearance.preference === option.value }]"
-                :aria-checked="appearance.preference === option.value"
-                @click="setThemePreference(option.value)"
+                :aria-current="page === item.id ? 'page' : undefined"
+                @click="page = item.id"
               >
-                <span class="settings-theme__preview" aria-hidden="true">
-                  <span class="settings-theme__window">
-                    <span class="settings-theme__bar"></span>
-                    <span class="settings-theme__body">
-                      <span class="settings-theme__side"></span>
-                      <span class="settings-theme__main">
-                        <span class="settings-theme__line"></span>
-                        <span class="settings-theme__line settings-theme__line--short"></span>
-                        <span class="settings-theme__line"></span>
+                <AppIcon :name="item.icon" :size="16" />
+                {{ t(item.label) }}
+              </button>
+            </template>
+          </nav>
+          <div ref="content" class="th-modal__body settings__content">
+            <div v-if="page === 'general'" class="settings__general">
+              <section class="settings__section" aria-labelledby="settings-appearance-title">
+                <div class="settings__section-head">
+                  <h3 id="settings-appearance-title" class="settings__section-title">{{ t('settings.appearance.title') }}</h3>
+                  <p class="settings__section-desc">
+                    {{ t('settings.appearance.desc', { theme: resolvedLabels[appearance.resolvedTheme] }) }}
+                  </p>
+                </div>
+
+                <div class="settings__themes" role="radiogroup" :aria-label="t('settings.appearance.themeGroup')">
+                  <button
+                    v-for="option in themeOptions"
+                    :key="option.value"
+                    type="button"
+                    role="radio"
+                    class="settings-theme"
+                    :class="[`settings-theme--${option.value}`, { 'is-active': appearance.preference === option.value }]"
+                    :aria-checked="appearance.preference === option.value"
+                    @click="setThemePreference(option.value)"
+                  >
+                    <span class="settings-theme__preview" aria-hidden="true">
+                      <span class="settings-theme__window">
+                        <span class="settings-theme__bar"></span>
+                        <span class="settings-theme__body">
+                          <span class="settings-theme__side"></span>
+                          <span class="settings-theme__main">
+                            <span class="settings-theme__line"></span>
+                            <span class="settings-theme__line settings-theme__line--short"></span>
+                            <span class="settings-theme__line"></span>
+                          </span>
+                        </span>
                       </span>
                     </span>
-                  </span>
-                </span>
-                <span class="settings-theme__name">{{ option.label }}</span>
-                <span class="settings-theme__desc">{{ option.description }}</span>
-                <span class="settings-theme__mark" aria-hidden="true">
-                  <AppIcon
-                    v-if="appearance.preference === option.value"
-                    name="check"
-                    :size="12"
-                    :stroke-width="2.2"
-                  />
-                </span>
-              </button>
-            </div>
-            <p class="settings__hint">{{ t('settings.appearance.hint') }}</p>
-          </section>
+                    <span class="settings-theme__name">{{ option.label }}</span>
+                    <span class="settings-theme__desc">{{ option.description }}</span>
+                    <span class="settings-theme__mark" aria-hidden="true">
+                      <AppIcon
+                        v-if="appearance.preference === option.value"
+                        name="check"
+                        :size="12"
+                        :stroke-width="2.2"
+                      />
+                    </span>
+                  </button>
+                </div>
+                <p class="settings__hint">{{ t('settings.appearance.hint') }}</p>
+              </section>
 
-          <section class="settings__section" aria-labelledby="settings-language-title">
-            <div class="settings__section-head">
-              <h3 id="settings-language-title" class="settings__section-title">{{ t('settings.language.title') }}</h3>
-              <p class="settings__section-desc">{{ t('settings.language.desc') }}</p>
-            </div>
+              <section class="settings__section" aria-labelledby="settings-language-title">
+                <div class="settings__section-head">
+                  <h3 id="settings-language-title" class="settings__section-title">{{ t('settings.language.title') }}</h3>
+                  <p class="settings__section-desc">{{ t('settings.language.desc') }}</p>
+                </div>
 
-            <div class="settings__languages" role="radiogroup" :aria-label="t('settings.language.groupAria')">
-              <button
-                v-for="option in languageOptions"
-                :key="option.value"
-                type="button"
-                role="radio"
-                class="settings-language"
-                :lang="option.value === 'system' ? localeState.locale : option.value"
-                :class="{ 'is-active': localeState.preference === option.value }"
-                :aria-checked="localeState.preference === option.value"
-                @click="setLocalePreference(option.value)"
+                <div class="settings__languages" role="radiogroup" :aria-label="t('settings.language.groupAria')">
+                  <button
+                    v-for="option in languageOptions"
+                    :key="option.value"
+                    type="button"
+                    role="radio"
+                    class="settings-language"
+                    :lang="option.value === 'system' ? localeState.locale : option.value"
+                    :class="{ 'is-active': localeState.preference === option.value }"
+                    :aria-checked="localeState.preference === option.value"
+                    @click="setLocalePreference(option.value)"
+                  >
+                    <span class="settings-language__name">{{ option.label }}</span>
+                    <span class="settings-language__desc">{{ option.description }}</span>
+                    <span class="settings-language__mark" aria-hidden="true">
+                      <AppIcon
+                        v-if="localeState.preference === option.value"
+                        name="check"
+                        :size="12"
+                        :stroke-width="2.2"
+                      />
+                    </span>
+                  </button>
+                </div>
+                <p class="settings__language-current">
+                  {{ t('settings.language.current', { language: currentLanguageLabel }) }}
+                </p>
+                <p class="settings__hint">{{ t('settings.language.hint') }}</p>
+              </section>
+            </div>
+            <section v-else-if="page === 'about'" class="settings__about">
+              <img src="/app-icon.svg" alt="" width="64" height="64" />
+              <h3>TagHaven</h3>
+              <span>{{ t('settings.version', { version: APP_VERSION }) }}</span>
+              <a
+                class="settings__project-link"
+                href="https://github.com/wandering-pointer/tag-haven"
+                target="_blank"
+                rel="noopener noreferrer"
               >
-                <span class="settings-language__name">{{ option.label }}</span>
-                <span class="settings-language__desc">{{ option.description }}</span>
-                <span class="settings-language__mark" aria-hidden="true">
-                  <AppIcon
-                    v-if="localeState.preference === option.value"
-                    name="check"
-                    :size="12"
-                    :stroke-width="2.2"
-                  />
-                </span>
-              </button>
-            </div>
-            <p class="settings__language-current">
-              {{ t('settings.language.current', { language: currentLanguageLabel }) }}
-            </p>
-            <p class="settings__hint">{{ t('settings.language.hint') }}</p>
-          </section>
-
-          <CaptureSettings />
-
-          <footer class="settings__footer">
-            <span>{{ t('settings.version', { version: APP_VERSION }) }}</span>
-            <a
-              class="settings__project-link"
-              href="https://github.com/wandering-pointer/tag-haven"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              {{ t('settings.projectLink') }}
-            </a>
-          </footer>
+                {{ t('settings.projectLink') }}
+              </a>
+            </section>
+            <CaptureSettings v-else :page="page" @navigate="page = $event" />
+          </div>
         </div>
       </section>
     </div>
@@ -243,36 +272,83 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .settings__panel {
-  width: min(600px, 100%);
+  width: min(800px, 100%);
+  height: min(570px, 86vh);
 }
 
 .settings__body {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
+  display: grid;
+  grid-template-columns: clamp(116px, 24%, 184px) minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
 }
 
-.settings__section {
+.settings__nav {
+  padding: 16px 10px;
+  overflow-y: auto;
+  background: var(--th-surface-muted);
+  border-right: 1px solid var(--th-border);
+}
+
+.settings__nav h3 {
+  margin: 0 10px 6px;
+  color: var(--th-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.settings__nav button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px;
+  border: none;
+  border-radius: var(--th-radius-sm);
+  background: transparent;
+  color: var(--th-text);
+  text-align: left;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.settings__nav button + h3 { margin-top: 22px; }
+.settings__nav button:last-child { margin-top: 22px; }
+.settings__nav button:hover { background: var(--th-surface); }
+.settings__nav button[aria-current] {
+  background: var(--th-accent-softer);
+  color: var(--th-accent);
+  font-weight: 600;
+}
+
+.settings__content { padding: 20px 22px; }
+.settings__general, .settings__section {
   display: flex;
   flex-direction: column;
   gap: 11px;
 }
+.settings__general { gap: 24px; }
 
-.settings__footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
+.settings__about {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  min-height: 100%;
+  gap: 10px;
   color: var(--th-text-muted);
-  font-size: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--th-border);
+  font-size: 13px;
+}
+
+.settings__about h3 {
+  margin: 0;
+  color: var(--th-text);
+  font-size: 20px;
 }
 
 .settings__project-link {
-  color: var(--th-text-muted);
-  font-size: 12px;
+  color: var(--th-accent);
+  margin-top: 8px;
   text-decoration: none;
 }
 
@@ -580,7 +656,10 @@ onBeforeUnmount(() => {
   line-height: 1.6;
 }
 
-@media (max-width: 520px) {
+@media (max-width: 680px) {
+  .settings__nav { padding-inline: 5px; }
+  .settings__nav button { padding-inline: 6px; gap: 5px; }
+  .settings__content { padding: 14px; }
   .settings__themes {
     grid-template-columns: 1fr;
   }

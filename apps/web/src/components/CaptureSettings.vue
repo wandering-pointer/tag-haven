@@ -6,6 +6,9 @@ import { t } from '../i18n';
 import SpaceTree from '../workspace/components/SpaceTree.vue';
 import { buildSpaceTree } from '../workspace/model';
 
+defineProps<{ page: 'extension' | 'project' }>();
+defineEmits<{ navigate: [page: 'extension' | 'project'] }>();
+
 /** 当前会话的可选目录和本机常驻项目。 */
 interface Settings {
   enabled: boolean;
@@ -59,39 +62,54 @@ onMounted(() => sync());
 
 <template>
   <section class="capture">
-    <h3>{{ t('capture.title') }}</h3>
+    <h3>{{ t('capture.title') }}<template v-if="page === 'project'"> · {{ t('settings.locations') }}</template></h3>
     <p v-if="failed" role="alert">{{ t('capture.error') }}</p>
     <template v-else-if="settings">
-      <div class="controls">
-        <label>
+      <template v-if="page === 'extension'">
+        <label class="master">
+          {{ t('capture.enable') }}
           <input class="switch" role="switch" type="checkbox" :checked="settings.enabled"
             :disabled="busy" @change="sync({ enabled: !settings.enabled })" />
-          {{ t('capture.enable') }}
         </label>
-        <label v-if="settings.name" :title="t('capture.residentHint')">
-          <input type="checkbox" :checked="settings.resident" :disabled="busy"
-            @change="sync({ resident: !settings.resident })" />
-          {{ t('capture.resident') }}
-        </label>
-      </div>
-      <p v-if="settings.name">{{ t('capture.residentHint') }}</p>
-      <p>{{ t('capture.hint', { port: settings.port }) }}</p>
-      <p v-if="!settings.name">{{ t('capture.empty') }}</p>
-      <template v-else>
-        <p>{{ t('capture.folders', { name: settings.name }) }}</p>
-        <div class="folders">
-          <SpaceTree :node="tree" :checked-paths="checked" :busy="busy" :allow-transfer="false"
-            @check="toggle" />
-        </div>
-      </template>
-      <template v-if="settings.others.length">
-        <p>{{ t('capture.others') }}</p>
-        <div v-for="item in settings.others" :key="item.id" class="resident">
-          <span>{{ item.name }}</span>
-          <button class="th-btn th-btn--sm" :disabled="busy" @click="sync({ revokeId: item.id })">
-            {{ t('capture.revoke') }}
+        <p>{{ t('settings.scope') }}</p>
+        <p>{{ t('capture.hint', { port: settings.port }) }}</p>
+        <div class="resident">
+          <span>{{ settings.name || t('capture.empty') }}</span>
+          <button v-if="settings.name" class="th-btn th-btn--sm" @click="$emit('navigate', 'project')">
+            {{ t('settings.locations') }}
           </button>
         </div>
+        <template v-if="settings.others.length">
+          <p>{{ t('capture.others') }}</p>
+          <div v-for="item in settings.others" :key="item.id" class="resident">
+            <span>{{ item.name }}</span>
+            <button class="th-btn th-btn--sm" :disabled="busy" @click="sync({ revokeId: item.id })">
+              {{ t('capture.revoke') }}
+            </button>
+          </div>
+        </template>
+      </template>
+      <template v-else>
+        <div v-if="!settings.enabled" class="resident">
+          <p>{{ t('settings.captureOff') }}</p>
+          <button class="th-btn th-btn--sm" @click="$emit('navigate', 'extension')">
+            {{ t('settings.extension') }}
+          </button>
+        </div>
+        <p v-if="!settings.name">{{ t('capture.empty') }}</p>
+        <template v-else>
+          <label>
+            <input type="checkbox" :checked="settings.resident" :disabled="busy"
+              @change="sync({ resident: !settings.resident })" />
+            {{ t('capture.resident') }}
+          </label>
+          <p>{{ t('capture.residentHint') }}</p>
+          <p>{{ t('capture.folders', { name: settings.name }) }}</p>
+          <div class="folders">
+            <SpaceTree :node="tree" :checked-paths="checked" :busy="busy" :allow-transfer="false"
+              @check="toggle" />
+          </div>
+        </template>
       </template>
     </template>
   </section>
@@ -101,8 +119,14 @@ onMounted(() => sync());
 .capture { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; font-size: 13px; overflow-wrap: anywhere; }
 h3, p { margin: 0; font-size: inherit; }
 p { color: var(--th-text-muted); font-size: 12px; line-height: 1.5; }
-.controls, .resident { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 20px; }
-.resident { justify-content: space-between; }
+.resident { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 20px; }
+.master, .resident {
+  justify-content: space-between;
+  padding: 12px;
+  background: var(--th-surface-muted);
+  border-radius: var(--th-radius-sm);
+}
+.switch { flex: none; }
 label { display: flex; align-items: center; gap: 7px; padding: 4px 0; cursor: pointer; }
 input { margin: 0; accent-color: var(--th-accent); cursor: pointer; }
 .switch {
@@ -128,7 +152,7 @@ input { margin: 0; accent-color: var(--th-accent); cursor: pointer; }
   .switch::before { transition: transform 0.15s ease; }
 }
 .folders {
-  max-height: 200px;
+  max-height: 290px;
   overflow: auto;
   border: 1px solid var(--th-border);
   border-radius: var(--th-radius-sm);
