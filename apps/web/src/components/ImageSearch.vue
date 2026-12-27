@@ -32,7 +32,12 @@ const cards = ref<Card[]>([]);
 const reused = ref(0);
 const volatile = ref(false);
 let controller: AbortController | undefined;
-let worker: Worker | undefined;
+// 页面统一管理调度和计算线程，切换任务时一起释放。
+const workers: Worker[] = [];
+// 限制并发，给界面与索引读写预留计算资源。
+const MAX_SCANNERS = 4;
+// 小图库直接在调度线程计算，省去额外启动和消息传递。
+const PARALLEL_THRESHOLD = 1000;
 let query: Blob | undefined;
 
 /** 有观察值时，单纯改标签、备注或移动文件不必重新解码。 */
@@ -43,11 +48,15 @@ function entry(file: PublicFile) {
   return { id: file.fileId, stamp: JSON.stringify(stamp) };
 }
 
+/** 关闭所有工作线程，保留仍需展示的结果。 */
+function terminateWorkers() {
+  for (const worker of workers.splice(0)) worker.terminate();
+}
+
 /** 终止预览、后台排序和迟到的结果绘制。 */
 function stop() {
   controller?.abort();
-  worker?.terminate();
-  worker = undefined;
+  terminateWorkers();
   running.value = false;
 }
 
@@ -141,7 +150,7 @@ async function showHits(hits: Hit[], signal: AbortSignal, files: Map<string, Pub
 }
 
 /** 从本地索引恢复缩图，缺项逐个补齐，允许用新查询打断当前任务。 */
-function start(blob: Blob | null | undefined = query, refresh = false) {
+function start(blob: Blob | null | undefined = query, refresh = false, parallel = true) {
   if (blob === undefined || locating.value || !props.files.length) return;
   reset();
   if (blob) {
@@ -159,7 +168,7 @@ function start(blob: Blob | null | undefined = query, refresh = false) {
     const task = new Worker(new URL('../workspace/image-search.worker.mjs', import.meta.url), {
       type: 'module',
     });
-    worker = task;
+    workers.push(task);
     task.onerror = () => {
       if (signal.aborted) return;
       status.value = t('visual.failed');
@@ -173,7 +182,7 @@ function start(blob: Blob | null | undefined = query, refresh = false) {
         return;
       }
       if (data.type === 'done') {
-        task.terminate();
+        terminateWorkers();
         if (blob) {
           status.value = t('visual.results', { n: data.hits.length, ms: data.ms });
           await showHits(data.hits, signal, files);
@@ -194,7 +203,29 @@ function start(blob: Blob | null | undefined = query, refresh = false) {
         if (!signal.aborted) task.postMessage({ type: 'preview', blob: result?.blob });
       }
     };
-    task.postMessage({ type: 'start', blob, scope, refresh, files: props.files.map(entry), layout: layout.value });
+    // 分片通过独立通道直达计算线程，页面只传递端口，不经手缩图。
+    const ports: MessagePort[] = [];
+    const count = Math.min(MAX_SCANNERS, navigator.hardwareConcurrency - 1);
+    if (parallel && blob && !layout.value && !refresh && files.size >= PARALLEL_THRESHOLD && count >= 2) {
+      try {
+        for (let i = 0; i < count; i++) {
+          const scanner = new Worker(new URL('../workspace/image-search.worker.mjs', import.meta.url), {
+            type: 'module',
+          });
+          workers.push(scanner);
+          scanner.onerror = () => {
+            if (!signal.aborted) start(blob, false, false);
+          };
+          const channel = new MessageChannel();
+          scanner.postMessage({ type: 'connect', port: channel.port1 }, [channel.port1]);
+          ports.push(channel.port2);
+        }
+      } catch {
+        start(blob, false, false);
+        return;
+      }
+    }
+    task.postMessage({ type: 'start', blob, scope, refresh, files: props.files.map(entry), layout: layout.value, ports }, ports);
   } catch {
     stop();
     status.value = t('visual.failed');

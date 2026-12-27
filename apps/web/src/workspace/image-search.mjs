@@ -9,9 +9,6 @@ const FINE = 8;
 const SHORTLIST = 32;
 // 单格差异封顶，限制涂鸦或水印对总距离的影响。
 const MAX_ERROR = 105;
-// 预先计算各窗口的分格边界，减少扫描内层循环的除法。
-const CUTS = Array.from({ length: SIDE + 1 }, (_, length) =>
-  Array.from({ length: COARSE + 1 }, (_, i) => Math.round(i * length / COARSE)));
 // 长边相对于原图对应边的比例。
 const SCALES = [1, 0.84, 0.7, 0.58, 0.48, 0.4, 0.33, 0.27, 0.22];
 const FULL = { x: 0, y: 0, w: SIDE, h: SIDE };
@@ -51,30 +48,53 @@ function grid({ sums }, size) {
   return values;
 }
 
-/** 用积分图常数时间读取每格均色，已超出当前最优距离时提前结束。 */
-function distance(sums, target, size, x, y, w, h, limit) {
+/** 同尺寸窗口共用每格的四角偏移与面积，按行存储以保持原有求和顺序。 */
+function windowGrid(size, w, h) {
+  const cells = [];
+  for (let row = 0; row < size; row++) {
+    const top = Math.round(row * h / size);
+    const bottom = Math.round((row + 1) * h / size);
+    for (let col = 0; col < size; col++) {
+      const left = Math.round(col * w / size);
+      const right = Math.round((col + 1) * w / size);
+      const a = (top * STRIDE + left) * CHANNELS;
+      const b = (top * STRIDE + right) * CHANNELS;
+      const offset = (bottom - top) * STRIDE * CHANNELS;
+      cells.push(a, b, a + offset, b + offset, (right - left) * (bottom - top));
+    }
+  }
+  return new Int32Array(cells);
+}
+
+// 粗排反复使用相同尺寸，精排只在少量入围窗口中调整边界。
+const grids = new Map();
+function cellsFor(size, w, h) {
+  const key = (size * STRIDE + w) * STRIDE + h;
+  let cells = grids.get(key);
+  if (!cells) {
+    cells = windowGrid(size, w, h);
+    grids.set(key, cells);
+  }
+  return cells;
+}
+
+/** 三通道共用角点地址，保留逐通道除法避免舍入误差影响同分排名。 */
+function distance(sums, target, cells, origin, limit) {
   let error = 0;
   let index = 0;
-  for (let row = 0; row < size; row++) {
-    const top = y + (size === COARSE ? CUTS[h][row] : Math.round(row * h / size));
-    const bottom = y + (size === COARSE ? CUTS[h][row + 1] : Math.round((row + 1) * h / size));
-    const offset = (bottom - top) * STRIDE * CHANNELS;
-    for (let col = 0; col < size; col++) {
-      const left = x + (size === COARSE ? CUTS[w][col] : Math.round(col * w / size));
-      const right = x + (size === COARSE ? CUTS[w][col + 1] : Math.round((col + 1) * w / size));
-      const area = (right - left) * (bottom - top);
-      const start = (top * STRIDE + left) * CHANNELS;
-      const end = (top * STRIDE + right) * CHANNELS;
-      let delta = 0;
-      for (let c = 0; c < CHANNELS; c++) {
-        const a = start + c;
-        const b = end + c;
-        const total = sums[a] - sums[b] - sums[a + offset] + sums[b + offset];
-        delta += Math.abs(total / area - target[index++]);
-      }
-      error += Math.min(MAX_ERROR, delta);
-      if (error >= limit) return Infinity;
-    }
+  for (let i = 0; i < cells.length;) {
+    const a = origin + cells[i++];
+    const b = origin + cells[i++];
+    const c = origin + cells[i++];
+    const d = origin + cells[i++];
+    const area = cells[i++];
+    const red = sums[a] - sums[b] - sums[c] + sums[d];
+    const green = sums[a + 1] - sums[b + 1] - sums[c + 1] + sums[d + 1];
+    const blue = sums[a + 2] - sums[b + 2] - sums[c + 2] + sums[d + 2];
+    const delta = Math.abs(red / area - target[index++]) +
+      Math.abs(green / area - target[index++]) + Math.abs(blue / area - target[index++]);
+    error += Math.min(MAX_ERROR, delta);
+    if (error >= limit) return Infinity;
   }
   return error;
 }
@@ -91,7 +111,7 @@ const POSITIONS = Array.from({ length: SIDE + 1 }, (_, i) => positions(i));
 
 /** 每幅图只保留一个粗排位置，保证候选不会被同一张图占满。 */
 function locate(item, target, aspect, whole, limit) {
-  let best = distance(item.sums, target, COARSE, 0, 0, SIDE, SIDE, limit);
+  let best = distance(item.sums, target, cellsFor(COARSE, SIDE, SIDE), 0, limit);
   let box = FULL;
   best = Math.min(best, limit);
   if (!whole && best > 0) {
@@ -100,10 +120,11 @@ function locate(item, target, aspect, whole, limit) {
       const w = Math.round(SIDE * scale * Math.min(1, ratio));
       const h = Math.round(SIDE * scale * Math.min(1, 1 / ratio));
       if (Math.min(w, h) < FINE) break;
+      const cells = cellsFor(COARSE, w, h);
       const xs = POSITIONS[w];
       for (const y of POSITIONS[h]) {
         for (const x of xs) {
-          const error = distance(item.sums, target, COARSE, x, y, w, h, best);
+          const error = distance(item.sums, target, cells, (y * STRIDE + x) * CHANNELS, best);
           if (error < best) {
             best = error;
             box = { x, y, w, h };
@@ -128,7 +149,9 @@ function refine(hit, target) {
         for (let b = end - step; b <= end + step; b += step) {
           if (a < 0 || b > SIDE || b - a < FINE) continue;
           const region = horizontal ? [a, y, b - a, h] : [x, a, w, b - a];
-          const error = distance(hit.item.sums, target, FINE, ...region, best);
+          const [left, top, width, height] = region;
+          const error = distance(hit.item.sums, target, cellsFor(FINE, width, height),
+            (top * STRIDE + left) * CHANNELS, best);
           if (error < best) {
             best = error;
             [x, y, w, h] = region;
@@ -146,7 +169,15 @@ export function createRanking(query, whole = false) {
   const fine = grid(query, FINE);
   const hits = [];
   const byError = (a, b) => a.error - b.error || a.order - b.order;
+  // 每个分区的前 32 名覆盖全局前 32 名，合并后才能精排。
+  function merge(candidates) {
+    hits.push(...candidates);
+    hits.sort(byError);
+    if (hits.length > SHORTLIST) hits.length = SHORTLIST;
+  }
   return {
+    merge,
+    candidates: () => hits.slice(),
     add(item, order) {
       const last = hits.length === SHORTLIST ? hits.at(-1) : undefined;
       // 后来的同分项若原本排在前面，必须允许精确算到同分。
@@ -157,9 +188,7 @@ export function createRanking(query, whole = false) {
       const hit = locate(item, coarse, query.aspect, whole, limit);
       if (hit.error >= limit) return;
       hit.order = order;
-      hits.push(hit);
-      hits.sort(byError);
-      if (hits.length > SHORTLIST) hits.pop();
+      merge([hit]);
     },
     finish() {
       // 精排同分时保持粗排顺序。

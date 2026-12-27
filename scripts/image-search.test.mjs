@@ -79,3 +79,21 @@ test('分片逆序输入也保留原顺序的前 32 个同分项', () => {
   for (let i = 99; i >= 0; i--) rank.add({ ...query, id: i }, i);
   assert.deepEqual(rank.finish().map(hit => hit.item.id), Array.from({ length: 32 }, (_, i) => i));
 });
+
+test('多个分区各自截断再乱序合并，局部精排的顺序、误差和匹配框与串行一致', () => {
+  const single = createRanking(query);
+  const parts = Array.from({ length: 4 }, () => createRanking(query));
+  // 使用非整数宽高比、相同颜色和不同边界覆盖同分截断与非均匀分格。
+  for (let id = 159; id >= 0; id--) {
+    const split = SIDE / 2 + id % 7;
+    const source = sample((x, y) => y < id % 5 ? WHITE : x < split ? RED : BLUE);
+    const item = { ...source, id, aspect: 0.7 + (id % 3) / 4 };
+    single.add(item, id);
+    parts[id % parts.length].add(item, id);
+  }
+  const merged = createRanking(query);
+  for (const part of parts.reverse()) merged.merge(part.candidates());
+  const summary = hits => hits.map(({ item, error, box }) => [item.id, error, box]);
+  assert.deepEqual(summary(merged.candidates()), summary(single.candidates()));
+  assert.deepEqual(summary(merged.finish()), summary(single.finish()));
+});
