@@ -1,4 +1,5 @@
 import manifest from '../../../package.json' with { type: 'json' };
 
-/** 由构建时的根清单提供，离线或后端未就绪时也可显示。 */
-export const APP_VERSION = `v${manifest.version}`;
+/** Vite 生产构建注入提交对应的版本，开发和测试使用根清单。 */
+declare const __BUILD_VERSION__: string;
+export const APP_VERSION = typeof __BUILD_VERSION__ === 'undefined' ? `v${manifest.version}` : __BUILD_VERSION__;

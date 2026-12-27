@@ -2,6 +2,8 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const WORKSPACES = ['packages/shared', 'apps/server', 'apps/web', 'apps/desktop'];
@@ -27,6 +29,23 @@ export function nextVersion(version, level) {
   return validateVersion(parts.join('.'));
 }
 
+/** 只检查提交快照，避免未提交的升版或提交标题影响打包标识。 */
+export function buildVersion(root) {
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  const [head, ...parents] = git('rev-list', '--parents', '-1', 'HEAD').split(' ');
+  const hash = git('rev-parse', '--short', head);
+  // 首次提交、浅克隆边界和合并提交都无法确认是单独升版。
+  if (parents.length !== 1 ||
+      git('diff-tree', '--no-commit-id', '--name-status', '-r', parents[0], head) !== 'M\tpackage.json') {
+    return hash;
+  }
+  const manifest = ref => JSON.parse(git('show', ref + ':package.json'));
+  const { version: before, ...previous } = manifest(parents[0]);
+  const { version, ...current } = manifest(head);
+  return typeof before === 'string' && before !== version && isDeepStrictEqual(previous, current)
+    ? validateVersion(version) : hash;
+}
+
 /** 只有显式升版才写入根清单。 */
 export function runVersion(root, command, level) {
   const file = path.join(root, 'package.json');
@@ -39,21 +58,23 @@ export function runVersion(root, command, level) {
     writeFileSync(file, updated);
     return `${version} → ${next}`;
   }
+  if (command === 'check') return version;
+  const label = buildVersion(root);
   if (command === 'stamp') {
     const dir = path.relative(root, process.cwd()).split(path.sep).join('/');
     if (!WORKSPACES.includes(dir)) throw new Error('请在工作区内写入构建版本');
-    writeFileSync('dist/version.txt', version + '\n');
+    writeFileSync('dist/version.txt', label + '\n');
   } else if (command === 'portable') {
     for (const dir of WORKSPACES) {
       const stamp = path.join(root, dir, 'dist/version.txt');
-      if (readFileSync(stamp, 'utf8').trim() !== version) {
+      if (readFileSync(stamp, 'utf8').trim() !== label) {
         throw new Error(`${dir} 构建版本过期，请重新执行 pnpm build`);
       }
     }
-  } else if (command !== 'check') {
+  } else if (command !== 'label') {
     throw new Error('未知版本操作');
   }
-  return version;
+  return label;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

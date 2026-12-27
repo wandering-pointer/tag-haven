@@ -11,7 +11,7 @@ const { createRequire } = require('node:module');
 
 /** 写入 Windows 程序图标的命令行入口；参数依次为目标 EXE 和 ICO。 */
 function main() {
-  const [exeArg, iconArg] = process.argv.slice(2);
+  const [exeArg, iconArg, label] = process.argv.slice(2);
   if (!exeArg || !iconArg) {
     throw new Error('用法：node scripts/embed-windows-exe.cjs <exe> <ico>');
   }
@@ -39,12 +39,12 @@ function main() {
   const versionInfos = ResEdit.Resource.VersionInfo.fromEntries(resource.entries);
   for (const versionInfo of versionInfos) {
     for (const language of versionInfo.getAllLanguagesForStringValues()) {
-      // PE 数值字段固定四段，最后覆盖资源管理器显示的文本以保留三段版本号。
+      // PE 数值字段固定四段，显示文本可以是短哈希。
       versionInfo.setFileVersion(version, language.lang);
       versionInfo.setProductVersion(version, language.lang);
       versionInfo.setStringValues(language, {
-        FileVersion: version,
-        ProductVersion: version,
+        FileVersion: label ?? version,
+        ProductVersion: label ?? version,
         FileDescription: 'TagHaven 文件标签工作台',
         ProductName: 'TagHaven',
         CompanyName: 'TagHaven',

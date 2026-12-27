@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import {
   createDesktopServerLauncher,
   normalizeDevServerUrl,
@@ -80,12 +81,14 @@ function currentLocaleContext(): DesktopLocaleContext {
 }
 
 function createWindow(): void {
-  // 打包清单由构建脚本注入版本，开发态直接使用仓库根清单。
-  const version = app.isPackaged ? app.getVersion() : require('../../../package.json').version;
+  // 打包态使用随包构建标记，开发态直接使用仓库根清单。
+  const version: string = app.isPackaged
+    ? readFileSync(path.join(__dirname, 'version.txt'), 'utf8').trim()
+    : require('../../../package.json').version;
   mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
-    title: `${currentLocaleContext().texts.windowTitle} v${version}`,
+    title: `${currentLocaleContext().texts.windowTitle} ${version.includes('.') ? 'v' : ''}${version}`,
     ...(app.isPackaged
       ? {
           icon: path.join(
