@@ -26,6 +26,7 @@ import {
   validateFileReferences,
   validateFileSet,
   type FileMetadata,
+  type FileObservation,
   type ProjectManifest,
   type Tag,
   type TagGroup,
@@ -568,6 +569,7 @@ async function walkRegularTree(
   baseAbsDirectory: string,
   tree: TreeLabel,
   task?: MaintenanceTask,
+  observations?: Map<string, FileObservation>,
 ): Promise<{ files: string[]; directories: string[] }> {
   const files: string[] = [];
   const directories: string[] = [];
@@ -603,6 +605,7 @@ async function walkRegularTree(
         await visit(entryAbs, relativePath);
       } else if (stats.isFile()) {
         files.push(relativePath);
+        observations?.set(relativePath, { sizeBytes: String(stats.size), modifiedAt: stats.mtime.toISOString() });
       } else {
         throw new ProjectFilesError('UNKNOWN_CONTENT', `${tree.label}包含不支持的条目：${labelPath}`);
       }
@@ -1026,6 +1029,19 @@ export class ProjectFiles {
 
   /** 缺少原件的文档标识（已排序）。 */
   private missingIds = new Set<string>();
+
+  /** 最近一次完整扫描的实际属性，仅用于工作台展示和缩图失效判断。 */
+  private observations = new Map<string, FileObservation>();
+
+  /** 观察值变化时不沿用旧摘要，不修改逐文件文档。 */
+  observedFile(file: FileMetadata): FileObservation | undefined {
+    const actual = this.observations.get(file.relativePath);
+    const saved = file.observation;
+    if (!actual || (actual.sizeBytes === saved?.sizeBytes && actual.modifiedAt === saved.modifiedAt)) {
+      return saved;
+    }
+    return { ...actual };
+  }
 
   /** 原件目录下真实存在的子目录（相对路径、已排序），用于空间视图。 */
   private directories: string[] = [];
@@ -2529,10 +2545,12 @@ export class ProjectFiles {
    * 遇到链接或特殊条目抛出冲突。
    */
   private async scanOriginalTree(task?: MaintenanceTask): Promise<{ files: Set<string>; directories: string[] }> {
+    const observations = new Map<string, FileObservation>();
     const tree = await walkRegularTree(path.join(this.rootPath, PROJECT_FILES_DIRECTORY), {
       label: '原件目录',
       prefix: PROJECT_FILES_DIRECTORY,
-    }, task);
+    }, task, observations);
+    this.observations = observations;
     return { files: new Set(tree.files), directories: [...tree.directories].sort() };
   }
 

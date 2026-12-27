@@ -26,18 +26,21 @@ let minimized = false;
 // 匹配框采用相对于整幅图的比例坐标。
 interface Hit { id: string; box: number[] }
 interface Card extends Hit { path: string; url: string }
-interface Pixels { rgba: Uint8ClampedArray; aspect: number }
+
 const cards = ref<Card[]>([]);
-// 约 36 MiB 像素，仅在当前组件会话中保留。
-const CACHE_LIMIT = 4096;
-const cache = new Map<string, Pixels>();
+// 按当前任务统计磁盘复用量和存储异常。
+const reused = ref(0);
+const volatile = ref(false);
 let controller: AbortController | undefined;
 let worker: Worker | undefined;
 let query: Blob | undefined;
 
-/** 修订、路径或观测值变化时重新读取，不能用文件名跨项目复用。 */
-function key(file: PublicFile) {
-  return JSON.stringify([file.projectId, file.fileId, file.revision, file.relativePath, file.observation]);
+/** 有观察值时，单纯改标签、备注或移动文件不必重新解码。 */
+function entry(file: PublicFile) {
+  const value = file.observation;
+  const stamp = value ? [value.sizeBytes, value.modifiedAt, value.sha256]
+    : [file.revision, file.updatedAt];
+  return { id: file.fileId, stamp: JSON.stringify(stamp) };
 }
 
 /** 终止预览、后台排序和迟到的结果绘制。 */
@@ -55,7 +58,8 @@ function reset() {
   query = undefined;
   cards.value = [];
   status.value = '';
-  completed.value = skipped.value = 0;
+  completed.value = skipped.value = reused.value = 0;
+  volatile.value = false;
 }
 
 /** 收起时保持预览队列，关闭时停止；切换项目始终销毁。 */
@@ -86,7 +90,7 @@ watch(open, (value) => {
 });
 // 后台任务期间发生维护或写入时，不展示旧项目快照的排名。
 watch(() => props.files, () => {
-  if (query && !locating.value) {
+  if ((query || running.value || completed.value) && !locating.value) {
     reset();
     status.value = t('visual.changed');
   }
@@ -94,7 +98,6 @@ watch(() => props.files, () => {
 watch(() => props.root, () => {
   minimized = false;
   reset();
-  cache.clear();
   open.value = false;
 });
 onBeforeUnmount(() => {
@@ -137,26 +140,21 @@ async function showHits(hits: Hit[], signal: AbortSignal, files: Map<string, Pub
   if (!signal.aborted && !cards.value.length) status.value = t('visual.empty');
 }
 
-/** 使用会话缓存恢复索引，缺项逐个补齐，允许用新查询打断当前任务。 */
-function start(blob = query) {
-  if (!blob || locating.value || !props.files.length) return;
+/** 从本地索引恢复缩图，缺项逐个补齐，允许用新查询打断当前任务。 */
+function start(blob: Blob | null | undefined = query, refresh = false) {
+  if (blob === undefined || locating.value || !props.files.length) return;
   reset();
-  query = blob;
-  queryUrl.value = URL.createObjectURL(blob);
+  if (blob) {
+    query = blob;
+    queryUrl.value = URL.createObjectURL(blob);
+  }
   controller = new AbortController();
   const { signal } = controller;
   const files = new Map(props.files.map(file => [file.fileId, file]));
-  const pending: PublicFile[] = [];
-  const cached = [];
-  for (const file of files.values()) {
-    const image = cache.get(key(file));
-    if (image) cached.push({ id: file.fileId, ...image });
-    else pending.push(file);
-  }
-  completed.value = cached.length;
+  const scope = JSON.stringify([props.root, props.files[0].projectId]);
   running.value = true;
-  status.value = t('visual.index');
-  let index = 0;
+  status.value = blob ? t('visual.searching') : t('visual.index');
+
   try {
     const task = new Worker(new URL('../workspace/image-search.worker.mjs', import.meta.url), {
       type: 'module',
@@ -169,42 +167,34 @@ function start(blob = query) {
     };
     task.onmessage = async ({ data }) => {
       if (signal.aborted) return;
-      if (data.type === 'failed') {
-        status.value = t('visual.invalid');
+      if (data.type === 'failed' || data.type === 'invalid') {
+        status.value = data.type === 'invalid' ? t('visual.invalid') : t('visual.failed');
         stop();
         return;
       }
       if (data.type === 'done') {
         task.terminate();
-        status.value = t('visual.results', { n: data.hits.length, ms: data.ms });
-        await showHits(data.hits, signal, files);
+        if (blob) {
+          status.value = t('visual.results', { n: data.hits.length, ms: data.ms });
+          await showHits(data.hits, signal, files);
+        } else {
+          status.value = t('visual.prepared', { n: completed.value - skipped.value });
+        }
         if (!signal.aborted) running.value = false;
         return;
       }
-      if (data.image) {
-        if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value!);
-        cache.set(key(pending[index - 1]), data.image);
-        completed.value++;
-      } else if (data.type === 'skip') {
-        skipped.value++;
-        completed.value++;
+      if (data.type === 'progress') {
+        completed.value = data.completed;
+        reused.value = data.reused;
+        skipped.value = data.skipped;
+      } else if (data.type === 'volatile') {
+        volatile.value = true;
+      } else if (data.type === 'load' && files.has(data.id)) {
+        const result = await fetchImagePreview(props.root, data.id, signal).catch(() => undefined);
+        if (!signal.aborted) task.postMessage({ type: 'preview', blob: result?.blob });
       }
-      while (index < pending.length) {
-        const id = pending[index++].fileId;
-        try {
-          const result = await fetchImagePreview(props.root, id, signal);
-          if (!signal.aborted) task.postMessage({ type: 'add', id, blob: result.blob });
-          return;
-        } catch {
-          if (signal.aborted) return;
-          completed.value++;
-          skipped.value++;
-        }
-      }
-      status.value = t('visual.searching');
-      task.postMessage({ type: 'rank', layout: layout.value });
     };
-    task.postMessage({ type: 'start', blob, cached });
+    task.postMessage({ type: 'start', blob, scope, refresh, files: props.files.map(entry), layout: layout.value });
   } catch {
     stop();
     status.value = t('visual.failed');
@@ -290,14 +280,18 @@ function sketch() {
           </div>
           <button class="th-btn" :disabled="!files.length || locating" @click="sketch">{{ t('visual.draw') }}</button>
         </details>
+        <button v-if="!query && !running" class="th-btn th-btn--sm" :disabled="!files.length || locating"
+          @click="start(null)">{{ t('visual.prepare') }}</button>
         <button v-if="query && !running" class="th-btn th-btn--sm" :disabled="locating"
-          @click="cache.clear(); start()">{{ t('visual.refresh') }}</button>
+          @click="start(query, true)">{{ t('visual.refresh') }}</button>
       </aside>
       <section>
         <div role="status">
           <strong>{{ locating ? t('visual.locating') : status || (files.length
             ? t('visual.scope', { n: files.length }) : t('visual.empty')) }}</strong>
           <span v-if="running"> · {{ completed }} / {{ files.length }}</span>
+          <span v-if="reused"> · {{ t('visual.reused', { n: reused }) }}</span>
+          <p v-if="volatile">{{ t('visual.volatile') }}</p>
           <span v-if="skipped"> · {{ t('visual.skipped', { n: skipped }) }}</span>
           <progress v-if="running" :max="files.length" :value="completed" />
           <p>{{ cards.length ? t('visual.hits') : t('visual.help') }}</p>

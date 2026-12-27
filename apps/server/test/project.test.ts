@@ -2558,3 +2558,19 @@ test('ProjectService.resolveDesktopFile 仅内部解析原件路径并沿用预�
   const state = expectJson<StateBody>(await context.request('GET', '/state'));
   assert.equal(state.status, 'ready');
 });
+
+test('工作台状态复用扫描时的实际原件属性，外部改图不会改写逐文件文档', async (t) => {
+  const context = await createTestContext(t);
+  await initializeAndAdoptFile(context, 'image.jpg', 'abc');
+  const doc = path.join(context.projectRoot, 'data', 'image.jpg.json');
+  const before = await fs.readFile(doc, 'utf8');
+  const original = path.join(context.projectRoot, 'files', 'image.jpg');
+  await fs.writeFile(original, 'changed');
+  const stats = await fs.stat(original);
+  for (const reopen of [false, true]) {
+    if (reopen) await context.reopen();
+    const state = expectJson<{ files: { observation: unknown }[] }>(await context.request('GET', '/state'));
+    assert.deepEqual(state.files[0].observation, { sizeBytes: '7', modifiedAt: stats.mtime.toISOString() });
+    assert.equal(await fs.readFile(doc, 'utf8'), before);
+  }
+});

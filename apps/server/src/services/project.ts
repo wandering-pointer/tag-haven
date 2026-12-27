@@ -697,7 +697,7 @@ export class ProjectService {
       indexReady: indexStatus.indexReady,
       indexGeneration: indexStatus.indexGeneration,
       manifest: snapshot.manifest,
-      files: snapshot.files.map((file) => toPublicFile(file, missing)),
+      files: snapshot.files.map((file) => toPublicFile({ ...file, observation: files.observedFile(file) }, missing)),
       missingIds: [...snapshot.missingIds],
       spaces: deriveSpaces(snapshot.manifest, snapshot.files, snapshot.directories ?? []),
     };

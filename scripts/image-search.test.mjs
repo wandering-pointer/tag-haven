@@ -1,7 +1,8 @@
 /** 使用合成像素验证局部定位和配色排序，不涉及浏览器文件解码。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { describe, SIDE, search } from '../apps/web/src/workspace/image-search.mjs';
+import { decodePart, encodePart, partition } from '../apps/web/src/workspace/image-index.mjs';
+import { createRanking, describe, SIDE, search } from '../apps/web/src/workspace/image-search.mjs';
 
 /** 构造方形测试缩略图。 */
 function sample(color) {
@@ -47,4 +48,34 @@ test('局部遮挡后仍优先返回原布局', () => {
     return x < SIDE / 2 ? RED : BLUE;
   });
   assert.equal(search([reverse, query], covered)[0].item, query);
+});
+
+test('分片往返保留像素、观察值和宽高比，截断或像素损坏时拒绝复用', async () => {
+  const rgba = new Uint8ClampedArray(SIDE * SIDE * 4).fill(123);
+  const images = [
+    { id: 'a', stamp: '1', aspect: 2, rgba },
+    { id: 'b', stamp: '2', aspect: 0.5, rgba: rgba.slice().fill(50) },
+  ];
+  const buffer = await (await encodePart(images)).arrayBuffer();
+  assert.deepEqual([...(await decodePart(buffer)).values()], images);
+  assert.equal((await decodePart(buffer.slice(0, -1))).size, 0);
+  new Uint8Array(buffer)[buffer.byteLength / 2 | 0] ^= 1;
+  assert.equal((await decodePart(buffer)).size, 0);
+});
+
+test('万条清单增删、调序或更新观察值不改变已有文件的分片', () => {
+  const files = Array.from({ length: 10000 }, (_, i) => ({ id: String(i), stamp: '1' }));
+  const groups = partition(files);
+  const changed = partition([{ id: 'new', stamp: '2' }, ...files.slice(1).reverse()]);
+  assert.equal(groups.flat().length, files.length);
+  changed.forEach((group, i) => {
+    const ids = new Set(groups[i].map(file => file.id));
+    assert.ok(group.every(file => file.id === 'new' || ids.has(file.id)));
+  });
+});
+
+test('分片逆序输入也保留原顺序的前 32 个同分项', () => {
+  const rank = createRanking(query, true);
+  for (let i = 99; i >= 0; i--) rank.add({ ...query, id: i }, i);
+  assert.deepEqual(rank.finish().map(hit => hit.item.id), Array.from({ length: 32 }, (_, i) => i));
 });

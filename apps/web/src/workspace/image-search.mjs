@@ -90,9 +90,10 @@ function positions(length) {
 const POSITIONS = Array.from({ length: SIDE + 1 }, (_, i) => positions(i));
 
 /** 每幅图只保留一个粗排位置，保证候选不会被同一张图占满。 */
-function locate(item, target, aspect, whole) {
-  let best = distance(item.sums, target, COARSE, 0, 0, SIDE, SIDE, Infinity);
+function locate(item, target, aspect, whole, limit) {
+  let best = distance(item.sums, target, COARSE, 0, 0, SIDE, SIDE, limit);
   let box = FULL;
+  best = Math.min(best, limit);
   if (!whole && best > 0) {
     const ratio = aspect / item.aspect;
     for (const scale of SCALES) {
@@ -139,12 +140,37 @@ function refine(hit, target) {
   return { item: hit.item, box: { x, y, w, h }, error: best };
 }
 
-/** 色块模式只比较全图布局，照片模式额外定位并精排。 */
-export function search(items, query, whole = false) {
+/** 分批扫描时只保留全局前 32 张的积分图，按原清单顺序打破平局。 */
+export function createRanking(query, whole = false) {
   const coarse = grid(query, COARSE);
   const fine = grid(query, FINE);
-  const byError = (a, b) => a.error - b.error;
-  const hits = items.map((item) => locate(item, coarse, query.aspect, whole))
-    .sort(byError).slice(0, SHORTLIST);
-  return whole ? hits : hits.map((hit) => refine(hit, fine)).sort(byError);
+  const hits = [];
+  const byError = (a, b) => a.error - b.error || a.order - b.order;
+  return {
+    add(item, order) {
+      const last = hits.length === SHORTLIST ? hits.at(-1) : undefined;
+      // 后来的同分项若原本排在前面，必须允许精确算到同分。
+      const cutoff = last?.error ?? Infinity;
+      const limit = last && order < last.order
+        ? cutoff + Number.EPSILON * Math.max(1, cutoff)
+        : cutoff;
+      const hit = locate(item, coarse, query.aspect, whole, limit);
+      if (hit.error >= limit) return;
+      hit.order = order;
+      hits.push(hit);
+      hits.sort(byError);
+      if (hits.length > SHORTLIST) hits.pop();
+    },
+    finish() {
+      // 精排同分时保持粗排顺序。
+      return whole ? hits : hits.map(hit => refine(hit, fine)).sort((a, b) => a.error - b.error);
+    },
+  };
+}
+
+/** 对内存中的小批量图片使用相同的排名逻辑。 */
+export function search(items, query, whole = false) {
+  const ranking = createRanking(query, whole);
+  items.forEach((item, index) => ranking.add(item, index));
+  return ranking.finish();
 }
