@@ -28,7 +28,7 @@ Get-ChildItem -LiteralPath $runtime -Force | Where-Object Name -notin 'electron.
 Copy-Item -LiteralPath (Join-Path $runtime 'electron.exe') -Destination (Join-Path $dest 'TagHaven.exe')
 $iconDir = New-Item -ItemType Directory -Path (Join-Path $app.FullName 'build') -Force
 Copy-Item -LiteralPath 'apps/desktop/build/icon.ico','apps/desktop/build/icon.svg','apps/desktop/build/icon.png' -Destination $iconDir.FullName -Force
-& node scripts/embed-windows-exe.cjs (Join-Path $dest 'TagHaven.exe') (Join-Path $iconDir.FullName 'icon.ico')
+& node scripts/embed-windows-exe.cjs (Join-Path $dest 'TagHaven.exe') (Join-Path $iconDir.FullName 'icon.ico') $version
 if ($LASTEXITCODE -ne 0) { throw '写入 Windows 程序图标失败' }
 Copy-Item LICENSE (Join-Path $dest 'LICENSE-TagHaven.txt')
 Copy-Item scripts/portable-main.cjs $app.FullName
