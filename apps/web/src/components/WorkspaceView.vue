@@ -12,6 +12,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import QueryEditor from './QueryEditor.vue';
+import ImageSearch from './ImageSearch.vue';
 import TagManager from './TagManager.vue';
 import TagEditor from './TagEditor.vue';
 import { clearTagDrafts, findSavedTagByName } from './tagDrafts';
@@ -305,6 +306,20 @@ function onEditTag(name: string): void {
 
 /** 项目维护弹窗是否打开。 */
 const maintenanceOpen = ref(false);
+const imageSearchOpen = ref(false);
+const imageProgress = ref('');
+
+/** 等目标页就绪后再滚动列表。 */
+async function revealImage(id: string): Promise<boolean> {
+  const current = real.value;
+  const path = await current?.revealImage(id);
+  if (path === undefined || current !== real.value) return false;
+  spaceTree.value?.reveal(path);
+  selectionAnchor.value = id;
+  pendingReveal.value = id;
+  imageSearchOpen.value = false;
+  return true;
+}
 
 /** 在弹窗任务与工作台拖动之间切换，目录展开只用于移动练习。 */
 watch(() => tutorial.value?.step.value, (step) => {
@@ -485,6 +500,7 @@ watch(
 
 // 切换数据来源时收起弹窗与选择锚点，避免把上一个模式的界面状态带过去。
 watch(mode, () => {
+  imageSearchOpen.value = false;
   editingTagId.value = '';
   managerOpen.value = false;
   maintenanceOpen.value = false;
@@ -494,6 +510,7 @@ watch(mode, () => {
 // 回到项目选择页时收起弹窗与搜索面板。
 watch(showPicker, (picker) => {
   if (picker) {
+    imageSearchOpen.value = false;
     editingTagId.value = '';
     managerOpen.value = false;
     maintenanceOpen.value = false;
@@ -829,6 +846,7 @@ function onMaintenanceRebind(fileId: string, relativePath: string): void {
 
 /** 全局按键：Esc 关闭管理弹窗；Ctrl/Cmd+F 聚焦搜索框。 */
 function onWindowKeydown(event: KeyboardEvent): void {
+  if (imageSearchOpen.value) return;
   if (editingTag.value) return;
   if (event.key === 'Escape' && managerOpen.value) {
     managerOpen.value = false;
@@ -936,6 +954,13 @@ onBeforeUnmount(() => {
             @click="clearQuery"
           >
             <AppIcon name="x" :size="13" />
+          </button>
+          <button v-if="real" type="button" class="ws-search__advanced"
+            :title="t('visual.title')" :aria-label="t('visual.title')"
+            :disabled="!switcher.indexReady.value || active.busy.value" @click="imageSearchOpen = true">
+            <AppIcon name="image" :size="16" />
+            <span>{{ t('visual.title') }}</span>
+            <small v-if="imageProgress">{{ imageProgress }}</small>
           </button>
           <button type="button" class="ws-search__advanced ws-untagged"
             :class="{ 'is-active': active.untagged.value }" :aria-pressed="active.untagged.value"
@@ -1295,6 +1320,10 @@ onBeforeUnmount(() => {
           <button type="button" class="th-btn th-btn--sm" @click="onSwitchProject">{{ t('tutorial.exit') }}</button>
         </div>
       </TagEditor>
+
+      <ImageSearch v-if="real && isReady" v-model="imageSearchOpen"
+        v-model:background="imageProgress"
+        :files="real.imageFiles.value" :root="real.projectRoot.value" :locate="revealImage" />
 
       <DemoMaintenance v-if="maintenanceOpen && tutorial" :guided="tutorial.step.value === 'scan'"
         @close="maintenanceOpen = false" @finish="maintenanceOpen = false; tutorial.finishScan()"

@@ -175,6 +175,10 @@ export interface LexiconController {
 
 /** 真实项目模式对外暴露的状态与操作。 */
 export interface RealWorkspace extends WorkspaceController {
+  /** 项目内可尝试读取的图片，独立于当前筛选和分页。 */
+  imageFiles: ComputedRef<PublicFile[]>;
+  /** 从图片候选定位原文件，返回实际展开的目录。 */
+  revealImage: (id: string) => Promise<string | undefined>;
   /** 文件拖放能力，返回成功定位的首个文件标识。 */
   transferFiles: (payload: FileDrop, directory: string) => Promise<string | undefined>;
   /** 仅键入时延迟检索，回车立即提交。 */
@@ -806,7 +810,7 @@ export function useWorkspaceReal(): RealWorkspace {
     }
   }
 
-  // 拖放成功后统一更新三个筛选项，只发一次定位查询。
+  // 跨目录定位时统一更新三个筛选项，只发一次定位查询。
   let resettingFilters = false;
   watch(queryText, (text) => {
     if (resettingFilters) return;
@@ -1329,6 +1333,25 @@ export function useWorkspaceReal(): RealWorkspace {
     }
   }
 
+  /** 图片检索和拖放共用跨页定位，迟到的响应不能改变新会话的选择。 */
+  async function locateFiles(directory: string, ids: string[]): Promise<boolean> {
+    const epoch = sessionEpoch;
+    resettingFilters = true;
+    queryText.value = '';
+    parseQueryText('');
+    untagged.value = false;
+    selectedSpace.value = directory;
+    options.value.page = 1;
+    await nextTick();
+    resettingFilters = false;
+    if (epoch !== sessionEpoch) return false;
+    const locating = runQuery(false, ids);
+    const serial = querySerial;
+    await locating;
+    return epoch === sessionEpoch && serial === querySerial && !failure.value &&
+      activeFileId.value === ids[0] && selectedIds.value.includes(ids[0]);
+  }
+
   /** 逐个处理文件，保留成功项并汇总失败；离开项目立即停止发送后续请求。 */
   const transferFiles: RealWorkspace['transferFiles'] = async (payload, directory) => {
     if (transferring.value || busy.value || !manifest.value || progress.value) return;
@@ -1380,20 +1403,8 @@ export function useWorkspaceReal(): RealWorkspace {
       files.value = [...merged.values()];
       candidates.value = null;
       if (!indexReady.value) return;
-      resettingFilters = true;
-      queryText.value = '';
-      parseQueryText('');
-      untagged.value = false;
-      selectedSpace.value = directory;
-      options.value.page = 1;
-      await nextTick();
-      resettingFilters = false;
-      if (epoch !== sessionEpoch) return;
       const ids = completed.map((file) => file.fileId);
-      const locating = runQuery(false, ids);
-      const serial = querySerial;
-      await locating;
-      if (epoch === sessionEpoch && serial === querySerial && !failure.value && activeFileId.value === ids[0]) {
+      if (await locateFiles(directory, ids) && epoch === sessionEpoch) {
         // 分页时首项所在页可能只包含部分成功项，仍允许对整批继续赋标。
         selectedIds.value = ids;
         return ids[0];
@@ -1953,6 +1964,14 @@ export function useWorkspaceReal(): RealWorkspace {
     stopMaintenance,
     candidates,
     indexReady,
+    imageFiles: computed(() => files.value.filter((file) =>
+      file.present && isImageFileName(file.relativePath))),
+    async revealImage(id) {
+      const file = files.value.find((entry) => entry.fileId === id && entry.present);
+      if (!file || busy.value || !indexReady.value || !isImageFileName(file.relativePath)) return;
+      const directory = parentDirectoryOf(file.relativePath);
+      if (await locateFiles(directory, [id])) return directory;
+    },
     projectRoot,
     projectName,
     projectPath,

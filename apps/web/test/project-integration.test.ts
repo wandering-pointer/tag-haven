@@ -648,7 +648,10 @@ test('真实前后端联调：图片预览的 MIME、字节、错误与文本预
   // 1. PNG：返回真实字节与识别出的 MIME
   const imageRow = real.rows.value.find((row) => row.name === '界面草图.png');
   assert.ok(imageRow, `应有图片这一行：${real.rows.value.map((row) => row.name).join(', ')}`);
-  real.setActiveFile(imageRow.id);
+  // 文件名仅决定候选资格，实际内容仍由图片预览通道核验。
+  assert.equal(real.imageFiles.value.length, 2);
+  assert.equal(await real.revealImage(imageRow.id), '');
+  assert.equal(real.activeFileId.value, imageRow.id);
   await settle();
   await settle();
   const imagePreview = real.preview.value;

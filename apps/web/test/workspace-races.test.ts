@@ -326,6 +326,46 @@ describe('真实模式：迟到的查询响应', () => {
   });
 
   for (const mode of ['pages', 'infinite'] as const) {
+    it(`以图搜图跨页定位清除筛选且跳过缺失图片（${mode}）`, async () => {
+      const backend = installFakeBackend();
+      const real = useWorkspaceReal();
+      const first = itemOf(PROJECT_A, FILE_A1, '甲.txt');
+      const target = { ...itemOf(PROJECT_A, FILE_A2, '乙.jpg'), directory: '资料' };
+      backend.replyNext(STATE_PATH, stateOf(PROJECT_A, '项目 A', [
+        fileOf(PROJECT_A, FILE_A1, '甲.txt'),
+        fileOf(PROJECT_A, FILE_A2, '资料/乙.jpg'),
+        { ...fileOf(PROJECT_A, 'missing', '丙.png'), present: false },
+      ]));
+      backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, []));
+      await real.connect(ROOT_A);
+      assert.deepEqual(real.imageFiles.value.map(file => file.fileId), [FILE_A2]);
+      assert.equal(await real.revealImage('missing'), undefined);
+      backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, []));
+      real.browse({ mode, pageSize: 1 });
+      await settle();
+      backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, []));
+      real.queryText.value = '甲';
+      await settle();
+      backend.replyNext(QUERY_PATH, pageOf(PROJECT_A, []));
+      real.setUntagged(true);
+      await settle();
+      backend.replyNext(QUERY_PATH, {
+        ...pageOf(PROJECT_A, [first]), total: 2, nextAnchor: { fileId: FILE_A1 },
+      });
+      const locating = real.revealImage(FILE_A2);
+      await settle();
+      backend.replyNext(`/project/files/${FILE_A2}/image`, new Blob([], { type: 'image/jpeg' }));
+      release(backend, backend.take(QUERY_PATH), { ...pageOf(PROJECT_A, [target]), total: 2 });
+      assert.equal(await locating, '资料');
+      assert.equal(real.queryText.value, '');
+      assert.equal(real.untagged.value, false);
+      assert.equal(real.activeFileId.value, FILE_A2);
+      assert.deepEqual(real.selectedIds.value, [FILE_A2]);
+      if (mode === 'pages') assert.equal(real.browsing.value.page, 2);
+      await settle();
+      real.disposePreview();
+    });
+
     it(`详情定位跨页文件时保留选择和当前预览（${mode}）`, async () => {
       const backend = installFakeBackend();
       const real = useWorkspaceReal();

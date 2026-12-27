@@ -1,0 +1,150 @@
+/** 以归一化坐标扫描候选区域，长宽比单独保存，避免把方形截图当成整幅长图。 */
+export const SIDE = 48;
+// 积分图预留首行首列，区域求和无需处理边界分支。
+const STRIDE = SIDE + 1;
+const CHANNELS = 3;
+// 粗排比较大色块，精排再看局部细节。
+const COARSE = 4;
+const FINE = 8;
+const SHORTLIST = 32;
+// 单格差异封顶，限制涂鸦或水印对总距离的影响。
+const MAX_ERROR = 105;
+// 预先计算各窗口的分格边界，减少扫描内层循环的除法。
+const CUTS = Array.from({ length: SIDE + 1 }, (_, length) =>
+  Array.from({ length: COARSE + 1 }, (_, i) => Math.round(i * length / COARSE)));
+// 长边相对于原图对应边的比例。
+const SCALES = [1, 0.84, 0.7, 0.58, 0.48, 0.4, 0.33, 0.27, 0.22];
+const FULL = { x: 0, y: 0, w: SIDE, h: SIDE };
+
+/** 从白底缩略图生成三通道积分图。 */
+export function describe(rgba, aspect) {
+  const sums = new Int32Array(STRIDE * STRIDE * CHANNELS);
+  for (let y = 1; y <= SIDE; y++) {
+    for (let x = 1; x <= SIDE; x++) {
+      const at = (y * STRIDE + x) * CHANNELS;
+      const pixel = ((y - 1) * SIDE + x - 1) * 4;
+      for (let c = 0; c < CHANNELS; c++) {
+        const i = at + c;
+        sums[i] = rgba[pixel + c] + sums[i - CHANNELS] +
+          sums[i - STRIDE * CHANNELS] - sums[i - (STRIDE + 1) * CHANNELS];
+      }
+    }
+  }
+  return { sums, aspect };
+}
+
+/** 将查询图压成等面积网格。 */
+function grid({ sums }, size) {
+  const step = SIDE / size;
+  const values = [];
+  for (let y = 0; y < SIDE; y += step) {
+    for (let x = 0; x < SIDE; x += step) {
+      const start = (y * STRIDE + x) * CHANNELS;
+      for (let c = 0; c < CHANNELS; c++) {
+        const a = start + c;
+        const b = a + step * CHANNELS;
+        values.push((sums[a] - sums[b] - sums[a + step * STRIDE * CHANNELS] +
+          sums[b + step * STRIDE * CHANNELS]) / (step * step));
+      }
+    }
+  }
+  return values;
+}
+
+/** 用积分图常数时间读取每格均色，已超出当前最优距离时提前结束。 */
+function distance(sums, target, size, x, y, w, h, limit) {
+  let error = 0;
+  let index = 0;
+  for (let row = 0; row < size; row++) {
+    const top = y + (size === COARSE ? CUTS[h][row] : Math.round(row * h / size));
+    const bottom = y + (size === COARSE ? CUTS[h][row + 1] : Math.round((row + 1) * h / size));
+    const offset = (bottom - top) * STRIDE * CHANNELS;
+    for (let col = 0; col < size; col++) {
+      const left = x + (size === COARSE ? CUTS[w][col] : Math.round(col * w / size));
+      const right = x + (size === COARSE ? CUTS[w][col + 1] : Math.round((col + 1) * w / size));
+      const area = (right - left) * (bottom - top);
+      const start = (top * STRIDE + left) * CHANNELS;
+      const end = (top * STRIDE + right) * CHANNELS;
+      let delta = 0;
+      for (let c = 0; c < CHANNELS; c++) {
+        const a = start + c;
+        const b = end + c;
+        const total = sums[a] - sums[b] - sums[a + offset] + sums[b + offset];
+        delta += Math.abs(total / area - target[index++]);
+      }
+      error += Math.min(MAX_ERROR, delta);
+      if (error >= limit) return Infinity;
+    }
+  }
+  return error;
+}
+
+/** 覆盖两端，并让相邻采样点间距不超过窗口边长的六分之一（最小两像素）。 */
+function positions(length) {
+  const count = Math.ceil((SIDE - length) / Math.max(2, length / 6));
+  return Array.from({ length: count + 1 }, (_, i) =>
+    Math.round(i * (SIDE - length) / (count || 1)));
+}
+
+// 同一尺寸的扫描位置在全库复用。
+const POSITIONS = Array.from({ length: SIDE + 1 }, (_, i) => positions(i));
+
+/** 每幅图只保留一个粗排位置，保证候选不会被同一张图占满。 */
+function locate(item, target, aspect, whole) {
+  let best = distance(item.sums, target, COARSE, 0, 0, SIDE, SIDE, Infinity);
+  let box = FULL;
+  if (!whole && best > 0) {
+    const ratio = aspect / item.aspect;
+    for (const scale of SCALES) {
+      const w = Math.round(SIDE * scale * Math.min(1, ratio));
+      const h = Math.round(SIDE * scale * Math.min(1, 1 / ratio));
+      if (Math.min(w, h) < FINE) break;
+      const xs = POSITIONS[w];
+      for (const y of POSITIONS[h]) {
+        for (const x of xs) {
+          const error = distance(item.sums, target, COARSE, x, y, w, h, best);
+          if (error < best) {
+            best = error;
+            box = { x, y, w, h };
+          }
+        }
+      }
+    }
+  }
+  return { item, box, error: best };
+}
+
+/** 小范围调整四条边，补偿粗排时的尺度和位移误差。 */
+function refine(hit, target) {
+  let { x, y, w, h } = hit.box;
+  let best = Infinity;
+  // 从粗到细分别优化横向和纵向边界。
+  for (const step of [2, 1]) {
+    for (const horizontal of [true, false]) {
+      const start = horizontal ? x : y;
+      const end = start + (horizontal ? w : h);
+      for (let a = start - step; a <= start + step; a += step) {
+        for (let b = end - step; b <= end + step; b += step) {
+          if (a < 0 || b > SIDE || b - a < FINE) continue;
+          const region = horizontal ? [a, y, b - a, h] : [x, a, w, b - a];
+          const error = distance(hit.item.sums, target, FINE, ...region, best);
+          if (error < best) {
+            best = error;
+            [x, y, w, h] = region;
+          }
+        }
+      }
+    }
+  }
+  return { item: hit.item, box: { x, y, w, h }, error: best };
+}
+
+/** 色块模式只比较全图布局，照片模式额外定位并精排。 */
+export function search(items, query, whole = false) {
+  const coarse = grid(query, COARSE);
+  const fine = grid(query, FINE);
+  const byError = (a, b) => a.error - b.error;
+  const hits = items.map((item) => locate(item, coarse, query.aspect, whole))
+    .sort(byError).slice(0, SHORTLIST);
+  return whole ? hits : hits.map((hit) => refine(hit, fine)).sort(byError);
+}
