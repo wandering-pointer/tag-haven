@@ -7,6 +7,7 @@
  * 错误（ProjectError、TagOperationError、PreviewError、SearchError 等均带 statusCode 与中文消息）
  * 交给 app 的统一错误处理转换为响应；未预期异常只返回统一的 500 文案。
  */
+import { IMAGE_PART_LIMIT } from '../repositories/project-files.js';
 import { MaintenanceTask } from '../lib/maintenance-task.js';
 import path from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -291,6 +292,33 @@ export async function registerProjectRoutes(
   app.post('/rebind', async (request) =>
     withService(request, pool, (service) => service.rebind(request.body)),
   );
+
+
+  // 搜图缓存与关系索引分别维护，二进制解析器只作用于分片路由。
+  await app.register(async (images) => {
+    const inventory = '/image-index/:projectId';
+    const part = '/image-index/:epoch/:part';
+    images.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: IMAGE_PART_LIMIT },
+      (_request, body, done) => done(null, body));
+    images.get(inventory, async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return withService(request, pool, service => service.imageInventory(paramsOf(request).projectId));
+    });
+    images.delete(inventory, async request =>
+      withService(request, pool, service => service.imageInventory(paramsOf(request).projectId, true)));
+    images.get(part, async (request, reply) => {
+      const { epoch, part } = paramsOf(request);
+      const bytes = await withService(request, pool, service => service.imagePart(epoch, part));
+      return reply.header('Cache-Control', 'no-store').type('application/octet-stream').send(bytes);
+    });
+    images.put(part, { bodyLimit: IMAGE_PART_LIMIT }, async (request, reply) => {
+      const { epoch, part } = paramsOf(request);
+      if (!Buffer.isBuffer(request.body)) throw createServiceError(400, '需要二进制搜图分片');
+      const bytes = request.body;
+      await withService(request, pool, service => service.imagePart(epoch, part, bytes));
+      return reply.code(204).send();
+    });
+  });
 
   /** 按当前 JSON 事实重建关系投影。 */
   app.post('/rebuild-index', async (request) =>

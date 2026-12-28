@@ -3,6 +3,7 @@
  * 经 Fastify inject 走真实路由，验证 JSON → 关系投影 → 检索的完整链路。
  */
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -134,10 +135,10 @@ async function createTestContext(
         host: '127.0.0.1:3000',
         'x-taghaven-client': '1',
         ...(root === undefined ? {} : { 'x-taghaven-root': encodeURIComponent(root) }),
-        ...(payload === undefined ? {} : { 'content-type': 'application/json' }),
+        ...(payload === undefined ? {} : { 'content-type': Buffer.isBuffer(payload) ? 'application/octet-stream' : 'application/json' }),
       },
       remoteAddress: '127.0.0.1',
-      payload: payload === undefined ? undefined : JSON.stringify(payload),
+      payload: Buffer.isBuffer(payload) ? payload : payload === undefined ? undefined : JSON.stringify(payload),
     });
 
   /** 关闭当前应用、可执行离线编辑，再重新打开同一项目根与数据库。 */
@@ -2573,4 +2574,57 @@ test('工作台状态复用扫描时的实际原件属性，外部改图不会�
     assert.deepEqual(state.files[0].observation, { sizeBytes: '7', modifiedAt: stats.mtime.toISOString() });
     assert.equal(await fs.readFile(doc, 'utf8'), before);
   }
+});
+
+test('搜图分片可随项目重开，清理不改原件和元数据，旧代次不可回写', async t => {
+  const context = await createTestContext(t);
+  const { request, projectRoot } = context;
+  await initializeAndAdoptFile(context, 'a.jpg', 'original', ['重要']);
+  const doc = path.join(projectRoot, 'data', 'a.jpg.json');
+  const before = await fs.readFile(doc);
+  const directory = path.join(projectRoot, 'config', 'image-search');
+  const url = `/image-index/${PROJECT_ID}`;
+  type Info = { epoch: string; parts: string[]; exists: boolean; bytes: number };
+  const inspect = async () => expectJson<Info>(await request('GET', url));
+  const initial = await inspect();
+  assert.equal(initial.exists, false);
+  const part = `/image-index/${initial.epoch}/0f`;
+  const data = Buffer.from([0, 0, 0, 2, 91, 93]);
+  const bytes = Buffer.concat([data, createHash('sha256').update(data).digest()]);
+  expectError(await request('PUT', part, data), 400);
+  expectError(await request('PUT', part + 'x', bytes), 400);
+  assert.equal((await request('PUT', part, bytes)).statusCode, 204);
+  assert.deepEqual(await fs.readFile(path.join(directory, 'v1-0f.bin')), bytes);
+  await context.reopen();
+  const info = await inspect();
+  assert.notEqual(info.epoch, initial.epoch);
+  assert.deepEqual(info.parts, ['0f']);
+  assert.equal(info.bytes, bytes.length);
+  const current = `/image-index/${info.epoch}/0f`;
+  assert.deepEqual((await request('GET', current)).rawPayload, bytes);
+  expectError(await request('DELETE', '/image-index/wrong'), 409);
+  const empty = expectJson<Info>(await request('DELETE', url));
+  assert.equal(empty.bytes, 0);
+  assert.equal(empty.exists, true);
+  expectError(await request('PUT', current, bytes), 409);
+  assert.deepEqual(await fs.readdir(directory), []);
+  assert.deepEqual(await fs.readFile(doc), before);
+  assert.equal(await fs.readFile(path.join(projectRoot, 'files', 'a.jpg'), 'utf8'), 'original');
+});
+
+test('清理搜图索引拒绝未知内容和硬链接，保留现场', async t => {
+  const { request, projectRoot } = await createTestContext(t);
+  await request('POST', '/initialize', initialLexicon());
+  const directory = path.join(projectRoot, 'config', 'image-search');
+  await fs.mkdir(directory);
+  const url = `/image-index/${PROJECT_ID}`;
+  const unknown = path.join(directory, 'other.txt');
+  await fs.writeFile(path.join(directory, 'v1-00.bin'), 'old');
+  await fs.writeFile(unknown, 'keep');
+  expectError(await request('DELETE', url), 400);
+  assert.equal(await fs.readFile(unknown, 'utf8'), 'keep');
+  await fs.rename(unknown, path.join(projectRoot, 'files', 'keep.txt'));
+  await fs.link(path.join(projectRoot, 'files', 'keep.txt'), path.join(directory, 'v1-ff.bin'));
+  expectError(await request('DELETE', url), 409);
+  assert.equal(await fs.readFile(path.join(directory, 'v1-00.bin'), 'utf8'), 'old');
 });

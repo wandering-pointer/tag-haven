@@ -1687,6 +1687,23 @@ export class ProjectService {
     });
   }
 
+  /** 搜图缓存与项目操作共用队列及写锁，防止旧页面误清理已替换的项目。 */
+  imageInventory(projectId: unknown, clear = false) {
+    return this.enqueue(async () => {
+      const files = await this.requireOpened();
+      if (files.captureContext().projectId !== projectId) throw new ProjectError('CONFLICT', '项目已切换', 409);
+      return this.withFiles(() => files.imageInventory(clear));
+    });
+  }
+
+  /** 分片代次仅在本次打开的项目内有效。 */
+  imagePart(epoch: unknown, part: unknown, bytes?: Buffer) {
+    return this.enqueue(async () => {
+      const files = await this.requireOpened();
+      return this.withFiles(() => files.imagePart(epoch, part, bytes));
+    });
+  }
+
   /** 关闭项目：等待队列中的操作结束，再释放写锁；可由应用关闭钩子调用。 */
   close(): Promise<void> {
     return this.enqueue(async () => {

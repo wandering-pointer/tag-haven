@@ -80,6 +80,13 @@ const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 /** 恢复记录里的 UTC 日期时间文本。 */
 const RECOVERY_UTC_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 
+/** 以图搜图只在固定目录保存 256 个有版本前缀的二进制分片。 */
+const IMAGE_DIRECTORY = 'image-search';
+const IMAGE_PATH = `${PROJECT_CONFIG_DIRECTORY}/${IMAGE_DIRECTORY}`;
+const PART_PATTERN = /^v1-([0-9a-f]{2})\.bin$/;
+// 限制异常分片的内存开销，正常万张图库每片平均不足半兆。
+export const IMAGE_PART_LIMIT = 8 * 1024 * 1024;
+
 /** 配置目录下的缩略图缓存子目录名。 */
 const THUMBNAILS_DIRECTORY = 'thumbnails';
 
@@ -510,7 +517,7 @@ function isAllowedTargetPath(relativePath: string): boolean {
  * 原子写入：先在目标目录创建独占临时文件并刷盘，再重命名覆盖目标。
  * 临时文件名使用固定前缀与 UUID，崩溃后可在打开时识别清理。
  */
-async function atomicWrite(targetAbsPath: string, content: string): Promise<void> {
+async function atomicWrite(targetAbsPath: string, content: string | Buffer): Promise<void> {
   const directory = path.dirname(targetAbsPath);
   const tempPath = path.join(
     directory,
@@ -519,7 +526,7 @@ async function atomicWrite(targetAbsPath: string, content: string): Promise<void
   let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
   try {
     handle = await fs.open(tempPath, 'wx');
-    await handle.writeFile(content, 'utf8');
+    await handle.writeFile(content);
     await handle.sync();
     await handle.close();
     handle = undefined;
@@ -1912,6 +1919,7 @@ export class ProjectFiles {
       PROJECT_RECOVERY_DIRECTORY,
       PROJECT_LOCK_FILE,
       THUMBNAILS_DIRECTORY,
+      IMAGE_DIRECTORY,
     ]);
     for (const name of configEntries) {
       if (INDEX_FILES.includes(name)) {
@@ -1939,6 +1947,7 @@ export class ProjectFiles {
     if (configEntries.includes(PROJECT_RECOVERY_DIRECTORY)) {
       await this.assertDirectory(path.join(configAbs, PROJECT_RECOVERY_DIRECTORY), RECOVERY_RELATIVE_DIRECTORY, '配置目录');
     }
+    if (configEntries.includes(IMAGE_DIRECTORY)) await this.imageInventory();
     if (configEntries.includes(THUMBNAILS_DIRECTORY)) {
       await this.assertDirectory(
         path.join(configAbs, THUMBNAILS_DIRECTORY),
@@ -1953,6 +1962,80 @@ export class ProjectFiles {
         '配置目录',
       );
     }
+  }
+
+  /** 每次清理或重开项目后，旧任务的分片请求都失效。 */
+  private imageEpoch = randomUUID();
+
+  /** 先核对整份目录再允许清理，不递归删除，也不接受调用方指定的路径。 */
+  async imageInventory(clear = false) {
+    this.assertUsable();
+    const directory = this.absolutePath(IMAGE_PATH);
+    const exists = await this.inspectChain(IMAGE_PATH) === 'exists';
+    const parts: string[] = [];
+    const names: string[] = [];
+    let bytes = 0;
+    if (exists) {
+      await this.assertDirectory(directory, IMAGE_PATH, '搜图索引');
+      const entries = readBatches(await fs.readdir(directory), async name => {
+        const match = PART_PATTERN.exec(name);
+        if (!match && !isTempFileName(name)) {
+          throw new ProjectFilesError('UNKNOWN_CONTENT', '搜图索引目录包含未知文件，请先移出');
+        }
+        return { name, part: match?.[1], stats: await this.imagePartStats(name) };
+      });
+      for await (const { name, part, stats } of entries) {
+        if (!stats) continue;
+        names.push(name);
+        if (part) parts.push(part);
+        bytes += stats.size;
+      }
+    }
+    if (clear) {
+      this.imageEpoch = randomUUID();
+      // 保留空目录，标明已主动清理，不再从旧版浏览器缓存导入。
+      await this.ensureDirectoryChain(IMAGE_PATH);
+      for (const name of names) {
+        if (await this.imagePartStats(name)) await fs.unlink(path.join(directory, name));
+      }
+    }
+    return { epoch: this.imageEpoch, exists: exists || clear, parts: clear ? [] : parts, bytes: clear ? 0 : bytes };
+  }
+
+  /** 读取、替换、移除前均拒绝链接及多重硬链接。 */
+  private async imagePartStats(name: string) {
+    const relative = `${IMAGE_PATH}/${name}`;
+    if (await this.inspectChain(relative) === 'missing') return null;
+    const stats = await fs.lstat(this.absolutePath(relative));
+    if (!stats.isFile() || stats.nlink !== 1) {
+      throw new ProjectFilesError('CONFLICT', '搜图索引分片必须是无硬链接的普通文件');
+    }
+    return stats;
+  }
+
+  /** 只处理已打开项目本代次内的固定编号，写入使用同目录原子替换。 */
+  async imagePart(epoch: unknown, part: unknown, content?: Buffer): Promise<Buffer> {
+    this.assertUsable();
+    if (epoch !== this.imageEpoch) throw new ProjectFilesError('CONFLICT', '搜图索引已更新，请重试');
+    if (typeof part !== 'string' || !/^[0-9a-f]{2}$/.test(part)) {
+      throw new ProjectFilesError('INVALID_INPUT', '无效的搜图索引分片编号');
+    }
+    const name = `v1-${part}.bin`;
+    const target = this.absolutePath(`${IMAGE_PATH}/${name}`);
+    const stats = await this.imagePartStats(name);
+    if (content === undefined) {
+      if (!stats || stats.size > IMAGE_PART_LIMIT) return Buffer.alloc(0);
+      return fs.readFile(target);
+    }
+    // 分片末尾保存统一的 SHA-256 摘要，拒绝不完整的传输。
+    const digestSize = 32;
+    if (!Buffer.isBuffer(content) || content.length <= digestSize || content.length > IMAGE_PART_LIMIT ||
+        !createHash('sha256').update(content.subarray(0, -digestSize)).digest().equals(content.subarray(-digestSize))) {
+      throw new ProjectFilesError('INVALID_INPUT', '搜图索引分片校验失败');
+    }
+    await this.ensureDirectoryChain(IMAGE_PATH);
+    await atomicWrite(target, content);
+    return Buffer.alloc(0);
   }
 
   /** 核对目录存在、非链接且真实路径与期望一致。 */

@@ -1,12 +1,14 @@
 <script setup lang="ts">
 /** 图片搜索只按当前项目的文件标识读取预览，查询图片不上传。 */
 import { onBeforeUnmount, ref, watch } from 'vue';
-import { fetchImagePreview, type PublicFile } from '../api/project';
+import { imageInventory, imagePart, fetchImagePreview, type PublicFile } from '../api/project';
 import { t } from '../i18n';
 import AppIcon from './AppIcon.vue';
 
 const props = defineProps<{
   files: PublicFile[];
+  projectId: string;
+  maintenanceOpen: boolean;
   root: string | null;
   locate: (id: string) => Promise<boolean>;
 }>();
@@ -31,6 +33,9 @@ const cards = ref<Card[]>([]);
 // 按当前任务统计磁盘复用量和存储异常。
 const reused = ref(0);
 const volatile = ref(false);
+const legacyFailed = ref(false);
+const size = ref<string>();
+const maintaining = ref(false);
 let controller: AbortController | undefined;
 // 页面统一管理调度和计算线程，切换任务时一起释放。
 const workers: Worker[] = [];
@@ -68,7 +73,7 @@ function reset() {
   cards.value = [];
   status.value = '';
   completed.value = skipped.value = reused.value = 0;
-  volatile.value = false;
+  volatile.value = legacyFailed.value = maintaining.value = false;
 }
 
 /** 收起时保持预览队列，关闭时停止；切换项目始终销毁。 */
@@ -100,7 +105,9 @@ watch(open, (value) => {
 // 后台任务期间发生维护或写入时，不展示旧项目快照的排名。
 watch(() => props.files, () => {
   if ((query || running.value || completed.value) && !locating.value) {
+    const wasMaintaining = maintaining.value;
     reset();
+    maintaining.value = wasMaintaining;
     status.value = t('visual.changed');
   }
 });
@@ -149,9 +156,37 @@ async function showHits(hits: Hit[], signal: AbortSignal, files: Map<string, Pub
   if (!signal.aborted && !cards.value.length) status.value = t('visual.empty');
 }
 
+/** 打开维护或任务完成后重新统计，切换项目时丢弃迟到结果。 */
+let inspection = 0;
+async function inspect() {
+  const seq = ++inspection;
+  size.value = undefined;
+  if (!props.maintenanceOpen || running.value || !props.projectId) return;
+  const info = await imageInventory(props.root, props.projectId).catch(() => undefined);
+  if (seq !== inspection) return;
+  size.value = info ? t('visual.size', { mb: (info.bytes / (1024 * 1024)).toFixed(2) }) : t('visual.storageError');
+}
+watch([() => props.maintenanceOpen, () => props.projectId, () => props.root, running], inspect, { immediate: true });
+
+/** 维护与普通搜索共用任务和取消逻辑，避免同一页面并发写入。 */
+function maintain(action: 'clear' | 'rebuild' | 'stop') {
+  if (action === 'stop') {
+    minimized = false;
+    background.value = '';
+    reset();
+    maintaining.value = true;
+    status.value = t('visual.stopped');
+  } else if (!running.value) {
+    minimized = false;
+    background.value = '';
+    start(null, true, false, action === 'clear');
+  }
+}
+defineExpose({ maintain, running, maintaining, status, size, completed, skipped, legacyFailed });
+
 /** 从本地索引恢复缩图，缺项逐个补齐，允许用新查询打断当前任务。 */
-function start(blob: Blob | null | undefined = query, refresh = false, parallel = true) {
-  if (blob === undefined || locating.value || !props.files.length) return;
+async function start(blob: Blob | null | undefined = query, refresh = false, parallel = true, clearOnly = false) {
+  if (blob === undefined || locating.value || (!clearOnly && !props.files.length) || !props.projectId) return;
   reset();
   if (blob) {
     query = blob;
@@ -160,9 +195,17 @@ function start(blob: Blob | null | undefined = query, refresh = false, parallel 
   controller = new AbortController();
   const { signal } = controller;
   const files = new Map(props.files.map(file => [file.fileId, file]));
-  const scope = JSON.stringify([props.root, props.files[0].projectId]);
+  const scope = JSON.stringify([props.root, props.projectId]);
+  maintaining.value = refresh;
   running.value = true;
-  status.value = blob ? t('visual.searching') : t('visual.index');
+  status.value = clearOnly ? t('visual.clearing') : blob ? t('visual.searching') : t('visual.index');
+  const inventory = await imageInventory(props.root, props.projectId, refresh, signal).catch(() => undefined);
+  if (signal.aborted) return;
+  if (!inventory && !blob) {
+    status.value = t('visual.storageError');
+    stop();
+    return;
+  }
 
   try {
     const task = new Worker(new URL('../workspace/image-search.worker.mjs', import.meta.url), {
@@ -183,11 +226,13 @@ function start(blob: Blob | null | undefined = query, refresh = false, parallel 
       }
       if (data.type === 'done') {
         terminateWorkers();
-        if (blob) {
+        if (clearOnly) {
+          status.value = t('visual.cleared');
+        } else if (blob) {
           status.value = t('visual.results', { n: data.hits.length, ms: data.ms });
           await showHits(data.hits, signal, files);
         } else {
-          status.value = t('visual.prepared', { n: completed.value - skipped.value });
+          status.value = volatile.value ? t('visual.storageError') : t('visual.prepared', { n: completed.value - skipped.value });
         }
         if (!signal.aborted) running.value = false;
         return;
@@ -196,6 +241,12 @@ function start(blob: Blob | null | undefined = query, refresh = false, parallel 
         completed.value = data.completed;
         reused.value = data.reused;
         skipped.value = data.skipped;
+      } else if (data.type === 'part' && inventory) {
+        const result = await imagePart(props.root, inventory.epoch, data.part, signal, data.bytes)
+          .then(bytes => data.bytes ? true : bytes).catch(() => false);
+        if (!signal.aborted) task.postMessage({ type: 'part', part: data.part, result }, result instanceof ArrayBuffer ? [result] : []);
+      } else if (data.type === 'legacyFailed') {
+        legacyFailed.value = true;
       } else if (data.type === 'volatile') {
         volatile.value = true;
       } else if (data.type === 'load' && files.has(data.id)) {
@@ -225,7 +276,7 @@ function start(blob: Blob | null | undefined = query, refresh = false, parallel 
         return;
       }
     }
-    task.postMessage({ type: 'start', blob, scope, refresh, files: props.files.map(entry), layout: layout.value, ports }, ports);
+    task.postMessage({ type: 'start', blob, scope, inventory, refresh, clearOnly, files: props.files.map(entry), layout: layout.value, ports }, ports);
   } catch {
     stop();
     status.value = t('visual.failed');
@@ -313,8 +364,7 @@ function sketch() {
         </details>
         <button v-if="!query && !running" class="th-btn th-btn--sm" :disabled="!files.length || locating"
           @click="start(null)">{{ t('visual.prepare') }}</button>
-        <button v-if="query && !running" class="th-btn th-btn--sm" :disabled="locating"
-          @click="start(query, true)">{{ t('visual.refresh') }}</button>
+
       </aside>
       <section>
         <div role="status">
@@ -322,6 +372,7 @@ function sketch() {
             ? t('visual.scope', { n: files.length }) : t('visual.empty')) }}</strong>
           <span v-if="running"> · {{ completed }} / {{ files.length }}</span>
           <span v-if="reused"> · {{ t('visual.reused', { n: reused }) }}</span>
+          <p v-if="legacyFailed">{{ t('visual.legacyFailed') }}</p>
           <p v-if="volatile">{{ t('visual.volatile') }}</p>
           <span v-if="skipped"> · {{ t('visual.skipped', { n: skipped }) }}</span>
           <progress v-if="running" :max="files.length" :value="completed" />

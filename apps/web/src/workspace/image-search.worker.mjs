@@ -1,6 +1,6 @@
 /** 工作台图片检索。线程每次只处理一个查询，取消时直接销毁。 */
 import { SIDE, describe, createRanking } from './image-search.mjs';
-import { openIndex, partition, readPart, writePart } from './image-index.mjs';
+import { legacyIndex, partition, readPart, decodePart, encodePart } from './image-index.mjs';
 
 // 查询和原件均按白底缩放，保持颜色特征一致。
 let ctx;
@@ -59,8 +59,20 @@ function createScanner(port, query) {
   return slot;
 }
 
-/** 存储不可用时仍完成当次搜索，并提示用户。 */
-async function run({ blob, files, scope, refresh, layout, ports = [] }) {
+// 少量预读让本机请求和计算重叠，按分片编号匹配回复，同一片先读后写。
+const READ_AHEAD = 3;
+const pending = new Map();
+
+/** 页面沿用项目请求客户端，工作线程按片等待读写完成。 */
+function exchange(part, bytes) {
+  return new Promise(resolve => {
+    pending.set(part, resolve);
+    self.postMessage({ type: 'part', part, bytes }, bytes ? [bytes] : []);
+  });
+}
+
+/** 旧缓存只用于首次迁移，所有新写入均通过项目服务。 */
+async function run({ blob, files, scope, inventory, refresh, clearOnly, layout, ports = [] }) {
   const start = performance.now();
   let ranking;
   let pool = [];
@@ -74,27 +86,42 @@ async function run({ blob, files, scope, refresh, layout, ports = [] }) {
     ranking = createRanking(target, layout);
     pool = ports.map(port => createScanner(port, target));
   }
-  let directory;
-  try {
-    directory = await openIndex(scope, refresh);
-  } catch {
-    self.postMessage({ type: 'volatile' });
+  const parts = new Set(inventory?.parts);
+  let legacy;
+  let failed = !inventory;
+  if (refresh) {
+    await legacyIndex(scope, true).catch(() => self.postMessage({ type: 'legacyFailed' }));
+  } else if (inventory && !inventory.exists) {
+    legacy = await legacyIndex(scope).catch(() => undefined);
+  }
+  if (clearOnly) {
+    self.postMessage({ type: 'done' });
+    return;
   }
   let completed = 0;
   let reused = 0;
   let skipped = 0;
-  for (const [index, group] of partition(files).entries()) {
-    const name = String(index);
+  const groups = partition(files);
+  const names = groups.map((_, index) => index.toString(16).padStart(2, '0'));
+  const reads = new Map();
+  let next = 0;
+  for (const [index, group] of groups.entries()) {
+    while (next < names.length && reads.size < READ_AHEAD) {
+      const part = names[next++];
+      if (parts.has(part)) reads.set(part, exchange(part));
+    }
+    const name = names[index];
     let previous = new Map();
-    if (directory) {
-      try {
-        previous = await readPart(directory, name);
-      } catch {
-        self.postMessage({ type: 'volatile' });
-      }
+    if (parts.has(name)) {
+      const bytes = await reads.get(name);
+      reads.delete(name);
+      if (bytes) previous = await decodePart(bytes).catch(() => new Map());
+      else failed = true;
+    } else if (legacy && group.length) {
+      previous = await readPart(legacy, String(index)).catch(() => new Map());
     }
     const records = [];
-    let dirty = previous.size !== group.length;
+    let dirty = previous.size !== group.length || (!!legacy && group.length > 0);
     for (const { id, stamp, order } of group) {
       let image = previous.get(id);
       if (image?.stamp === stamp) {
@@ -111,12 +138,9 @@ async function run({ blob, files, scope, refresh, layout, ports = [] }) {
       completed++;
       if (dirty) self.postMessage({ type: 'progress', completed, reused, skipped });
     }
-    if (directory && dirty) {
-      try {
-        await writePart(directory, name, records);
-      } catch {
-        self.postMessage({ type: 'volatile' });
-      }
+    if (inventory && dirty) {
+      const bytes = await (await encodePart(records)).arrayBuffer();
+      if (!await exchange(name, bytes)) failed = true;
     }
     if (ranking && records.length) {
       if (pool.length) {
@@ -136,6 +160,10 @@ async function run({ blob, files, scope, refresh, layout, ports = [] }) {
     slot.send({ type: 'collect' });
     ranking.merge(await slot.ready);
   }));
+  if (failed) self.postMessage({ type: 'volatile' });
+  if (legacy && !failed && !skipped) {
+    await legacyIndex(scope, true).catch(() => self.postMessage({ type: 'legacyFailed' }));
+  }
   const hits = ranking?.finish().slice(0, RESULT_LIMIT)
     .map(({ item, box }) => ({ id: item.id, box: [box.x, box.y, box.w, box.h].map(v => v / SIDE) }));
   self.postMessage({ type: 'done', hits, ms: Math.round(performance.now() - start) });
@@ -163,6 +191,9 @@ self.onmessage = ({ data }) => {
     connect(data.port);
   } else if (data.type === 'start') {
     run(data).catch(() => self.postMessage({ type: 'failed' }));
+  } else if (data.type === 'part') {
+    pending.get(data.part)?.(data.result);
+    pending.delete(data.part);
   } else if (data.type === 'preview') {
     receive(data.blob);
   }

@@ -19,6 +19,12 @@ interface MissingFileItem {
 }
 
 const props = defineProps<{
+  /** 独立于关系投影的搜图索引任务。 */
+  imageIndex?: {
+    running: boolean; maintaining: boolean; status: string; size?: string;
+    completed: number; skipped: number; legacyFailed: boolean;
+  };
+  imageCount?: number;
   /** 原件缺失的文件列表。 */
   missingFiles: MissingFileItem[];
   /** 示例只展示候选扫描与勾选纳管区域。 */
@@ -40,6 +46,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   /** 关闭对话框。 */
   close: [];
+  imageAction: [action: 'clear' | 'rebuild' | 'stop'];
   stop: [];
   /** 重新扫描原件并同步索引。 */
   refresh: [];
@@ -52,6 +59,13 @@ const emit = defineEmits<{
   /** 提交缺失原件的重新绑定。 */
   rebind: [fileId: string, relativePath: string];
 }>();
+
+/** 二次确认避免误清空大图库的索引。 */
+const pendingImage = ref<'clear' | 'rebuild'>();
+function confirmImage() {
+  if (pendingImage.value && !props.busy && !props.imageIndex?.running) emit('imageAction', pendingImage.value);
+  pendingImage.value = undefined;
+}
 
 /** 只渲染当前页，勾选集合和全选仍覆盖全部候选。 */
 const PAGE_SIZE = 100;
@@ -250,6 +264,38 @@ onBeforeUnmount(() => {
               >
                 <AppIcon name="refresh" :size="13" />
                 {{ t('maint.index.rebuild') }}
+              </button>
+            </div>
+          </section>
+
+          <section v-if="!simulation && imageIndex" class="maint-block" :aria-label="t('visual.maintenance')">
+            <div class="maint-block__head">
+              <h3>{{ t('visual.maintenance') }}</h3>
+              <span v-if="imageIndex.size" class="th-badge">{{ imageIndex.size }}</span>
+            </div>
+            <p class="maint-text">{{ t('visual.description', { n: imageCount ?? 0 }) }}</p>
+            <div v-if="imageIndex.running || imageIndex.maintaining" role="status" class="maint-text">
+              {{ imageIndex.status }}
+              <span v-if="imageIndex.running"> · {{ imageIndex.completed }} / {{ imageCount }}</span>
+              <span v-if="imageIndex.skipped"> · {{ t('visual.skipped', { n: imageIndex.skipped }) }}</span>
+              <p v-if="imageIndex.legacyFailed">{{ t('visual.legacyFailed') }}</p>
+            </div>
+            <div v-if="imageIndex.running" class="maint-actions">
+              <button class="th-btn th-btn--sm" @click="emit('imageAction', 'stop')">{{ t('maint.stop') }}</button>
+            </div>
+            <template v-else-if="pendingImage">
+              <p class="maint-warn">{{ pendingImage === 'clear' ? t('visual.confirmClear') : t('visual.confirmRebuild') }}</p>
+              <div class="maint-actions">
+                <button class="th-btn th-btn--sm th-btn--primary" :disabled="busy" @click="confirmImage">
+                  {{ pendingImage === 'clear' ? t('visual.purge') : t('visual.rebuild') }}
+                </button>
+                <button class="th-btn th-btn--sm" @click="pendingImage = undefined">{{ t('visual.cancel') }}</button>
+              </div>
+            </template>
+            <div v-else class="maint-actions">
+              <button class="th-btn th-btn--sm" :disabled="busy" @click="pendingImage = 'clear'">{{ t('visual.purge') }}</button>
+              <button class="th-btn th-btn--sm" :disabled="busy || !imageCount" @click="pendingImage = 'rebuild'">
+                {{ t('visual.rebuild') }}
               </button>
             </div>
           </section>

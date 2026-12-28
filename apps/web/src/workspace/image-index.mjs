@@ -1,4 +1,4 @@
-/** 工作线程使用来源私有文件系统，按项目分片，避免在主线程传递整库像素。 */
+/** 项目搜图分片格式及旧版本地缓存迁移。 */
 import { SIDE } from './image-search.mjs';
 
 // 万张图片平均每片约 39 张，单片提交后即可在新任务中复用。
@@ -21,19 +21,18 @@ export function partition(files) {
   return groups;
 }
 
-/** 不保存原始项目路径，缩图规格变化时更换版本。 */
-export async function openIndex(scope, refresh) {
+/** 只访问当前来源、当前项目对应的旧缓存，不再向浏览器写入新分片。 */
+export async function legacyIndex(scope, remove = false) {
+  if (!navigator.storage?.getDirectory) return;
   const root = await navigator.storage.getDirectory();
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(scope)));
   const name = 'visual-v1-' + Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
-  if (refresh) {
-    try {
-      await root.removeEntry(name, { recursive: true });
-    } catch (error) {
-      if (error.name !== 'NotFoundError') throw error;
-    }
+  try {
+    if (remove) return await root.removeEntry(name, { recursive: true });
+    return await root.getDirectoryHandle(name);
+  } catch (error) {
+    if (error.name !== 'NotFoundError') throw error;
   }
-  return root.getDirectoryHandle(name, { create: true });
 }
 
 /** 头部只保存标识、观察值签名和宽高比。 */
@@ -75,19 +74,5 @@ export async function readPart(directory, name) {
   } catch (error) {
     if (error.name !== 'NotFoundError') throw error;
     return new Map();
-  }
-}
-
-/** 关闭写入流后才替换旧片，取消时保留已提交的进度。 */
-export async function writePart(directory, name, records) {
-  const blob = await encodePart(records);
-  const handle = await directory.getFileHandle(name, { create: true });
-  const stream = await handle.createWritable();
-  try {
-    await stream.write(blob);
-    await stream.close();
-  } catch (error) {
-    await stream.abort().catch(() => {});
-    throw error;
   }
 }

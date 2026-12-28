@@ -307,6 +307,7 @@ function onEditTag(name: string): void {
 /** 项目维护弹窗是否打开。 */
 const maintenanceOpen = ref(false);
 const imageSearchOpen = ref(false);
+const imageSearch = ref<InstanceType<typeof ImageSearch>>();
 const imageProgress = ref('');
 
 /** 等目标页就绪后再滚动列表。 */
@@ -1321,7 +1322,8 @@ onBeforeUnmount(() => {
         </div>
       </TagEditor>
 
-      <ImageSearch v-if="real && isReady" v-model="imageSearchOpen"
+      <ImageSearch v-if="real && isReady" ref="imageSearch" v-model="imageSearchOpen"
+        :project-id="real.projectId.value" :maintenance-open="maintenanceOpen"
         v-model:background="imageProgress"
         :files="real.imageFiles.value" :root="real.projectRoot.value" :locate="revealImage" />
 
@@ -1331,6 +1333,9 @@ onBeforeUnmount(() => {
 
       <MaintenanceDialog
         v-if="maintenanceOpen && real"
+        :image-index="imageSearch"
+        :image-count="real.imageFiles.value.length"
+        @image-action="imageSearch?.maintain($event)"
         :missing-files="missingFiles"
         :candidates="candidatesNewPaths"
         :candidates-scanned="candidatesScanned"

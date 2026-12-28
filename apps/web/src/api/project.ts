@@ -822,3 +822,34 @@ export async function fetchImagePreview(
     throw await toProjectError(error);
   }
 }
+
+/** 仅列出当前项目的分片编号、实际占用和本次打开的代次。 */
+export interface ImageInventory {
+  epoch: string;
+  exists: boolean;
+  parts: string[];
+  bytes: number;
+}
+
+/** 明确清理时由服务端更换代次，拒绝其他页面的迟到写入。 */
+export async function imageInventory(root: string | null, projectId: string, clear = false, signal?: AbortSignal) {
+  const response = await requestApi<ImageInventory>(withProjectClient({
+    method: clear ? 'DELETE' : 'GET',
+    url: `${PROJECT_PREFIX}/image-index/${encodeURIComponent(projectId)}`,
+    signal,
+  }, root));
+  return response.data;
+}
+
+/** 分片直接使用二进制传输，避免编码膨胀。 */
+export async function imagePart(root: string | null, epoch: string, part: string, signal: AbortSignal, data?: ArrayBuffer) {
+  const response = await requestApi<ArrayBuffer>(withProjectClient({
+    method: data ? 'PUT' : 'GET',
+    url: `${PROJECT_PREFIX}/image-index/${encodeURIComponent(epoch)}/${encodeURIComponent(part)}`,
+    responseType: 'arraybuffer',
+    headers: data ? { 'Content-Type': 'application/octet-stream' } : {},
+    data,
+    signal,
+  }, root));
+  return response.data;
+}

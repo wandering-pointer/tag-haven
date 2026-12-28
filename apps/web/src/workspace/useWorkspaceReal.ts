@@ -175,6 +175,8 @@ export interface LexiconController {
 
 /** 真实项目模式对外暴露的状态与操作。 */
 export interface RealWorkspace extends WorkspaceController {
+  /** 空图库也能按清单标识维护项目缓存。 */
+  projectId: ComputedRef<string>;
   /** 项目内可尝试读取的图片，独立于当前筛选和分页。 */
   imageFiles: ComputedRef<PublicFile[]>;
   /** 从图片候选定位原文件，返回实际展开的目录。 */
@@ -1964,6 +1966,7 @@ export function useWorkspaceReal(): RealWorkspace {
     stopMaintenance,
     candidates,
     indexReady,
+    projectId: computed(() => manifest.value?.projectId ?? ''),
     imageFiles: computed(() => files.value.filter((file) =>
       file.present && isImageFileName(file.relativePath))),
     async revealImage(id) {
