@@ -50,6 +50,40 @@ test('局部遮挡后仍优先返回原布局', () => {
   assert.equal(search([reverse, query], covered)[0].item, query);
 });
 
+test('灰层下的局部轮廓能越过 32 张近似配色干扰图，整图布局仍按原色搜索', () => {
+  // 右下角的亮色折线与底色在叠加深灰后均变暗。
+  const pattern = (x, y) => x < 12 || y >= 12 ? [236, 208, 176] : [28, 48, 76];
+  const original = sample((x, y) =>
+    x >= 24 && y >= 24 ? pattern(x - 24, y - 24) : WHITE);
+  const filtered = sample((x, y) =>
+    pattern(x / 2, y / 2).map(value => Math.round(value * 0.4 + 48 * 0.6)));
+  const distractors = Array.from({ length: 40 }, (_, i) => sample(() => [80 + i, 95, 90]));
+  const gallery = [...distractors, original];
+  const [hit] = search(gallery, filtered);
+  assert.equal(hit.item, original);
+  assert.ok(Math.abs(hit.box.x - 24) <= 2 && Math.abs(hit.box.y - 24) <= 2);
+  assert.notEqual(search(gallery, filtered, true)[0].item, original);
+});
+
+test('低对比度查询保留原色优先级，灰色平坦区域的得分有限', () => {
+  const flat = sample(() => [128, 128, 128]);
+  const similar = sample(() => [138, 138, 138]);
+  const hits = search([similar, flat], flat);
+  assert.equal(hits[0].item, flat);
+  assert.equal(hits[0].error, 0);
+  assert.ok(Number.isFinite(hits[1].error) && hits[1].error > 0);
+});
+
+test('精排用有向边缘区分均匀偏亮与带有额外条纹的近色图', () => {
+  const gray = v => [v, v, v];
+  const level = (x, y) => (x % 24 < 12) === (y % 24 < 12) ? 10 : 240;
+  const source = sample((x, y) => gray(level(x, y)));
+  const brighter = sample((x, y) => gray(level(x, y) + 8));
+  // 条纹图逐格颜色更接近，但多出横向边缘。
+  const stripes = sample((x, y) => gray(level(x, y) + (y % 12 < 6 ? 7 : -7)));
+  assert.ok(search([stripes, brighter], source)[0].item === brighter);
+});
+
 test('分片往返保留像素、观察值和宽高比，截断或像素损坏时拒绝复用', async () => {
   const rgba = new Uint8ClampedArray(SIDE * SIDE * 4).fill(123);
   const images = [
