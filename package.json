@@ -1,6 +1,6 @@
 {
   "name": "tag-haven",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "TagHaven - 高度定制化文件标签管理工具",
   "packageManager": "pnpm@11.7.0",
