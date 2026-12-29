@@ -8,6 +8,8 @@ const PIXEL_BYTES = SIDE * SIDE * 4;
 const HEADER_BYTES = 4;
 const DIGEST_BYTES = 32;
 const encoder = new TextEncoder();
+// 浏览器私有缓存只发布过 v1，项目索引升版时不能跟随改变。
+export const LEGACY_INDEX_VERSION = 1;
 
 /** 按稳定标识分配文件，增删或改变排序不影响其余分片。 */
 export function partition(files) {
@@ -26,7 +28,7 @@ export async function legacyIndex(scope, remove = false) {
   if (!navigator.storage?.getDirectory) return;
   const root = await navigator.storage.getDirectory();
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(scope)));
-  const name = 'visual-v1-' + Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
+  const name = `visual-v${LEGACY_INDEX_VERSION}-` + Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
   try {
     if (remove) return await root.removeEntry(name, { recursive: true });
     return await root.getDirectoryHandle(name);

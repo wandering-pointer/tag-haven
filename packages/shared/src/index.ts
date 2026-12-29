@@ -4,6 +4,9 @@
  */
 export const APP_NAME = 'TagHaven';
 
+/** 搜图分片格式或缩图含义不兼容时递增。仅调整排名时保持原版本。 */
+export const IMAGE_INDEX_VERSION = 1;
+
 /** 只将常见文档与媒体交给系统关联程序，不开放脚本、快捷方式和宏文档。 */
 const SYSTEM_OPEN_EXTENSIONS = new Set([
   'txt', 'md', 'log', 'csv', 'pdf', 'docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp',

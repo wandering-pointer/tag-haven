@@ -823,9 +823,11 @@ export async function fetchImagePreview(
   }
 }
 
-/** 仅列出当前项目的分片编号、实际占用和本次打开的代次。 */
+/** 当前格式和项目中的全部版本。存在不兼容分片时不发放读写代次。 */
 export interface ImageInventory {
-  epoch: string;
+  version: number;
+  versions: number[];
+  epoch: string | null;
   exists: boolean;
   parts: string[];
   bytes: number;

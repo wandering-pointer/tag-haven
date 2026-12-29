@@ -1,6 +1,6 @@
 /** 工作台图片检索。线程每次只处理一个查询，取消时直接销毁。 */
 import { SIDE, describe, createRanking } from './image-search.mjs';
-import { legacyIndex, partition, readPart, decodePart, encodePart } from './image-index.mjs';
+import { LEGACY_INDEX_VERSION, legacyIndex, partition, readPart, decodePart, encodePart } from './image-index.mjs';
 
 // 查询和原件均按白底缩放，保持颜色特征一致。
 let ctx;
@@ -93,6 +93,10 @@ async function run({ blob, files, scope, inventory, refresh, clearOnly, layout, 
     await legacyIndex(scope, true).catch(() => self.postMessage({ type: 'legacyFailed' }));
   } else if (inventory && !inventory.exists) {
     legacy = await legacyIndex(scope).catch(() => undefined);
+    if (legacy && inventory.version !== LEGACY_INDEX_VERSION) {
+      self.postMessage({ type: 'incompatible', version: LEGACY_INDEX_VERSION });
+      return;
+    }
   }
   if (clearOnly) {
     self.postMessage({ type: 'done' });

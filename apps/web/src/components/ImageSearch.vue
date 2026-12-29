@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /** 图片搜索只按当前项目的文件标识读取预览，查询图片不上传。 */
-import { onBeforeUnmount, ref, watch } from 'vue';
-import { imageInventory, imagePart, fetchImagePreview, type PublicFile } from '../api/project';
+import { IMAGE_INDEX_VERSION } from '@tag-haven/shared';
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { imageInventory, imagePart, fetchImagePreview, type ImageInventory, type PublicFile } from '../api/project';
 import { t } from '../i18n';
 import AppIcon from './AppIcon.vue';
 
@@ -13,6 +14,7 @@ const props = defineProps<{
   locate: (id: string) => Promise<boolean>;
 }>();
 const open = defineModel<boolean>({ required: true });
+const emit = defineEmits<{ maintenance: [] }>();
 const background = defineModel<string>('background', { required: true });
 const dialog = ref<HTMLDialogElement>();
 const picker = ref<HTMLInputElement>();
@@ -35,6 +37,20 @@ const reused = ref(0);
 const volatile = ref(false);
 const legacyFailed = ref(false);
 const size = ref<string>();
+// 发现不同版本时禁止自动更新，包括同一目录混有不同版本的情况。
+const indexInfo = shallowRef<ImageInventory>();
+const legacyVersion = ref<number>();
+const serviceMismatch = computed(() => !!indexInfo.value && indexInfo.value.version !== IMAGE_INDEX_VERSION);
+const versionWarning = computed(() => {
+  if (serviceMismatch.value) return t('visual.serviceMismatch');
+  const info = indexInfo.value;
+  const versions = info?.exists ? info.versions : legacyVersion.value ? [legacyVersion.value] : [];
+  if (!versions.some(version => version !== IMAGE_INDEX_VERSION)) return '';
+  return t('visual.incompatible', {
+    saved: versions.map(version => `v${version}`).join(', '),
+    current: IMAGE_INDEX_VERSION,
+  });
+});
 const maintaining = ref(false);
 let controller: AbortController | undefined;
 // 页面统一管理调度和计算线程，切换任务时一起释放。
@@ -99,7 +115,6 @@ watch(open, (value) => {
     if (minimized) return;
     reset();
     layout.value = false;
-    clearPad();
   }
 });
 // 后台任务期间发生维护或写入时，不展示旧项目快照的排名。
@@ -111,8 +126,10 @@ watch(() => props.files, () => {
     status.value = t('visual.changed');
   }
 });
-watch(() => props.root, () => {
+watch([() => props.root, () => props.projectId], () => {
   minimized = false;
+  indexInfo.value = undefined;
+  legacyVersion.value = undefined;
   reset();
   open.value = false;
 });
@@ -156,17 +173,21 @@ async function showHits(hits: Hit[], signal: AbortSignal, files: Map<string, Pub
   if (!signal.aborted && !cards.value.length) status.value = t('visual.empty');
 }
 
-/** 打开维护或任务完成后重新统计，切换项目时丢弃迟到结果。 */
+/** 打开搜图或维护时检查版本，维护任务结束后刷新占用。 */
 let inspection = 0;
 async function inspect() {
   const seq = ++inspection;
   size.value = undefined;
-  if (!props.maintenanceOpen || running.value || !props.projectId) return;
+  if ((!props.maintenanceOpen && !open.value) || running.value || !props.projectId) return;
   const info = await imageInventory(props.root, props.projectId).catch(() => undefined);
   if (seq !== inspection) return;
+  if (info) indexInfo.value = info;
   size.value = info ? t('visual.size', { mb: (info.bytes / (1024 * 1024)).toFixed(2) }) : t('visual.storageError');
 }
-watch([() => props.maintenanceOpen, () => props.projectId, () => props.root, running], inspect, { immediate: true });
+watch([open, () => props.maintenanceOpen, () => props.projectId, () => props.root], inspect, { immediate: true });
+watch(running, () => {
+  if (props.maintenanceOpen) inspect();
+});
 
 /** 维护与普通搜索共用任务和取消逻辑，避免同一页面并发写入。 */
 function maintain(action: 'clear' | 'rebuild' | 'stop') {
@@ -182,11 +203,16 @@ function maintain(action: 'clear' | 'rebuild' | 'stop') {
     start(null, true, false, action === 'clear');
   }
 }
-defineExpose({ maintain, running, maintaining, status, size, completed, skipped, legacyFailed });
+defineExpose({
+  maintain, running, maintaining, status, size, completed, skipped, legacyFailed,
+  versionWarning, serviceMismatch,
+});
 
 /** 从本地索引恢复缩图，缺项逐个补齐，允许用新查询打断当前任务。 */
 async function start(blob: Blob | null | undefined = query, refresh = false, parallel = true, clearOnly = false) {
   if (blob === undefined || locating.value || (!clearOnly && !props.files.length) || !props.projectId) return;
+  if (serviceMismatch.value || (!refresh && versionWarning.value)) return;
+  inspection++;
   reset();
   if (blob) {
     query = blob;
@@ -203,6 +229,12 @@ async function start(blob: Blob | null | undefined = query, refresh = false, par
   if (signal.aborted) return;
   if (!inventory && !blob) {
     status.value = t('visual.storageError');
+    stop();
+    return;
+  }
+  if (inventory) indexInfo.value = inventory;
+  if (versionWarning.value) {
+    status.value = '';
     stop();
     return;
   }
@@ -241,7 +273,11 @@ async function start(blob: Blob | null | undefined = query, refresh = false, par
         completed.value = data.completed;
         reused.value = data.reused;
         skipped.value = data.skipped;
-      } else if (data.type === 'part' && inventory) {
+      } else if (data.type === 'incompatible') {
+        legacyVersion.value = data.version;
+        status.value = '';
+        stop();
+      } else if (data.type === 'part' && inventory?.epoch) {
         const result = await imagePart(props.root, inventory.epoch, data.part, signal, data.bytes)
           .then(bytes => data.bytes ? true : bytes).catch(() => false);
         if (!signal.aborted) task.postMessage({ type: 'part', part: data.part, result }, result instanceof ArrayBuffer ? [result] : []);
@@ -300,35 +336,11 @@ async function locate(id: string) {
     locating.value = false;
   }
 }
-
-// 色块直接绘制到不含分隔线的画布，空格按白色计算。
-const SIDE = 4;
-const CELL = 48;
-const ink = ref('#4388dc');
-const cells = ref<string[]>([]);
-function clearPad() {
-  cells.value = Array(SIDE * SIDE).fill('#ffffff');
-}
-clearPad();
-function sketch() {
-  const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = SIDE * CELL;
-  const ctx = canvas.getContext('2d')!;
-  cells.value.forEach((color, i) => {
-    ctx.fillStyle = color;
-    ctx.fillRect(i % SIDE * CELL, Math.floor(i / SIDE) * CELL, CELL, CELL);
-  });
-  canvas.toBlob((blob) => {
-    if (open.value && blob) {
-      layout.value = true;
-      start(blob);
-    }
-  });
-}
 </script>
 
 <template>
-  <dialog ref="dialog" aria-labelledby="visual-title" @cancel.prevent="!locating && (open = false)"
+  <!-- 取消系统选图也会冒泡 cancel，只有弹窗自身的取消操作才能关闭搜图。 -->
+  <dialog ref="dialog" aria-labelledby="visual-title" @cancel.self.prevent="!locating && (open = false)"
     @drop.prevent.stop="choose($event.dataTransfer?.files)" @dragover.prevent.stop
     @paste="choose($event.clipboardData?.files)">
     <header>
@@ -342,31 +354,23 @@ function sketch() {
     <div class="body">
       <aside>
         <input ref="picker" type="file" accept="image/*" hidden @change="choose(picker?.files)" />
-        <button class="drop" :disabled="!files.length || locating" @click="picker?.click()">
+        <button class="drop" :disabled="!files.length || locating || !!versionWarning" @click="picker?.click()">
           <img v-if="queryUrl" :src="queryUrl" alt="" />
           <AppIcon v-else name="image" :size="32" />
           {{ t('visual.open') }}
         </button>
         <p>{{ t('visual.paste') }}</p>
-        <label><input v-model="layout" type="checkbox" @change="start()" />{{ t('visual.layout') }}</label>
-        <details>
-          <summary>{{ t('visual.sketch') }}</summary>
-          <div class="tools">
-            <input v-model="ink" type="color" :aria-label="t('visual.paint')" />
-            <button class="th-btn th-btn--sm" @click="clearPad">{{ t('visual.clear') }}</button>
-          </div>
-          <div class="pad">
-            <button v-for="(color, i) in cells" :key="i" :style="{ background: color }"
-              :aria-label="String(i + 1)" @click="cells[i] = ink" @pointerdown="cells[i] = ink"
-              @pointerenter="($event.buttons & 1) && (cells[i] = ink)" />
-          </div>
-          <button class="th-btn" :disabled="!files.length || locating" @click="sketch">{{ t('visual.draw') }}</button>
-        </details>
-        <button v-if="!query && !running" class="th-btn th-btn--sm" :disabled="!files.length || locating"
+        <label><input v-model="layout" type="checkbox" :disabled="!!versionWarning" @change="start()" />{{ t('visual.layout') }}</label>
+        <button v-if="!query && !running && !versionWarning" class="th-btn th-btn--sm" :disabled="!files.length || locating"
           @click="start(null)">{{ t('visual.prepare') }}</button>
-
       </aside>
-      <section>
+      <section v-if="versionWarning" role="alert">
+        <p class="warning">{{ versionWarning }}</p>
+        <button v-if="!serviceMismatch" class="th-btn th-btn--sm" @click="open = false; emit('maintenance')">
+          {{ t('visual.openMaintenance') }}
+        </button>
+      </section>
+      <section v-else>
         <div role="status">
           <strong>{{ locating ? t('visual.locating') : status || (files.length
             ? t('visual.scope', { n: files.length }) : t('visual.empty')) }}</strong>
@@ -394,24 +398,20 @@ function sketch() {
 dialog { width: min(980px, 94vw); padding: 0; border: 1px solid var(--th-border);
   border-radius: 14px; color: var(--th-text); background: var(--th-surface); font-size: 13px; }
 dialog::backdrop { background: rgb(12 26 36 / 42%); }
-header, .tools { display: flex; align-items: center; justify-content: space-between; }
-header { padding: 12px 18px; border-bottom: 1px solid var(--th-border); }
+header { display: flex; align-items: center; padding: 12px 18px; border-bottom: 1px solid var(--th-border); }
 h2 { font-size: 16px; margin: 0 auto 0 0; }
 .body { display: grid; grid-template-columns: 226px 1fr; height: min(68vh, 660px); }
 aside, section { padding: 18px; overflow: auto; }
 aside { background: var(--th-surface-muted); }
 p { color: var(--th-text-muted); line-height: 1.6; margin: 10px 0 16px; }
-button, summary { cursor: pointer; }
+.warning { color: var(--th-warning); }
+button { cursor: pointer; }
 .drop, .cards button { border-radius: 9px; background: var(--th-surface); color: var(--th-text);
   font: inherit; padding: 8px; border: 1px solid var(--th-border); }
 .drop { width: 100%; min-height: 130px; display: grid; place-items: center; gap: 8px;
   border: 1px dashed var(--th-accent); color: var(--th-accent-strong); }
 img { width: 100%; height: 132px; object-fit: contain; display: block; }
-details { margin: 18px 0; }
-.tools { margin: 10px 0; }
-.pad { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; margin-bottom: 10px;
-  background: var(--th-border); padding: 1px; }
-.pad button { border: 0; aspect-ratio: 1; }
+label { display: flex; align-items: flex-start; gap: 5px; margin-bottom: 18px; cursor: pointer; }
 progress { width: 100%; accent-color: var(--th-accent); display: block; margin-top: 10px; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 10px; }
 .cards button { min-width: 0; }

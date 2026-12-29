@@ -13,6 +13,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { createServer, type Server } from 'node:net';
 import path from 'node:path';
+import { IMAGE_INDEX_VERSION } from '@tag-haven/shared';
 
 import {
   METADATA_FORMAT_VERSION,
@@ -83,7 +84,8 @@ const RECOVERY_UTC_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?
 /** 以图搜图只在固定目录保存 256 个有版本前缀的二进制分片。 */
 const IMAGE_DIRECTORY = 'image-search';
 const IMAGE_PATH = `${PROJECT_CONFIG_DIRECTORY}/${IMAGE_DIRECTORY}`;
-const PART_PATTERN = /^v1-([0-9a-f]{2})\.bin$/;
+// 只识别规范的正整数版本（最多六位）和两位小写十六进制分片号。
+const PART_PATTERN = /^v([1-9][0-9]{0,5})-([0-9a-f]{2})\.bin$/;
 // 限制异常分片的内存开销，正常万张图库每片平均不足半兆。
 export const IMAGE_PART_LIMIT = 8 * 1024 * 1024;
 
@@ -1965,7 +1967,7 @@ export class ProjectFiles {
   }
 
   /** 每次清理或重开项目后，旧任务的分片请求都失效。 */
-  private imageEpoch = randomUUID();
+  private imageEpoch: string | null = randomUUID();
 
   /** 先核对整份目录再允许清理，不递归删除，也不接受调用方指定的路径。 */
   async imageInventory(clear = false) {
@@ -1973,6 +1975,7 @@ export class ProjectFiles {
     const directory = this.absolutePath(IMAGE_PATH);
     const exists = await this.inspectChain(IMAGE_PATH) === 'exists';
     const parts: string[] = [];
+    const versions = new Set<number>();
     const names: string[] = [];
     let bytes = 0;
     if (exists) {
@@ -1982,24 +1985,44 @@ export class ProjectFiles {
         if (!match && !isTempFileName(name)) {
           throw new ProjectFilesError('UNKNOWN_CONTENT', '搜图索引目录包含未知文件，请先移出');
         }
-        return { name, part: match?.[1], stats: await this.imagePartStats(name) };
+        return { name, match, stats: await this.imagePartStats(name) };
       });
-      for await (const { name, part, stats } of entries) {
+      for await (const { name, match, stats } of entries) {
         if (!stats) continue;
         names.push(name);
-        if (part) parts.push(part);
+        if (match) {
+          versions.add(Number(match[1]));
+          parts.push(match[2]);
+        }
         bytes += stats.size;
       }
     }
     if (clear) {
-      this.imageEpoch = randomUUID();
+      this.imageEpoch = null;
       // 保留空目录，标明已主动清理，不再从旧版浏览器缓存导入。
       await this.ensureDirectoryChain(IMAGE_PATH);
       for (const name of names) {
         if (await this.imagePartStats(name)) await fs.unlink(path.join(directory, name));
       }
+      versions.clear();
+      parts.length = 0;
+      bytes = 0;
     }
-    return { epoch: this.imageEpoch, exists: exists || clear, parts: clear ? [] : parts, bytes: clear ? 0 : bytes };
+    // 混用版本也视作不兼容。保留项目可用性，但撤销搜图读写代次，等待明确重建。
+    const savedVersions = [...versions].sort((a, b) => a - b);
+    if (savedVersions.some(version => version !== IMAGE_INDEX_VERSION)) {
+      this.imageEpoch = null;
+    } else {
+      this.imageEpoch ??= randomUUID();
+    }
+    return {
+      version: IMAGE_INDEX_VERSION,
+      versions: savedVersions,
+      epoch: this.imageEpoch,
+      exists: exists || clear,
+      parts: this.imageEpoch ? parts : [],
+      bytes,
+    };
   }
 
   /** 读取、替换、移除前均拒绝链接及多重硬链接。 */
@@ -2016,11 +2039,13 @@ export class ProjectFiles {
   /** 只处理已打开项目本代次内的固定编号，写入使用同目录原子替换。 */
   async imagePart(epoch: unknown, part: unknown, content?: Buffer): Promise<Buffer> {
     this.assertUsable();
-    if (epoch !== this.imageEpoch) throw new ProjectFilesError('CONFLICT', '搜图索引已更新，请重试');
+    if (!this.imageEpoch || epoch !== this.imageEpoch) {
+      throw new ProjectFilesError('CONFLICT', '搜图索引已更新，请重试');
+    }
     if (typeof part !== 'string' || !/^[0-9a-f]{2}$/.test(part)) {
       throw new ProjectFilesError('INVALID_INPUT', '无效的搜图索引分片编号');
     }
-    const name = `v1-${part}.bin`;
+    const name = `v${IMAGE_INDEX_VERSION}-${part}.bin`;
     const target = this.absolutePath(`${IMAGE_PATH}/${name}`);
     const stats = await this.imagePartStats(name);
     if (content === undefined) {

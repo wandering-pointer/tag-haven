@@ -956,13 +956,6 @@ onBeforeUnmount(() => {
           >
             <AppIcon name="x" :size="13" />
           </button>
-          <button v-if="real" type="button" class="ws-search__advanced"
-            :title="t('visual.title')" :aria-label="t('visual.title')"
-            :disabled="!switcher.indexReady.value || active.busy.value" @click="imageSearchOpen = true">
-            <AppIcon name="image" :size="16" />
-            <span>{{ t('visual.title') }}</span>
-            <small v-if="imageProgress">{{ imageProgress }}</small>
-          </button>
           <button type="button" class="ws-search__advanced ws-untagged"
             :class="{ 'is-active': active.untagged.value }" :aria-pressed="active.untagged.value"
             :title="t('workspace.untaggedTitle')" @click="active.setUntagged(!active.untagged.value)">{{ t('workspace.untagged') }}</button>
@@ -980,6 +973,14 @@ onBeforeUnmount(() => {
             <span v-if="active.queryError.value" class="ws-search__dot" aria-hidden="true"></span>
           </button>
         </div>
+
+        <button v-if="real" type="button" class="th-btn th-btn--sm ws-image-search"
+          :title="t('visual.title')" :aria-label="t('visual.title')" aria-haspopup="dialog"
+          :disabled="!switcher.indexReady.value || active.busy.value" @click="imageSearchOpen = true">
+          <AppIcon name="image" :size="16" />
+          <span>{{ t('visual.title') }}</span>
+          <small v-if="imageProgress">{{ imageProgress }}</small>
+        </button>
 
         <div class="ws-topbar__actions">
             <button
@@ -1324,6 +1325,7 @@ onBeforeUnmount(() => {
 
       <ImageSearch v-if="real && isReady" ref="imageSearch" v-model="imageSearchOpen"
         :project-id="real.projectId.value" :maintenance-open="maintenanceOpen"
+        @maintenance="maintenanceOpen = true"
         v-model:background="imageProgress"
         :files="real.imageFiles.value" :root="real.projectRoot.value" :locate="revealImage" />
 
@@ -1456,6 +1458,15 @@ button.ws-project:disabled {
     border-color 0.12s ease,
     box-shadow 0.12s ease,
     background-color 0.12s ease;
+}
+
+.ws-search:has(+ .ws-image-search) {
+  margin-inline-end: 0;
+}
+
+.ws-image-search {
+  flex: none;
+  margin-inline-end: auto;
 }
 
 .ws-search:focus-within {
@@ -1939,7 +1950,8 @@ button.ws-project:disabled {
 /* ---------- 窄屏 ---------- */
 
 @media (max-width: 1180px) {
-  .ws-search__advanced span {
+  .ws-search__advanced span,
+  .ws-image-search span {
     display: none;
   }
 }

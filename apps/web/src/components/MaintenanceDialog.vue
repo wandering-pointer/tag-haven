@@ -5,7 +5,7 @@
  * 所有会改动项目状态的操作都要用户明确点击才发生：新原件只列为候选，不自动纳管；
  * 缺失原件必须逐个选择新路径并二次确认，不移动也不删除任何原件。
  */
-import type { MaintenanceProgress } from '@tag-haven/shared';
+import { IMAGE_INDEX_VERSION, type MaintenanceProgress } from '@tag-haven/shared';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AppIcon from './AppIcon.vue';
 import { t } from '../i18n';
@@ -23,6 +23,7 @@ const props = defineProps<{
   imageIndex?: {
     running: boolean; maintaining: boolean; status: string; size?: string;
     completed: number; skipped: number; legacyFailed: boolean;
+    versionWarning: string; serviceMismatch: boolean;
   };
   imageCount?: number;
   /** 原件缺失的文件列表。 */
@@ -270,10 +271,13 @@ onBeforeUnmount(() => {
 
           <section v-if="!simulation && imageIndex" class="maint-block" :aria-label="t('visual.maintenance')">
             <div class="maint-block__head">
-              <h3>{{ t('visual.maintenance') }}</h3>
+              <h3>{{ t('visual.maintenance') }} · v{{ IMAGE_INDEX_VERSION }}</h3>
               <span v-if="imageIndex.size" class="th-badge">{{ imageIndex.size }}</span>
             </div>
             <p class="maint-text">{{ t('visual.description', { n: imageCount ?? 0 }) }}</p>
+            <p v-if="imageIndex.versionWarning" class="maint-warn" role="alert">
+              {{ imageIndex.versionWarning }}
+            </p>
             <div v-if="imageIndex.running || imageIndex.maintaining" role="status" class="maint-text">
               {{ imageIndex.status }}
               <span v-if="imageIndex.running"> · {{ imageIndex.completed }} / {{ imageCount }}</span>
@@ -283,7 +287,7 @@ onBeforeUnmount(() => {
             <div v-if="imageIndex.running" class="maint-actions">
               <button class="th-btn th-btn--sm" @click="emit('imageAction', 'stop')">{{ t('maint.stop') }}</button>
             </div>
-            <template v-else-if="pendingImage">
+            <template v-else-if="pendingImage && !imageIndex.serviceMismatch">
               <p class="maint-warn">{{ pendingImage === 'clear' ? t('visual.confirmClear') : t('visual.confirmRebuild') }}</p>
               <div class="maint-actions">
                 <button class="th-btn th-btn--sm th-btn--primary" :disabled="busy" @click="confirmImage">
@@ -292,7 +296,7 @@ onBeforeUnmount(() => {
                 <button class="th-btn th-btn--sm" @click="pendingImage = undefined">{{ t('visual.cancel') }}</button>
               </div>
             </template>
-            <div v-else class="maint-actions">
+            <div v-else-if="!imageIndex.serviceMismatch" class="maint-actions">
               <button class="th-btn th-btn--sm" :disabled="busy" @click="pendingImage = 'clear'">{{ t('visual.purge') }}</button>
               <button class="th-btn th-btn--sm" :disabled="busy || !imageCount" @click="pendingImage = 'rebuild'">
                 {{ t('visual.rebuild') }}
